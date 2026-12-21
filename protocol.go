@@ -1,0 +1,590 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/mail"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	familyupdate "github.com/RprPayador/agy-family-usage/internal/update"
+)
+
+const (
+	week          = int64(7 * 24 * time.Hour / time.Millisecond)
+	bucketSeconds = 1800
+	maxBuckets    = 400
+)
+
+var (
+	denied            = errors.New("denied")
+	integrityRejected = errors.New("integrity")
+	offline           = errors.New("offline")
+	identityMissing   = errors.New("identity")
+	invalidInvite     = errors.New("invite")
+	invalidStorage    = errors.New("storage")
+	noQuota           = errors.New("quota")
+	noEvidence        = errors.New("evidence")
+	refreshFailed     = errors.New("refresh")
+	readOnly          = errors.New("view-only")
+	reportUnavailable = errors.New("report-unavailable")
+	hostName          = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$`)
+)
+
+const reportMediaType = "application/vnd.magpie.family-report+json"
+
+type permit struct {
+	Salt        string `json:"salt"`
+	Code        string `json:"code"`
+	From        int64  `json:"from"`
+	Until       int64  `json:"until"`
+	FullLedger  bool   `json:"fullLedger"`
+	HistoryFrom int64  `json:"historyFrom,omitempty"`
+}
+
+type redemption struct {
+	Permit permit `json:"permit"`
+	Upload string `json:"upload"`
+}
+
+type scope struct {
+	CLI     bool `json:"cli"`
+	Desktop bool `json:"desktop"`
+	Gateway bool `json:"gateway"`
+}
+
+type membership struct {
+	redemption
+	Server string
+	Cert   string
+	Scope  scope
+}
+
+type amount struct {
+	Input        float64       `json:"input"`
+	Output       float64       `json:"output"`
+	Cache        float64       `json:"cache"`
+	InputTokens  int64         `json:"inputTokens,omitempty"`
+	OutputTokens int64         `json:"outputTokens,omitempty"`
+	CacheTokens  int64         `json:"cacheTokens,omitempty"`
+	Unpriced     int           `json:"unpriced"`
+	Incomplete   bool          `json:"incomplete"`
+	Overlap      bool          `json:"overlap,omitempty"`
+	Models       []modelAmount `json:"models,omitempty"`
+}
+
+type modelAmount struct {
+	Model string `json:"model"`
+	amount
+}
+
+func (bill amount) total() float64 { return bill.Input + bill.Output + bill.Cache }
+
+func (bill amount) totalTokens() int64 {
+	return bill.InputTokens + bill.OutputTokens + bill.CacheTokens
+}
+
+func (bill *amount) addModel(model string, part amount) {
+	if model == "" || part.total() == 0 && part.totalTokens() == 0 && part.Unpriced == 0 {
+		return
+	}
+	for index := range bill.Models {
+		if bill.Models[index].Model == model {
+			bill.Models[index].Input += part.Input
+			bill.Models[index].Output += part.Output
+			bill.Models[index].Cache += part.Cache
+			bill.Models[index].InputTokens += part.InputTokens
+			bill.Models[index].OutputTokens += part.OutputTokens
+			bill.Models[index].CacheTokens += part.CacheTokens
+			bill.Models[index].Unpriced += part.Unpriced
+			bill.Models[index].Incomplete = bill.Models[index].Incomplete || part.Incomplete
+			bill.Models[index].Overlap = bill.Models[index].Overlap || part.Overlap
+			return
+		}
+	}
+	part.Models = nil
+	bill.Models = append(bill.Models, modelAmount{Model: model, amount: part})
+}
+
+type closed struct {
+	Start int64 `json:"start"`
+	End   int64 `json:"end"`
+	amount
+}
+
+type usageBucket struct {
+	At           int64   `json:"at"`
+	Input        float64 `json:"input,omitempty"`
+	Output       float64 `json:"output,omitempty"`
+	Cache        float64 `json:"cache,omitempty"`
+	InputTokens  int64   `json:"inputTokens,omitempty"`
+	OutputTokens int64   `json:"outputTokens,omitempty"`
+	CacheTokens  int64   `json:"cacheTokens,omitempty"`
+}
+
+func (b usageBucket) total() float64 { return b.Input + b.Output + b.Cache }
+
+func (b usageBucket) totalTokens() int64 { return b.InputTokens + b.OutputTokens + b.CacheTokens }
+
+type window struct {
+	Pool      string        `json:"pool"`
+	Codes     []string      `json:"codes"`
+	Read      int64         `json:"read"`
+	Reset     int64         `json:"reset"`
+	Used      float64       `json:"used"`
+	Recovered bool          `json:"recovered,omitempty"`
+	Last      int64         `json:"last"`
+	AtRead    float64       `json:"atRead"`
+	Previous  []closed      `json:"previous,omitempty"`
+	Buckets   []usageBucket `json:"buckets,omitempty"`
+	amount
+}
+
+type snapshot struct {
+	Basis   string   `json:"basis"`
+	At      int64    `json:"at"`
+	Windows []window `json:"windows"`
+}
+
+type memberPoint struct {
+	At              int64    `json:"at"`
+	USD             float64  `json:"usd"`
+	DeltaUSD        float64  `json:"deltaUsd,omitempty"`
+	InputTokens     int64    `json:"inputTokens,omitempty"`
+	OutputTokens    int64    `json:"outputTokens,omitempty"`
+	CacheTokens     int64    `json:"cacheTokens,omitempty"`
+	TotalTokens     int64    `json:"totalTokens,omitempty"`
+	EstimatedTokens bool     `json:"estimatedTokens,omitempty"`
+	PoolUsed        *float64 `json:"poolUsed,omitempty"`
+	WindowPct       *float64 `json:"windowPct,omitempty"`
+}
+
+type quotaObservation struct {
+	At   int64    `json:"at"`
+	Used float64  `json:"used"`
+	USD  *float64 `json:"usd"`
+}
+
+type memberLimit struct {
+	Reset     int64   `json:"reset"`
+	CapacityX float64 `json:"capacityX,omitempty"`
+	Estimate  float64 `json:"estimate,omitempty"`
+}
+
+type memberPool struct {
+	Name             string             `json:"name"`
+	Start            int64              `json:"start,omitempty"`
+	Used             *float64           `json:"used,omitempty"`
+	SessionUsed      *float64           `json:"sessionUsed,omitempty"`
+	SessionReset     int64              `json:"sessionReset,omitempty"`
+	Read             int64              `json:"read"`
+	Reset            int64              `json:"reset"`
+	CapacityX        float64            `json:"capacityX,omitempty"`
+	Estimate         float64            `json:"estimate,omitempty"`
+	AtRead           float64            `json:"atRead,omitempty"`
+	QuotaSource      string             `json:"quotaSource,omitempty"`
+	QuotaReadAt      int64              `json:"quotaReadAt,omitempty"`
+	LastUsageAt      int64              `json:"lastUsageAt,omitempty"`
+	QuotaBehindUsage bool               `json:"quotaBehindUsage,omitempty"`
+	QuotaLagSeconds  int64              `json:"quotaLagSeconds,omitempty"`
+	Observations     []quotaObservation `json:"observations,omitempty"`
+	UsageTimeline    []memberPoint      `json:"usageTimeline,omitempty"`
+	Audit            *quotaAudit        `json:"audit,omitempty"`
+}
+
+type quotaAudit struct {
+	CapacityX  *float64        `json:"capacityX"`
+	ObservedX  *float64        `json:"observedX"`
+	ExplainedX *float64        `json:"explainedX"`
+	UnknownX   *float64        `json:"unknownX"`
+	Status     string          `json:"status"`
+	Samples    int             `json:"samples"`
+	Rates      []quotaRate     `json:"rates"`
+	Members    []quotaMember   `json:"members"`
+	Intervals  []quotaInterval `json:"intervals"`
+	Signals    []quotaSignal   `json:"signals"`
+}
+
+type quotaRate struct {
+	Model   string  `json:"model"`
+	USDPerX float64 `json:"usdPerX"`
+	Samples int     `json:"samples"`
+}
+
+type quotaMember struct {
+	Name       string   `json:"name"`
+	EstimatedX *float64 `json:"estimatedX"`
+}
+
+type quotaInterval struct {
+	Start      int64    `json:"start"`
+	End        int64    `json:"end"`
+	ObservedX  *float64 `json:"observedX"`
+	ExplainedX *float64 `json:"explainedX"`
+	UnknownX   *float64 `json:"unknownX"`
+	Status     string   `json:"status"`
+	USD        *float64 `json:"usd"`
+}
+
+type quotaSignal struct {
+	Kind   string `json:"kind"`
+	Model  string `json:"model"`
+	Member string `json:"member"`
+	Detail string `json:"detail"`
+}
+
+type memberUse struct {
+	Pool              string        `json:"pool"`
+	At                int64         `json:"at"`
+	Retained          bool          `json:"retained,omitempty"`
+	TotalTokens       int64         `json:"totalTokens,omitempty"`
+	EstimatedTokens   bool          `json:"estimatedTokens,omitempty"`
+	WindowPct         *float64      `json:"windowPct,omitempty"`
+	WindowPctBasis    string        `json:"windowPctBasis,omitempty"`
+	SharePct          *float64      `json:"sharePct,omitempty"`
+	TimelineSource    string        `json:"timelineSource,omitempty"`
+	Timeline          []memberPoint `json:"timeline,omitempty"`
+	QuotaLimitX       float64       `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct     float64       `json:"quotaLimitPct,omitempty"`
+	QuotaLimitUsedPct *float64      `json:"quotaLimitUsedPct,omitempty"`
+	OverQuotaLimit    bool          `json:"overQuotaLimit,omitempty"`
+	amount
+}
+
+type memberRow struct {
+	Name          string      `json:"name"`
+	You           bool        `json:"you,omitempty"`
+	ViewOnly      bool        `json:"viewOnly,omitempty"`
+	QuotaLimitX   float64     `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct float64     `json:"quotaLimitPct,omitempty"`
+	Usage         []memberUse `json:"usage"`
+}
+
+type familyReport struct {
+	Group         string                 `json:"group"`
+	Now           int64                  `json:"now"`
+	UploadAllowed bool                   `json:"uploadAllowed"`
+	Pools         []memberPool           `json:"pools"`
+	Members       []memberRow            `json:"members"`
+	Limits        map[string]memberLimit `json:"limits,omitempty"`
+}
+
+type clientPolicy struct {
+	IntervalSeconds int                   `json:"intervalSeconds"`
+	UploadAllowed   bool                  `json:"uploadAllowed"`
+	Update          *familyupdate.Release `json:"update,omitempty"`
+}
+
+type clientHello struct {
+	Client         string   `json:"client"`
+	Version        string   `json:"version"`
+	State          string   `json:"state,omitempty"`
+	BinaryHash     string   `json:"binaryHash,omitempty"`
+	ManifestOK     *bool    `json:"manifestOk,omitempty"`
+	ManifestIssues []string `json:"manifestIssues,omitempty"`
+}
+
+func digest(value string) string {
+	hash := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(hash[:])
+}
+
+func isHex(value string, size int) bool {
+	_, err := hex.DecodeString(value)
+	return len(value) == size && err == nil
+}
+
+func normalize(value string) string {
+	return strings.ToLower(strings.TrimSpace(value))
+}
+
+func proof(key, email string) string {
+	email = normalize(email)
+	address, err := mail.ParseAddress(email)
+	if err != nil || address.Address != email || strings.ContainsAny(email, " \r\n") {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte("family-agy\x00" + email))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (grant permit) matches(email string, now int64) bool {
+	tag := proof(grant.Salt, email)
+	return len(tag) == 64 && isHex(grant.Salt, 64) && hmac.Equal([]byte(grant.Code), []byte(tag[:16])) &&
+		grant.From > 0 && grant.From <= now && now < grant.Until && grant.Until-grant.From <= 30*week/7 &&
+		(grant.HistoryFrom == 0 || grant.HistoryFrom >= grant.From-week && grant.HistoryFrom < grant.From)
+}
+
+func (grant permit) usageFrom() int64 {
+	if grant.HistoryFrom > 0 {
+		return grant.HistoryFrom
+	}
+	return grant.From
+}
+
+func strict(data []byte, target any) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(target) == nil && decoder.Decode(new(any)) == io.EOF
+}
+
+func (member membership) transport() (*http.Transport, error) {
+	base, err := url.Parse(member.Server)
+	if err != nil || !hostName.MatchString(base.Hostname()) || base.User != nil ||
+		base.Scheme+"://"+base.Host != member.Server || strings.HasSuffix(base.Host, ":") ||
+		(base.Scheme != "https" && !(base.Scheme == "http" && base.Hostname() == "127.0.0.1" && base.Port() != "")) {
+		return nil, invalidInvite
+	}
+	if base.Port() != "" {
+		if port, err := strconv.Atoi(base.Port()); err != nil || port < 1 || port > 65535 {
+			return nil, invalidInvite
+		}
+	}
+	config := &tls.Config{MinVersion: tls.VersionTLS12}
+	if member.Cert != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(member.Cert)
+		if err != nil || len(member.Cert) > 1400 || base.Scheme != "https" {
+			return nil, invalidInvite
+		}
+		leaf, err := x509.ParseCertificate(raw)
+		if err != nil || leaf.IsCA || leaf.VerifyHostname(base.Hostname()) != nil ||
+			time.Now().Before(leaf.NotBefore) || time.Now().After(leaf.NotAfter) {
+			return nil, invalidInvite
+		}
+		config.RootCAs = x509.NewCertPool()
+		config.RootCAs.AddCert(leaf)
+		config.VerifyConnection = func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 || !leaf.Equal(state.PeerCertificates[0]) {
+				return invalidInvite
+			}
+			return nil
+		}
+	}
+	return &http.Transport{TLSClientConfig: config, DisableKeepAlives: true}, nil
+}
+
+func (member membership) post(ctx context.Context, path, token string, report *snapshot, result any) error {
+	return member.request(ctx, path, token, report, result, false, false)
+}
+
+func (member membership) request(ctx context.Context, path, token string, report *snapshot, result any, history, view bool) error {
+	var data []byte
+	var err error
+	if report != nil {
+		data, err = json.Marshal(report)
+		if err != nil || len(data) > 256<<10 {
+			return noEvidence
+		}
+	}
+	headers := map[string]string{}
+	if history {
+		headers["X-Magpie-Family-History"] = "allow"
+	}
+	if view {
+		headers["Accept"] = reportMediaType
+		headers["X-Magpie-Family-Metrics"] = "1"
+	}
+	if report != nil {
+		headers["Content-Type"] = "application/json"
+	}
+	response, err := member.raw(ctx, http.MethodPost, path, token, data, headers)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if result == nil && response.StatusCode == http.StatusNoContent {
+		return nil
+	}
+	if result != nil && response.StatusCode == http.StatusOK {
+		limit := int64(4096)
+		if view {
+			if response.Header.Get("Content-Type") != reportMediaType {
+				return reportUnavailable
+			}
+			limit = 1 << 20
+		}
+		body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+		if err == nil && int64(len(body)) <= limit && strict(body, result) {
+			return nil
+		}
+	}
+	return offline
+}
+
+func (member membership) raw(ctx context.Context, method, path, token string, data []byte, headers map[string]string) (*http.Response, error) {
+	transport, err := member.transport()
+	if err != nil || !isHex(token, 64) {
+		return nil, invalidInvite
+	}
+	client := http.Client{Transport: transport, Timeout: 12 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if path == "/v1/update" {
+		client.Timeout = time.Minute
+	}
+	request, err := http.NewRequestWithContext(ctx, method, member.Server+path, bytes.NewReader(data))
+	if err != nil {
+		return nil, invalidInvite
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	for name, value := range headers {
+		request.Header.Set(name, value)
+	}
+	if path == "/v1/policy" || path == "/v1/check" || path == "/v1/usage" {
+		var rep integrityReport
+		if dirs, err := layout(); err == nil {
+			rep = currentIntegrity(dirs)
+		} else {
+			rep = currentIntegrity(paths{})
+		}
+		for name, value := range rep.headers() {
+			if request.Header.Get(name) == "" {
+				request.Header.Set(name, value)
+			}
+		}
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, offline
+	}
+	if response.StatusCode == 403 && response.Header.Get(hdrIntegrityResult) == "rejected" {
+		response.Body.Close()
+		return nil, integrityRejected
+	}
+	if response.StatusCode == 403 && response.Header.Get("X-Magpie-Family-Mode") == "view-only" {
+		response.Body.Close()
+		return nil, readOnly
+	}
+	if response.StatusCode == 401 || response.StatusCode == 403 {
+		response.Body.Close()
+		return nil, denied
+	}
+	return response, nil
+}
+
+func (member membership) policy(ctx context.Context, client, version, state string) (clientPolicy, error) {
+	var rep integrityReport
+	if dirs, err := layout(); err == nil {
+		rep = currentIntegrity(dirs)
+	} else {
+		rep = currentIntegrity(paths{})
+	}
+	okVal := rep.ManifestOK
+	helloPayload := clientHello{
+		Client:         client,
+		Version:        version,
+		State:          state,
+		BinaryHash:     rep.BinaryHash,
+		ManifestOK:     &okVal,
+		ManifestIssues: rep.ManifestIssues,
+	}
+	hello, err := json.Marshal(helloPayload)
+	if err != nil {
+		return clientPolicy{}, offline
+	}
+	hdrs := rep.headers()
+	hdrs["Content-Type"] = "application/json"
+	response, err := member.raw(ctx, http.MethodPost, "/v1/policy", member.Upload, hello, hdrs)
+	if err != nil {
+		return clientPolicy{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return clientPolicy{}, offline
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 8192))
+	var policy clientPolicy
+	if err != nil || !strict(body, &policy) || policy.IntervalSeconds < 60 || policy.IntervalSeconds > 3600 {
+		return clientPolicy{}, offline
+	}
+	return policy, nil
+}
+
+func (member membership) installUpdate(ctx context.Context, engine familyupdate.Engine, release familyupdate.Release) error {
+	if !release.Trusted(engine.Client, engine.Version, engine.Key) {
+		return invalidStorage
+	}
+	response, err := member.raw(ctx, http.MethodGet, "/v1/update", member.Upload, nil, nil)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "application/octet-stream" ||
+		response.ContentLength != -1 && response.ContentLength != release.Size {
+		return offline
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, release.Size+1))
+	if err != nil {
+		return offline
+	}
+	return engine.Install(ctx, release, data)
+}
+
+func parseInvite(text string, selected scope) (membership, string, error) {
+	address, payload, found := strings.Cut(strings.TrimSpace(text), "#")
+	invite, cert, pinned := strings.Cut(payload, ".")
+	member := membership{Server: strings.TrimSuffix(address, "/"), Cert: cert, Scope: selected}
+	if !found || pinned && cert == "" || !isHex(invite, 80) {
+		return membership{}, "", invalidInvite
+	}
+	if _, err := member.transport(); err != nil {
+		return membership{}, "", err
+	}
+	return member, invite, nil
+}
+
+func (member *membership) redeem(ctx context.Context, invite, login string) error {
+	return member.redeemHistory(ctx, invite, login, false)
+}
+
+func (member *membership) redeemHistory(ctx context.Context, invite, login string, history bool) error {
+	secret, code := invite[:64], invite[64:]
+	tag := proof(digest(secret), login)
+	if len(tag) != 64 || !hmac.Equal([]byte(code), []byte(tag[:16])) {
+		return identityMissing
+	}
+	var result redemption
+	if err := member.request(ctx, "/v1/redeem", proof(secret, login), nil, &result, history, false); err != nil {
+		return err
+	}
+	if !isHex(result.Upload, 64) || result.Permit.Salt != digest(secret) || result.Permit.Code != code ||
+		!result.Permit.matches(login, time.Now().UnixMilli()) || !history && result.Permit.HistoryFrom > 0 {
+		return denied
+	}
+	member.redemption = result
+	return nil
+}
+
+func (member membership) report(ctx context.Context) (familyReport, error) {
+	var report familyReport
+	err := member.request(ctx, "/v1/check", member.Upload, nil, &report, false, true)
+	if err == nil && (report.Group == "" || report.Now <= 0 || len(report.Members) == 0 || len(report.Members) > 64 ||
+		len(report.Pools) > 32) {
+		err = reportUnavailable
+	}
+	return report, err
+}
+
+func (member membership) check(ctx context.Context) error {
+	var current permit
+	if err := member.post(ctx, "/v1/check", member.Upload, nil, &current); err != nil {
+		return err
+	}
+	if current != member.Permit {
+		return denied
+	}
+	return nil
+}

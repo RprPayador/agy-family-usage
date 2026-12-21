@@ -1,0 +1,138 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	familyupdate "github.com/RprPayador/agy-family-usage/internal/update"
+)
+
+const (
+	hdrClientVersion      = "X-Magpie-Client-Version"
+	hdrClientHash         = "X-Magpie-Client-Hash"
+	hdrClientManifestHash = "X-Magpie-Client-Manifest-Hash"
+	hdrClientManifestSig  = "X-Magpie-Client-Manifest-Sig"
+	hdrIntegrityResult    = "X-Magpie-Integrity"
+)
+
+type integrityReport struct {
+	Version        string
+	BinaryHash     string
+	ManifestHash   string
+	ManifestSig    string
+	ManifestOK     bool
+	ManifestIssues []string
+}
+
+var integrityOverride func() integrityReport
+
+func currentIntegrity(dirs paths) integrityReport {
+	if integrityOverride != nil {
+		return integrityOverride()
+	}
+	exePath, err := os.Executable()
+	if err != nil {
+		return integrityReport{Version: version, ManifestOK: false, ManifestIssues: []string{"executable"}}
+	}
+	return assessIntegrityAt(exePath, pluginRootDir(exePath), dirs.data, version, releasePublicKey)
+}
+
+func pluginRootDir(exePath string) string {
+	if root := strings.TrimSpace(os.Getenv("AGY_USAGE_PLUGIN_ROOT")); root != "" {
+		return root
+	}
+	return filepath.Dir(exePath)
+}
+
+func assessIntegrityAt(exePath, pluginRoot, dataDir, ver, pubKey string) integrityReport {
+	rep := integrityReport{Version: ver}
+	selfHash, selfSize, err := familyupdate.FileDigest(exePath)
+	if err != nil {
+		rep.ManifestOK = false
+		rep.ManifestIssues = []string{"agy-usage.exe"}
+		return rep
+	}
+	rep.BinaryHash = selfHash
+	if strings.TrimSpace(pubKey) == "" {
+		// Unkeyed local development build: report real binary hash with manifestOk=false
+		// so server strictly rejects unofficial builds.
+		rep.ManifestOK = false
+		rep.ManifestIssues = []string{"unsigned-build"}
+		return rep
+	}
+
+	// Case 1: Auto-updated staged binary running from <dataDir>/plugin-updates/.
+	// Supports both legacy 0.4.3-0.4.5 -> 0.4.6 seamless auto-upgrades (where the old
+	// launcher did not pass AGY_USAGE_PLUGIN_ROOT and had no manifest.json) and
+	// 0.4.6+ -> newer upgrades (where AGY_USAGE_PLUGIN_ROOT is set and its manifest
+	// is still verified).
+	if dataDir != "" {
+		updatesDir := filepath.Clean(filepath.Join(dataDir, "plugin-updates"))
+		exeDir := filepath.Clean(filepath.Dir(exePath))
+		if strings.EqualFold(exeDir, updatesDir) {
+			raw, err := os.ReadFile(filepath.Join(updatesDir, clientKind+".json"))
+			if err == nil && len(raw) <= 4096 {
+				var rel familyupdate.Release
+				if json.Unmarshal(raw, &rel) == nil &&
+					rel.Client == clientKind &&
+					rel.Version == ver &&
+					rel.Size == selfSize &&
+					strings.EqualFold(rel.SHA256, selfHash) &&
+					rel.Trusted(clientKind, "0.0.0", pubKey) {
+					// If pluginRoot was explicitly provided (0.4.6+ launcher), also verify
+					// the root manifest so tampered hooks.json/plugin.json are still caught.
+					if !strings.EqualFold(filepath.Clean(pluginRoot), updatesDir) {
+						if _, rootIssues := familyupdate.VerifyManifest(pluginRoot, clientKind, pubKey); len(rootIssues) > 0 {
+							rep.ManifestOK = false
+							rep.ManifestIssues = rootIssues
+							return rep
+						}
+					}
+					rep.ManifestHash = fmt.Sprintf("release:%d", rel.Size)
+					rep.ManifestSig = rel.Signature
+					rep.ManifestOK = true
+					return rep
+				}
+			}
+		}
+	}
+
+	// Case 2: Standard install where the running exe IS pluginRoot/agy-usage.exe.
+	manifest, issues := familyupdate.VerifyManifest(pluginRoot, clientKind, pubKey)
+	if len(issues) > 0 {
+		rep.ManifestOK = false
+		rep.ManifestIssues = issues
+		return rep
+	}
+	if exeEntry, ok := manifest.Files["agy-usage.exe"]; ok &&
+		strings.EqualFold(exeEntry.SHA256, selfHash) && exeEntry.Size == selfSize && manifest.Version == ver {
+		rep.ManifestHash = manifest.ManifestHash
+		rep.ManifestSig = manifest.Signature
+		rep.ManifestOK = true
+		return rep
+	}
+
+	rep.ManifestOK = false
+	rep.ManifestIssues = []string{"agy-usage.exe"}
+	return rep
+}
+
+func (rep integrityReport) headers() map[string]string {
+	out := map[string]string{}
+	if rep.Version != "" {
+		out[hdrClientVersion] = rep.Version
+	}
+	if rep.BinaryHash != "" {
+		out[hdrClientHash] = rep.BinaryHash
+	}
+	if rep.ManifestHash != "" {
+		out[hdrClientManifestHash] = rep.ManifestHash
+	}
+	if rep.ManifestSig != "" {
+		out[hdrClientManifestSig] = rep.ManifestSig
+	}
+	return out
+}

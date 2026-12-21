@@ -1,0 +1,32 @@
+{
+  "agy-family-usage": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": ".\\agy-usage.exe hook",
+        "timeout": 15
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": ".\\agy-usage.exe hook",
+        "timeout": 15
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": ".\\agy-usage.exe hook",
+        "timeout": 15
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": ".\\agy-usage.exe hook",
+        "timeout": 20
+      }
+    ]
+  }
+}

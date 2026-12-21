@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "family": {
+      "command": "cmd.exe",
+      "args": ["/d", "/q", "/c", ".\\agy-usage.exe", "mcp"],
+      "cwd": "${PLUGIN_ROOT}"
+    }
+  }
+}

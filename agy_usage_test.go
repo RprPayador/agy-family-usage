@@ -1,0 +1,584 @@
+package main
+
+import (
+	"bytes"
+	"database/sql"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const account = "a@example.invalid"
+
+// TestProtocolParity keeps the copied protocol in lockstep with the original
+// Magpie family plugin: both speak the exact same agy-bound-week-usd-v3 wire
+// contract.
+func TestProtocolParity(t *testing.T) {
+	ours, err := os.ReadFile("protocol.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	theirs, err := os.ReadFile(filepath.Join("..", "family-usage", "protocol.go"))
+	if err != nil {
+		t.Skipf("family-usage protocol unavailable: %v", err)
+	}
+	if !bytes.Equal(ours, theirs) {
+		t.Fatal("protocol.go drifted from community-plugins/family-usage/protocol.go")
+	}
+}
+
+func testPermit(now time.Time) permit {
+	salt := digest(strings.Repeat("a", 64))
+	return permit{Salt: salt, Code: proof(salt, account)[:16], From: now.Add(-time.Hour).UnixMilli(), Until: now.Add(time.Hour).UnixMilli()}
+}
+
+func testPaths(t *testing.T) paths {
+	t.Helper()
+	t.Setenv("ORCA_USER_DATA_PATH", "")
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+	t.Setenv("PATH", "")
+	home := t.TempDir()
+	return paths{
+		home:    home,
+		roaming: t.TempDir(),
+		local:   t.TempDir(),
+		data:    t.TempDir(),
+		cache:   t.TempDir(),
+		config:  t.TempDir(),
+	}
+}
+
+func stubIdentity(t *testing.T, login string) {
+	t.Helper()
+	previous := identitySource
+	identitySource = func() string { return login }
+	t.Cleanup(func() { identitySource = previous })
+}
+
+func field(num int, raw []byte) []byte {
+	tag := binary.AppendUvarint(nil, uint64(num<<3|2))
+	return append(binary.AppendUvarint(tag, uint64(len(raw))), raw...)
+}
+
+func varintField(num int, value uint64) []byte {
+	tag := binary.AppendUvarint(nil, uint64(num<<3))
+	return binary.AppendUvarint(tag, value)
+}
+
+func writeStep(t *testing.T, appDir, conversation, responseID, model string, at time.Time, counts tokens) {
+	t.Helper()
+	folder := filepath.Join(appDir, "conversations")
+	if err := os.MkdirAll(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(folder, conversation+".db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("CREATE TABLE IF NOT EXISTS steps(idx INTEGER PRIMARY KEY, metadata BLOB)")
+	exec("CREATE TABLE IF NOT EXISTS gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)")
+	var generator int
+	if err := db.QueryRow("SELECT COALESCE(MAX(idx),-1)+1 FROM gen_metadata").Scan(&generator); err != nil {
+		t.Fatal(err)
+	}
+	exec("INSERT INTO gen_metadata(idx,data) VALUES(?,?)", generator, field(1, field(19, []byte(model))))
+	meta := varintField(2, uint64(counts.Input))
+	meta = append(meta, varintField(3, uint64(counts.Output))...)
+	meta = append(meta, varintField(4, uint64(counts.Write))...)
+	meta = append(meta, varintField(5, uint64(counts.Read))...)
+	meta = append(meta, field(11, []byte(responseID))...)
+	seconds := func(stamp time.Time) []byte {
+		return varintField(1, uint64(stamp.Unix()))
+	}
+	raw := field(1, seconds(at))
+	raw = append(raw, field(8, seconds(at.Add(time.Second)))...)
+	raw = append(raw, field(9, meta)...)
+	location := varintField(2, 1)
+	if generator != 0 {
+		location = append(location, varintField(3, uint64(generator))...)
+	}
+	raw = append(raw, field(20, location)...)
+	exec("INSERT INTO steps(metadata) VALUES(?)", raw)
+	exec("INSERT INTO steps(metadata) VALUES(?)", raw)
+}
+
+func writeLog(t *testing.T, appDir, login string, responseIDs ...string) {
+	t.Helper()
+	folder := filepath.Join(appDir, "log")
+	if err := os.MkdirAll(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	text := "I1218 09:05:20.275008       1 server_oauth.go:215] applyAuthResult: email=" + login + ", authMethod=consumer, quotaProject=\r\n"
+	for _, responseID := range responseIDs {
+		text += "I1218 09:05:22.330498    1855 http_helpers.go:92] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: trace-id ResponseID: " + responseID + "\r\n"
+	}
+	if err := os.WriteFile(filepath.Join(folder, "acp-server-20261218_090522-7340.log"), []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func quotaDocument(now time.Time) []byte {
+	reset := now.Add(3 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"` + reset + `"}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5","buckets":[{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1}]}]}}}`)
+}
+
+func cacheQuota(t *testing.T, dirs paths, now time.Time) {
+	t.Helper()
+	cacheQuotaDocument(t, dirs, now, quotaDocument(now))
+}
+
+func cacheQuotaDocument(t *testing.T, dirs paths, now time.Time, document []byte) {
+	t.Helper()
+	var member membership
+	if err := dirs.load(authorizationFile, &member); err != nil {
+		t.Fatal(err)
+	}
+	cached := quotaCache{At: now.UnixMilli(), Raw: string(document), Binding: member.localBinding(account)}
+	if err := writeJSON(filepath.Join(dirs.data, quotaCacheFile), cached); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAppDataDir(t *testing.T) {
+	home := `C:\Users\tester`
+	valid := `C:\Users\tester\.gemini\antigravity-cli\brain\conv-1\.system_generated\logs\transcript.jsonl`
+	if got := appDataDir(valid, home); got != `C:\Users\tester\.gemini\antigravity-cli` {
+		t.Fatalf("unexpected app data dir %q", got)
+	}
+	tilded := `~/.gemini/antigravity/brain/conv-1/.system_generated/logs/transcript.jsonl`
+	if got := appDataDir(tilded, home); got == "" || !strings.HasSuffix(strings.ToLower(got), "antigravity") {
+		t.Fatalf("tilde transcript path rejected: %q", got)
+	}
+	for _, bad := range []string{"", `C:\Windows\brain\conv\\.system_generated\logs\transcript.jsonl`, `C:\Users\tester\elsewhere\brain\conv\.system_generated\logs\transcript.jsonl`, `C:\Users\tester\.gemini\antigravity\brain\conv\logs\transcript.jsonl`} {
+		if got := appDataDir(bad, home); got != "" {
+			t.Fatalf("accepted %q as %q", bad, got)
+		}
+	}
+}
+
+func TestResponseEvidenceAndDedupe(t *testing.T) {
+	dirs := testPaths(t)
+	now := time.Now()
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(t, cli, account, "response-logged")
+	writeStep(t, cli, "conv-1", "response-logged", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 100000, Output: 30000, Read: 1000000})
+	writeStep(t, cli, "conv-1", "response-anchored", "gemini-4-carbon-d", now.Add(-9*time.Minute), tokens{Input: 100000, Output: 10000})
+	writeStep(t, cli, "conv-unanchored", "response-orphan", "gemini-4-neon-d", now.Add(-8*time.Minute), tokens{Input: 500000, Output: 10000})
+	desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
+	at := now.Add(-8 * time.Minute).Truncate(time.Second)
+	const desktopID = "response-desktop"
+	writeStep(t, desktop, "desktop", desktopID, "gemini-4-neon-d", at, tokens{Input: 3000, Output: 100})
+	key := digest(desktopID)
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	book := anchorBook{Login: anchorBinding(account), Proofs: map[string]desktopProof{key: {
+		Owner: digest(key + account), From: at.Add(-time.Second).UnixNano(), At: at.Add(200 * time.Millisecond).UnixNano(), Until: at.Add(2 * time.Second).UnixNano(),
+	}}}
+	calls, skips := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, book, now.Add(-time.Hour), now)
+	if len(calls) != 2 {
+		direct := steps(t.Context(), filepath.Join(cli, "conversations", "conv-1.db"), now.Add(-time.Hour), now, func(call) bool { return true })
+		t.Fatalf("expected 2 verified calls, got %d (%+v) skips=%v direct=%d cliDirs=%v", len(calls), calls, skips, len(direct), dirs.cliDirs())
+	}
+	if _, ok := calls["response-logged"]; !ok {
+		t.Fatal("log-verified call missing")
+	}
+	if _, ok := calls[desktopID]; !ok {
+		t.Fatal("desktop response with matching login evidence missing")
+	}
+	if _, ok := calls["response-anchored"]; ok {
+		t.Fatal("another call in the same conversation cannot inherit ownership")
+	}
+	if _, ok := calls["response-orphan"]; ok {
+		t.Fatal("unanchored conversation was accepted")
+	}
+	if skips["unverified-conversation"] == 0 {
+		t.Fatal("skip reason not recorded")
+	}
+	// A different signed-in account must not reuse the anchors.
+	other, _ := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, "b@example.invalid", book, now.Add(-time.Hour), now)
+	if len(other) != 0 {
+		t.Fatalf("anchors leaked across accounts: %+v", other)
+	}
+}
+
+func TestCollectBuildsServerValidSnapshot(t *testing.T) {
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	now := time.Now().Truncate(time.Millisecond)
+	grant := testPermit(now)
+	member := membership{Server: "https://example.invalid", Scope: scope{CLI: true}, redemption: redemption{Permit: grant, Upload: strings.Repeat("e", 64)}}
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(t, cli, account, "response-00001", "response-00002", "response-00003")
+	writeStep(t, cli, "conv-1", "response-00001", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 100000, Output: 30000, Read: 1000000})
+	writeStep(t, cli, "conv-1", "response-00002", "gemini-4-helium", now.Add(-9*time.Minute), tokens{Input: 100000, Output: 10000, Read: 1000000})
+	writeStep(t, cli, "conv-1", "response-00003", "gemini-helium", now.Add(-8*time.Minute), tokens{Input: 100000, Output: 10000, Read: 1000000})
+	writeStep(t, cli, "conv-1", "response-old-01", "gemini-4-neon-d", now.Add(-2*time.Hour), tokens{Input: 100000, Output: 10000})
+	book := &bookFile{Pools: map[string][]bookWindow{}}
+	readings := parseUsage(quotaDocument(now), account, grant, now.UnixMilli())
+	pools := choosePools(readings, grant, now.UnixMilli())
+	if len(pools) != 1 || pools[0].Pool != "Gemini" || math.Abs(pools[0].Used-50) > 1e-6 {
+		t.Fatalf("unexpected pools: %+v", pools)
+	}
+	calls, _ := dirs.evidence(t.Context(), member.Scope, account, dirs.loadAnchors(), time.UnixMilli(grant.From), now)
+	report, _, err := dirs.collect(member, account, pools, calls, book, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Windows) != 1 {
+		t.Fatalf("missing window: %+v", report)
+	}
+	line := report.Windows[0]
+	if line.Pool != "Gemini" || line.Used != 50 || !line.Incomplete || line.Last == 0 {
+		t.Fatalf("unexpected window: %+v", line)
+	}
+	if math.Abs(line.Input-0.60) > 1e-9 || math.Abs(line.Output-0.60) > 1e-9 ||
+		math.Abs(line.Cache-0.30) > 1e-9 || line.Unpriced != 0 {
+		t.Fatalf("expected Neon and both Helium names to be priced in the weekly snapshot: %+v", line)
+	}
+	if len(line.Models) != 2 || line.Models[0].Model == "" || line.Models[1].Model == "" {
+		t.Fatalf("model breakdown missing from weekly snapshot: %+v", line.Models)
+	}
+	if !snapshotValid(report) || !grant.accepts(report) {
+		t.Fatalf("server rules reject our snapshot: %+v", report)
+	}
+	raw, _ := json.Marshal(report)
+	for _, forbidden := range []string{"@", "response-", "token"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("payload leaks %q", forbidden)
+		}
+	}
+}
+
+func TestClosedWindowRescanDoesNotCountSavedUsageTwice(t *testing.T) {
+	dirs := testPaths(t)
+	now := time.Now().Truncate(time.Millisecond)
+	reset := now.Add(time.Hour).UnixMilli()
+	closedEnd := reset - week
+	closedStart := closedEnd - week
+	grant := testPermit(now)
+	grant.From = closedStart - 1
+	member := membership{redemption: redemption{Permit: grant, Upload: strings.Repeat("e", 64)}}
+	prior := call{Model: "gemini-4-neon-d", At: time.UnixMilli(closedEnd).Add(-time.Hour), tokens: tokens{Input: 100000, Output: 10000}}
+	pools := []reading{{Pool: "Gemini", Read: now.UnixMilli(), Reset: reset, Used: 10, Models: []string{familyID(prior.Model)}}}
+	var saved amount
+	saved.add(prior, loadPrices(dirs.cache))
+	if saved.total() <= 0 {
+		t.Fatal("fixture must have a priced call")
+	}
+	book := dirs.loadBook(member)
+	book.Pools["Gemini"] = []bookWindow{{Start: closedStart, End: closedEnd, amount: saved}}
+	dirs.saveBook(book)
+
+	calls := map[string]call{"first": prior}
+	for _, expected := range []float64{saved.total(), 2 * saved.total()} {
+		report, _, err := dirs.collect(member, account, pools, calls, dirs.loadBook(member), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !snapshotValid(report) || !grant.accepts(report) || len(report.Windows) != 1 || len(report.Windows[0].Previous) != 1 {
+			t.Fatalf("invalid closed snapshot: %+v", report)
+		}
+		if actual := report.Windows[0].Previous[0].total(); math.Abs(actual-expected) > 1e-9 {
+			t.Fatalf("closed spend: got %v, want %v", actual, expected)
+		}
+		book.update(report)
+		dirs.saveBook(book)
+		calls["second"] = prior
+	}
+
+	member.Upload = strings.Repeat("f", 64)
+	if len(dirs.loadBook(member).Pools) != 0 {
+		t.Fatal("a different authorization must not inherit the prior snapshots")
+	}
+}
+
+// snapshotValid and permit.accepts mirror internal/family/report.go and
+// invite.go so tests fail if this plugin sends anything the family server
+// would refuse.
+func snapshotValid(snap snapshot) bool {
+	if snap.Basis != basis || snap.At <= 0 || len(snap.Windows) > 32 || snap.Windows == nil {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, window := range snap.Windows {
+		start := window.Reset - week
+		if !validPool(window.Pool) || seen[window.Pool] || len(window.Codes) == 0 || len(window.Codes) > 64 {
+			return false
+		}
+		for _, code := range window.Codes {
+			if !isHex(code, 16) {
+				return false
+			}
+		}
+		if window.Read <= 0 || window.Read > snap.At || window.Read < start || window.Read >= window.Reset ||
+			window.Used < 0 || window.Used > 100 || !amountValid(window.amount) || window.Last > snap.At || window.Last >= window.Reset ||
+			(window.Last != 0 && window.Last < start) || (window.Last == 0 && (window.total() > 0 || window.Unpriced > 0)) ||
+			(window.Last <= window.Read && window.total()-window.AtRead > 1e-7) || window.AtRead < 0 || window.AtRead > window.total()+1e-7 ||
+			len(window.Previous) > 4 {
+			return false
+		}
+		seen[window.Pool] = true
+		for _, previous := range window.Previous {
+			if previous.Start <= 0 || previous.Start >= previous.End || previous.End > start || previous.End-previous.Start > week || !amountValid(previous.amount) {
+				return false
+			}
+			start = previous.Start
+		}
+	}
+	return true
+}
+
+func validPool(name string) bool {
+	switch name {
+	case "Gemini", "Claude & GPT", "Claude", "GPT":
+		return true
+	}
+	return isHex(name, 16)
+}
+
+func amountValid(bill amount) bool {
+	return bill.Unpriced >= 0 && bill.Unpriced <= 1e8 && min(bill.Input, bill.Output, bill.Cache) >= 0 && bill.total() <= 1e8
+}
+
+func (grant permit) accepts(snap snapshot) bool {
+	if snap.At < grant.From || snap.At >= grant.Until {
+		return false
+	}
+	for _, window := range snap.Windows {
+		if len(window.Codes) != 1 || window.Codes[0] != grant.Code || window.Read < grant.From ||
+			window.Last != 0 && window.Last < grant.From || window.Reset-week < grant.From && !window.Incomplete {
+			return false
+		}
+		for _, past := range window.Previous {
+			if past.Start < grant.From {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// fakeFamily is a local stand-in for internal/family that enforces the same
+// snapshot and permit rules and keeps one cumulative sample per member.
+type fakeFamily struct {
+	mu      sync.Mutex
+	secret  string
+	upload  string
+	permit  permit
+	uploads []snapshot
+	fail    bool
+	revoked bool
+	sample  map[string]sample
+}
+
+type sample struct {
+	at     int64
+	window window
+}
+
+func newFakeFamily(now time.Time) *fakeFamily {
+	return &fakeFamily{
+		secret: strings.Repeat("a", 64),
+		upload: strings.Repeat("b", 64),
+		permit: testPermit(now),
+		sample: map[string]sample{},
+	}
+}
+
+func (family *fakeFamily) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+	family.mu.Lock()
+	defer family.mu.Unlock()
+	if family.revoked {
+		rw.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	token := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+	switch req.URL.Path {
+	case "/v1/redeem":
+		if token != proof(family.secret, account) {
+			rw.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		json.NewEncoder(rw).Encode(redemption{Permit: family.permit, Upload: family.upload})
+	case "/v1/check":
+		if token != family.upload || req.ContentLength != 0 || req.URL.RawQuery != "" {
+			rw.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if req.Header.Get("Accept") == reportMediaType {
+			report := familyReport{Group: "Group", UploadAllowed: true, Now: time.Now().UnixMilli(), Members: []memberRow{{Name: "Other"}, {Name: "Alice", You: true}}}
+			if len(family.uploads) > 0 {
+				latest := family.uploads[len(family.uploads)-1]
+				for _, line := range latest.Windows {
+					report.Pools = append(report.Pools, memberPool{Name: line.Pool, Read: line.Read, Reset: line.Reset, Used: &line.Used})
+					report.Members[1].Usage = append(report.Members[1].Usage, memberUse{Pool: line.Pool, At: latest.At, amount: line.amount})
+				}
+			}
+			rw.Header().Set("Content-Type", reportMediaType)
+			if (req.Header.Get("X-Magpie-Family-Limits") == "1" || req.Header.Get("X-Magpie-Family-Metrics") == "1") && len(report.Pools) > 0 {
+				pool := report.Pools[0]
+				report.Limits = map[string]memberLimit{
+					pool.Name: {Reset: pool.Reset, CapacityX: 20},
+				}
+			}
+			json.NewEncoder(rw).Encode(report)
+			return
+		}
+		json.NewEncoder(rw).Encode(family.permit)
+	case "/v1/usage":
+		if token != family.upload {
+			rw.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if family.fail {
+			rw.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		body, _ := io.ReadAll(io.LimitReader(req.Body, 258<<10))
+		var snap snapshot
+		if !strict(body, &snap) || !snapshotValid(snap) || !family.permit.accepts(snap) {
+			rw.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		family.uploads = append(family.uploads, snap)
+		for _, window := range snap.Windows {
+			before, exists := family.sample[account]
+			if !exists {
+				family.sample[account] = sample{at: snap.At, window: window}
+				continue
+			}
+			if snap.At <= before.at && window.Reset >= before.window.Reset {
+				continue
+			}
+			if window.Read < before.window.Read || window.Reset != before.window.Reset {
+				continue
+			}
+			if window.total() < before.window.total() {
+				window = before.window
+			}
+			family.sample[account] = sample{at: snap.At, window: window}
+		}
+		rw.WriteHeader(http.StatusNoContent)
+	default:
+		rw.WriteHeader(http.StatusForbidden)
+	}
+}
+
+func TestSyncLifecycle(t *testing.T) {
+	now := time.Now()
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	defer server.Close()
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(t, cli, account, "response-00001")
+	writeStep(t, cli, "conv-1", "response-00001", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 100000, Output: 30000, Read: 1000000})
+	invite := server.URL + "#" + family.secret + family.permit.Code
+	st, err := dirs.join(invite, scope{CLI: true})
+	if err != nil || st.State != "waiting" {
+		t.Fatalf("join failed: %v %+v", err, st)
+	}
+	cacheQuota(t, dirs, now)
+	if st := dirs.syncRun(false); st.State != "sent" || len(family.uploads) != 1 {
+		t.Fatalf("first sync failed: %+v uploads=%d", st, len(family.uploads))
+	}
+	if st := dirs.syncRun(false); st.State != "sent" || len(family.uploads) != 1 {
+		t.Fatalf("sync ran before it was due: %+v uploads=%d", st, len(family.uploads))
+	}
+	if st := dirs.syncRun(true); st.State != "sent" || len(family.uploads) != 2 {
+		t.Fatalf("forced sync failed: %+v uploads=%d", st, len(family.uploads))
+	}
+	if math.Abs(family.sample[account].window.total()-family.uploads[0].Windows[0].total()) > 1e-9 || family.sample[account].window.total() <= 0 {
+		t.Fatalf("member ledger changed on duplicate upload: %+v", family.sample[account].window)
+	}
+	// Offline: snapshot is queued and retried with backoff.
+	family.fail = true
+	if st := dirs.syncRun(true); st.State != "offline" || !st.Pending || st.Retry != 15000 {
+		t.Fatalf("offline did not queue: %+v", st)
+	}
+	if st := dirs.syncRun(true); st.State != "offline" || st.Retry != 30000 {
+		t.Fatalf("backoff did not double: %+v", st)
+	}
+	family.fail = false
+	if st := dirs.syncRun(true); st.State != "sent" || st.Pending || len(family.uploads) != 3 {
+		t.Fatalf("pending snapshot was not flushed: %+v uploads=%d", st, len(family.uploads))
+	}
+	// Revoked on the server: local authorization must be wiped.
+	family.revoked = true
+	if st := dirs.syncRun(true); st.State != "denied" {
+		t.Fatalf("revocation not honoured: %+v", st)
+	}
+	for _, name := range []string{authorizationFile, stateFile, anchorFile, historyFile, quotaCacheFile, personalFile} {
+		if _, err := os.Stat(filepath.Join(dirs.data, name)); !os.IsNotExist(err) {
+			t.Fatalf("revocation left %s behind", name)
+		}
+	}
+}
+
+func TestIdentitySwitchAndStop(t *testing.T) {
+	now := time.Now()
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	defer server.Close()
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(t, cli, account, "response-00001")
+	writeStep(t, cli, "conv-1", "response-00001", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 100000, Output: 30000, Read: 1000000})
+	invite := server.URL + "#" + family.secret + family.permit.Code
+	if _, err := dirs.join(invite, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	cacheQuota(t, dirs, now)
+	identitySource = func() string { return "b@example.invalid" }
+	if st := dirs.syncRun(true); st.State != "identity" || len(family.uploads) != 0 {
+		t.Fatalf("wrong account uploaded: %+v", st)
+	}
+	identitySource = func() string { return account }
+	if st := dirs.syncRun(true); st.State != "sent" {
+		t.Fatalf("restored account failed: %+v", st)
+	}
+	if st := dirs.stopWithConsent(false); st.State != "invite" {
+		t.Fatalf("stop without consent accepted: %+v", st)
+	}
+	if st := dirs.stopWithConsent(true); st.State != "off" {
+		t.Fatalf("stop failed: %+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(dirs.data, authorizationFile)); !os.IsNotExist(err) {
+		t.Fatal("stop left authorization")
+	}
+}
+
+func TestPinnedLeafAndRedirect(t *testing.T) {
+	var client http.Client
+	_ = client
+	member := membership{Server: "https://example.invalid", Cert: "bad", redemption: redemption{Upload: strings.Repeat("a", 64)}}
+	if _, err := member.transport(); err == nil {
+		t.Fatal("bad pin accepted")
+	}
+	member.Cert = ""
+	for _, bad := range []string{"http://example.invalid", "https://one.invalid@two.invalid", "https://example.invalid/path"} {
+		member.Server = bad
+		if _, err := member.transport(); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}
