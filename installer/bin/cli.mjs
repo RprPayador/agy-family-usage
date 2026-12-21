@@ -18,14 +18,18 @@ import { createInterface } from 'node:readline/promises';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-const INSTALLER_VERSION = '0.4.6';
-const DEFAULT_VERSION = '0.4.6';
+const INSTALLER_VERSION = '0.4.7';
+const DEFAULT_VERSION = '0.4.7';
 const DEFAULT_MIRROR_URL = (process.env.AGY_USAGE_MIRROR_URL || '').trim();
 const GITHUB_RELEASE_BASE =
   'https://github.com/RprPayador/agy-family-usage/releases/download';
 
 // Built-in pinned release digests for offline-safe SHA-256 verification.
 const KNOWN_RELEASES = Object.freeze({
+  '0.4.7': {
+    sha256: '448f7f50e0b573a73acbbb34dd1f3a0308de8ceb7316bb2c0002d0d4cd35ec98',
+    size: 4805018,
+  },
   '0.4.6': {
     sha256: 'cc4d5d3444c9c76d16d66c4ae85dd9542a180c885b39dad59b25053385c9e27c',
     size: 4805024,

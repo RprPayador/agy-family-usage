@@ -2,7 +2,7 @@
 param(
     [string]$Invite = $env:AGY_USAGE_INVITE,
     [string]$Source = $(if ($env:AGY_USAGE_SOURCE) { $env:AGY_USAGE_SOURCE } else { 'auto' }),
-    [string]$Version = $(if ($env:AGY_USAGE_VERSION) { $env:AGY_USAGE_VERSION } else { '0.4.6' }),
+    [string]$Version = $(if ($env:AGY_USAGE_VERSION) { $env:AGY_USAGE_VERSION } else { '0.4.7' }),
     [string]$Mirror = $(if ($env:AGY_USAGE_MIRROR_URL) { $env:AGY_USAGE_MIRROR_URL } else { '' }),
     [string]$Dir = $env:AGY_USAGE_DIR,
     [string]$Scope = 'cli,desktop',
@@ -18,9 +18,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$InstallerVersion = '0.4.6'
+$InstallerVersion = '0.4.7'
 $GitHubReleaseBase = 'https://github.com/RprPayador/agy-family-usage/releases/download'
 $KnownReleases = @{
+    '0.4.7' = @{
+        Sha256 = '448f7f50e0b573a73acbbb34dd1f3a0308de8ceb7316bb2c0002d0d4cd35ec98'
+        Size   = 4805018L
+    }
     '0.4.6' = @{
         Sha256 = 'cc4d5d3444c9c76d16d66c4ae85dd9542a180c885b39dad59b25053385c9e27c'
         Size   = 4805024L
@@ -82,7 +86,7 @@ agy-usage Windows 一键安装脚本 v$InstallerVersion
   -Invite / --invite "<邀请串>"   安装后自动调用 agy-usage.exe join 加入家庭组
   -Source / --source <auto|github|mirror>
                                   下载源策略，默认 auto（默认 GitHub Release；若配置了 -Mirror 则优先镜像并自动回退 GitHub）
-  -Version / --version <版本号>   插件版本，默认 0.4.6
+  -Version / --version <版本号>   插件版本，默认 0.4.7
   -Mirror / --mirror <URL>        可选自定义镜像基地址（或设置环境变量 AGY_USAGE_MIRROR_URL）
   -Dir / --dir <目标目录>         解压目录，默认 %LOCALAPPDATA%\agy-usage-plugin\agy-usage
   -Scope / --scope <范围>         上报范围，默认 cli,desktop
