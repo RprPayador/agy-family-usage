@@ -1,0 +1,516 @@
+package main
+
+import (
+	"cmp"
+	"encoding/json"
+	"maps"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const basis = "agy-bound-week-usd-v3"
+
+type reading struct {
+	Pool        string
+	Read, Reset int64
+	Used        float64
+	Models      []string
+	Recovered   bool
+}
+
+func (record reading) current(grant permit, now int64) bool {
+	return record.Pool != "" && record.Read >= grant.From && record.Read <= now && record.Reset > now &&
+		record.Reset-week <= record.Read && record.Used >= 0 && record.Used <= 100
+}
+
+type fraction struct {
+	Left  *float64 `json:"remainingFraction"`
+	Alt   *float64 `json:"remaining_fraction"`
+	Case  string
+	Value *float64
+}
+
+type bucket struct {
+	fraction
+	Remaining            fraction
+	Window, ID, BucketID string
+	LegacyID             string          `json:"bucket_id"`
+	Reset                json.RawMessage `json:"resetTime"`
+	LegacyReset          json.RawMessage `json:"reset_time"`
+	Disabled             bool
+}
+
+func (item bucket) left() (float64, bool) {
+	for _, value := range []*float64{item.Left, item.Alt, item.Remaining.Left, item.Remaining.Alt} {
+		if value != nil {
+			return *value, *value >= 0 && *value <= 1
+		}
+	}
+	if item.Remaining.Case == "remainingFraction" && item.Remaining.Value != nil {
+		value := *item.Remaining.Value
+		return value, value >= 0 && value <= 1
+	}
+	return 0, false
+}
+
+func (item bucket) deadline() int64 {
+	raw := item.Reset
+	if len(raw) == 0 {
+		raw = item.LegacyReset
+	}
+	text := strings.Trim(string(raw), `"`)
+	if stamp, err := time.Parse(time.RFC3339Nano, text); err == nil {
+		return stamp.UnixMilli()
+	}
+	num, err := strconv.ParseInt(text, 10, 64)
+	if err != nil || num <= 0 {
+		return 0
+	}
+	if num < 1e11 {
+		num *= 1000
+	}
+	return num
+}
+
+var modelName = regexp.MustCompile(`(?i)\b(?:(?:gemini|claude|gpt)[ -]+(?:[a-z]+[ -]+)?\d+(?:\.\d+)?(?:[ -]+(?:neon|argon|carbon|helium|hydrogen|flash(?:[ -]+lite)?|pro|opus|sonnet|haiku|oss))?|gemini[ -]+(?:neon|argon|carbon|helium|hydrogen))\b`)
+
+func parseUsage(raw []byte, login string, grant permit, now int64) []reading {
+	var report struct {
+		Status, Email string
+		Command       struct {
+			Name string
+			Data struct {
+				Email  string
+				Groups []struct {
+					DisplayName, Name, Description string
+					LegacyName                     string `json:"display_name"`
+					Buckets                        []bucket
+				}
+			}
+		}
+	}
+	if json.Unmarshal(raw, &report) != nil || report.Status != "SUCCESS" || report.Command.Name != "usage" {
+		return nil
+	}
+	for _, email := range []string{report.Email, report.Command.Data.Email} {
+		if email != "" && normalize(email) != login {
+			return nil
+		}
+	}
+	var result []reading
+	for _, group := range report.Command.Data.Groups {
+		name := group.DisplayName
+		if name == "" {
+			name = group.LegacyName
+		}
+		if name == "" {
+			name = group.Name
+		}
+		pool := strings.ReplaceAll(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(name), " models"), " Models"), " and ", " & ")
+		models := modelName.FindAllString(group.Description, -1)
+		if len(models) == 0 {
+			models = modelName.FindAllString(pool, -1)
+		}
+		for index, model := range models {
+			models[index] = strings.ReplaceAll(normalize(model), " ", "-")
+			if name, found := strings.CutPrefix(models[index], "gemini-"); found &&
+				slices.Contains([]string{"neon", "argon", "carbon", "helium", "hydrogen"}, name) {
+				models[index] = "gemini-4-" + name
+			}
+			if strings.HasPrefix(models[index], "claude-") {
+				models[index] = strings.ReplaceAll(models[index], ".", "-")
+			}
+		}
+		for _, item := range group.Buckets {
+			id := normalize(item.BucketID + item.LegacyID + item.ID)
+			if id == "" || item.Disabled {
+				continue
+			}
+			switch normalize(item.Window) {
+			case "weekly", "week", "7d", "seven_days", "seven days":
+			case "":
+				if !strings.HasSuffix(id, "weekly") && !strings.HasSuffix(id, "7d") {
+					continue
+				}
+			default:
+				continue
+			}
+			left, ok := item.left()
+			record := reading{Pool: pool, Read: now, Reset: item.deadline(), Models: models, Used: math.Round((1-left)*1e8) / 1e6}
+			if ok && record.current(grant, now) {
+				result = append(result, record)
+			}
+		}
+	}
+	return result
+}
+
+type localQuotaReading struct {
+	Pool         string
+	Read         int64
+	Reset        int64
+	Used         float64
+	SessionUsed  *float64
+	SessionReset int64
+	Models       []string
+}
+
+// parseLocalUsage parses `agy usage --output-format json` for live local panel
+// display, capturing both 7d weekly and 5h session quotas as well as
+// untriggered (reset == 0) pools. Upload snapshots continue to use parseUsage.
+func parseLocalUsage(raw []byte, login string, grant permit, now int64) []localQuotaReading {
+	if len(raw) == 0 || now < grant.From {
+		return nil
+	}
+	var report struct {
+		Status, Email string
+		Command       struct {
+			Name string
+			Data struct {
+				Email  string
+				Groups []struct {
+					DisplayName, Name, Description string
+					LegacyName                     string `json:"display_name"`
+					Buckets                        []bucket
+				}
+			}
+		}
+	}
+	if json.Unmarshal(raw, &report) != nil || report.Status != "SUCCESS" || report.Command.Name != "usage" {
+		return nil
+	}
+	for _, email := range []string{report.Email, report.Command.Data.Email} {
+		if email != "" && normalize(email) != login {
+			return nil
+		}
+	}
+	byPool := map[string]*localQuotaReading{}
+	for _, group := range report.Command.Data.Groups {
+		name := group.DisplayName
+		if name == "" {
+			name = group.LegacyName
+		}
+		if name == "" {
+			name = group.Name
+		}
+		pool := poolID(strings.ReplaceAll(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(name), " models"), " Models"), " and ", " & "))
+		if pool == "" {
+			continue
+		}
+		models := modelName.FindAllString(group.Description, -1)
+		if len(models) == 0 {
+			models = modelName.FindAllString(name, -1)
+		}
+		for index, model := range models {
+			models[index] = strings.ReplaceAll(normalize(model), " ", "-")
+			if short, found := strings.CutPrefix(models[index], "gemini-"); found &&
+				slices.Contains([]string{"neon", "argon", "carbon", "helium", "hydrogen"}, short) {
+				models[index] = "gemini-4-" + short
+			}
+			if strings.HasPrefix(models[index], "claude-") {
+				models[index] = strings.ReplaceAll(models[index], ".", "-")
+			}
+		}
+		var hasWeekly bool
+		var weeklyUsed float64
+		var weeklyReset int64
+		var sessUsed *float64
+		var sessReset int64
+		for _, item := range group.Buckets {
+			id := normalize(item.BucketID + item.LegacyID + item.ID)
+			if id == "" || item.Disabled {
+				continue
+			}
+			left, ok := item.left()
+			if !ok {
+				continue
+			}
+			used := math.Round((1-left)*1e8) / 1e6
+			win := normalize(item.Window)
+			switch win {
+			case "weekly", "week", "7d", "seven_days", "seven days":
+				hasWeekly = true
+				weeklyUsed = used
+				weeklyReset = item.deadline()
+			case "5h", "five_hours", "five hours", "session":
+				v := used
+				sessUsed = &v
+				sessReset = item.deadline()
+			case "":
+				if strings.HasSuffix(id, "weekly") || strings.HasSuffix(id, "7d") {
+					hasWeekly = true
+					weeklyUsed = used
+					weeklyReset = item.deadline()
+				} else if strings.HasSuffix(id, "5h") || strings.HasSuffix(id, "session") {
+					v := used
+					sessUsed = &v
+					sessReset = item.deadline()
+				}
+			}
+		}
+		if !hasWeekly {
+			continue
+		}
+		if weeklyReset != 0 && (weeklyReset <= now || weeklyReset-week > now) {
+			continue
+		}
+		entry := byPool[pool]
+		if entry == nil {
+			entry = &localQuotaReading{
+				Pool:         pool,
+				Read:         now,
+				Reset:        weeklyReset,
+				Used:         weeklyUsed,
+				SessionUsed:  sessUsed,
+				SessionReset: sessReset,
+				Models:       models,
+			}
+			byPool[pool] = entry
+		} else {
+			if sessUsed != nil && entry.SessionUsed == nil {
+				entry.SessionUsed = sessUsed
+				entry.SessionReset = sessReset
+			}
+			for _, m := range models {
+				if !slices.Contains(entry.Models, m) {
+					entry.Models = append(entry.Models, m)
+				}
+			}
+		}
+	}
+	var result []localQuotaReading
+	for _, key := range slices.Sorted(maps.Keys(byPool)) {
+		result = append(result, *byPool[key])
+	}
+	return result
+}
+
+func poolID(pool string) string {
+	switch pool {
+	case "Gemini", "Claude & GPT", "Claude", "GPT":
+		return pool
+	}
+	return digest(normalize(pool))[:16]
+}
+
+func choosePools(all []reading, grant permit, now int64) []reading {
+	var latest int64
+	for _, item := range all {
+		if item.current(grant, now) {
+			latest = max(latest, item.Read)
+		}
+	}
+	pools := map[string]reading{}
+	for _, item := range all {
+		if !item.current(grant, now) || item.Read != latest {
+			continue
+		}
+		if before, exists := pools[item.Pool]; exists {
+			if before.Reset != item.Reset || before.Used != item.Used {
+				return nil
+			}
+			item.Models = append(slices.Clone(item.Models), before.Models...)
+		}
+		if len(item.Models) == 0 {
+			for _, prior := range all {
+				if prior.Pool == item.Pool && prior.Reset == item.Reset && len(prior.Models) > 0 && prior.current(grant, now) {
+					item.Models = prior.Models
+					break
+				}
+			}
+		}
+		pools[item.Pool] = item
+	}
+	if len(pools) > 32 {
+		return nil
+	}
+	var result []reading
+	for _, key := range slices.Sorted(maps.Keys(pools)) {
+		result = append(result, pools[key])
+	}
+	return result
+}
+
+type bookWindow struct {
+	Start, End int64
+	amount
+}
+
+type bookFile struct {
+	Binding string                  `json:"binding"`
+	Pools   map[string][]bookWindow `json:"pools"`
+}
+
+func (dirs paths) loadBook(member membership) *bookFile {
+	binding := digest(member.Upload)
+	book := &bookFile{}
+	if !readJSON(filepath.Join(dirs.data, historyFile), 4<<20, book) || book.Binding != binding || book.Pools == nil {
+		book = &bookFile{Binding: binding, Pools: map[string][]bookWindow{}}
+	}
+	return book
+}
+
+func (dirs paths) saveBook(book *bookFile) {
+	if os.MkdirAll(dirs.data, 0700) != nil {
+		return
+	}
+	_ = writeJSON(filepath.Join(dirs.data, historyFile), book)
+}
+
+func (book *bookFile) update(report snapshot) {
+	if book.Pools == nil {
+		book.Pools = map[string][]bookWindow{}
+	}
+	for _, line := range report.Windows {
+		list := book.Pools[line.Pool]
+		if line.Last != 0 {
+			list = rememberWindow(list, bookWindow{Start: line.Reset - week, End: line.Reset, amount: line.amount})
+		}
+		for _, prior := range line.Previous {
+			list = rememberWindow(list, bookWindow{Start: prior.Start, End: prior.End, amount: prior.amount})
+		}
+		slices.SortFunc(list, func(left, right bookWindow) int {
+			if left.End == right.End {
+				return 0
+			}
+			if left.End > right.End {
+				return -1
+			}
+			return 1
+		})
+		if len(list) > 6 {
+			list = list[:6]
+		}
+		book.Pools[line.Pool] = list
+	}
+}
+
+func observedAmount(current, saved amount) amount {
+	if saved.total() > current.total() || saved.total() == current.total() && saved.Unpriced > current.Unpriced {
+		return saved
+	}
+	return current
+}
+
+func rememberWindow(list []bookWindow, entry bookWindow) []bookWindow {
+	for index, saved := range list {
+		if saved.Start == entry.Start && saved.End == entry.End {
+			list[index].amount = observedAmount(entry.amount, saved.amount)
+			return list
+		}
+	}
+	return append(list, entry)
+}
+
+func (dirs paths) collect(member membership, login string, pools []reading, calls map[string]call, book *bookFile, now time.Time) (snapshot, personalCache, error) {
+	report := snapshot{Basis: basis, At: now.UnixMilli()}
+	if !member.Permit.matches(login, report.At) {
+		return report, personalCache{}, identityMissing
+	}
+	personal := personalCache{Binding: member.localBinding(login), At: report.At}
+	remaining := maxPersonalBuckets
+	prices := loadPrices(dirs.cache)
+	var verified bool
+	for _, pool := range pools {
+		line := window{Pool: poolID(pool.Pool), Read: pool.Read, Reset: pool.Reset, Used: pool.Used, Codes: []string{member.Permit.Code}, Recovered: pool.Recovered}
+		bins := personalBins{}
+		byBucket := map[int64]usageBucket{}
+		start := pool.Reset - week
+		line.Incomplete = start < member.Permit.usageFrom()
+		current := start
+		var cached []amount
+		for _, prior := range book.Pools[line.Pool] {
+			if len(line.Previous) >= 4 {
+				break
+			}
+			if prior.End > current || prior.Start < member.Permit.usageFrom() || prior.Start >= prior.End || prior.End-prior.Start > week {
+				continue
+			}
+			line.Previous = append(line.Previous, closed{Start: prior.Start, End: prior.End, amount: amount{}})
+			cached = append(cached, prior.amount)
+			current = prior.Start
+		}
+		for _, row := range calls {
+			model := familyID(row.Model)
+			if !slices.Contains(pool.Models, model) || slices.ContainsFunc(pools, func(other reading) bool { return other.Pool != pool.Pool && slices.Contains(other.Models, model) }) {
+				continue
+			}
+			at := row.At.UnixMilli()
+			if at < member.Permit.usageFrom() || at > report.At || at >= pool.Reset {
+				continue
+			}
+			if at >= start {
+				before := line.total()
+				part, ok := line.addPart(row, prices)
+				usd := 0.0
+				if ok {
+					usd = part.total()
+					sec := row.At.Unix()
+					if sec > 0 {
+						bAt := sec - (sec % bucketSeconds)
+						b := byBucket[bAt]
+						b.At = bAt
+						b.Input += part.Input
+						b.Output += part.Output
+						b.Cache += part.Cache
+						b.InputTokens += part.InputTokens
+						b.OutputTokens += part.OutputTokens
+						b.CacheTokens += part.CacheTokens
+						byBucket[bAt] = b
+					}
+				}
+				if len(bins) <= remaining {
+					bins.add(row, model, max(start, member.Permit.usageFrom()), usd)
+				}
+				line.Last = max(line.Last, at)
+				if at <= line.Read {
+					line.AtRead += line.total() - before
+				}
+				verified = true
+			} else {
+				for index, prior := range line.Previous {
+					if prior.Start <= at && at < prior.End {
+						line.Previous[index].add(row, prices)
+						verified = true
+					}
+				}
+			}
+		}
+		if len(byBucket) > 0 && len(byBucket) <= maxBuckets {
+			buckets := make([]usageBucket, 0, len(byBucket))
+			for _, b := range byBucket {
+				if b.total() > 0 || b.totalTokens() > 0 {
+					buckets = append(buckets, b)
+				}
+			}
+			slices.SortFunc(buckets, func(left, right usageBucket) int {
+				return cmp.Compare(left.At, right.At)
+			})
+			line.Buckets = buckets
+		}
+		if len(bins) > remaining {
+			bins = nil
+		}
+		remaining -= len(bins)
+		personal.Samples = append(personal.Samples, bins.sample(line))
+		for index := range line.Previous {
+			prior := &line.Previous[index]
+			prior.amount = observedAmount(prior.amount, cached[index])
+			prior.Incomplete = prior.Start < member.Permit.usageFrom() || prior.Overlap
+			verified = verified || prior.total() > 0 || prior.Unpriced > 0
+		}
+		if line.Last != 0 || slices.ContainsFunc(line.Previous, func(prior closed) bool { return prior.total() > 0 || prior.Unpriced > 0 }) {
+			report.Windows = append(report.Windows, line)
+		}
+	}
+	if !verified {
+		return report, personal, noEvidence
+	}
+	return report, personal, nil
+}

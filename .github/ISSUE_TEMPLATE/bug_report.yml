@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a bug in agy-usage or its installer
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Plugin Version
+      placeholder: "e.g. 0.4.6"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly. Do NOT paste invite codes, tokens, or personal emails.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: "1. ...\n2. ..."
+    validations:
+      required: true

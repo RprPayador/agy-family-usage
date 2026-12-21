@@ -1,0 +1,112 @@
+package main
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	familyupdate "github.com/RprPayador/agy-family-usage/internal/update"
+)
+
+func seedSignedPluginDir(t *testing.T, ver string, priv ed25519.PrivateKey) string {
+	t.Helper()
+	dir := t.TempDir()
+	files := map[string]string{
+		"agy-usage.exe":   "official-signed-binary-" + ver,
+		"hooks.json":      `{"agy-family-usage":{"SessionStart":[]}}`,
+		"mcp_config.json": `{"mcpServers":{}}`,
+		"plugin.json":     `{"name":"agy-usage","version":"` + ver + `"}`,
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, err := familyupdate.SignManifest(dir, clientKind, ver, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestIntegrityValidAndTampered(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
+	dir := seedSignedPluginDir(t, "0.4.6", priv)
+	exe := filepath.Join(dir, "agy-usage.exe")
+
+	// 1. Valid signed install passes and populates all headers.
+	rep := assessIntegrityAt(exe, dir, "", "0.4.6", pubHex)
+	if !rep.ManifestOK || len(rep.ManifestIssues) != 0 {
+		t.Fatalf("expected valid integrity, got %+v", rep)
+	}
+	hdrs := rep.headers()
+	if hdrs[hdrClientVersion] != "0.4.6" || len(hdrs[hdrClientHash]) != 64 || len(hdrs[hdrClientManifestHash]) != 64 || len(hdrs[hdrClientManifestSig]) != 128 {
+		t.Fatalf("unexpected headers: %+v", hdrs)
+	}
+
+	// 2. Tampering hooks.json on disk is caught immediately.
+	if err := os.WriteFile(filepath.Join(dir, "hooks.json"), []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tamperedHooks := assessIntegrityAt(exe, dir, "", "0.4.6", pubHex)
+	if tamperedHooks.ManifestOK || !slices.Contains(tamperedHooks.ManifestIssues, "hooks.json") {
+		t.Fatalf("expected hooks.json tamper detection, got %+v", tamperedHooks)
+	}
+
+	// 3. Mismatched binary hash is caught immediately.
+	dir2 := seedSignedPluginDir(t, "0.4.6", priv)
+	otherExe := filepath.Join(t.TempDir(), "custom-agy-usage.exe")
+	if err := os.WriteFile(otherExe, []byte("custom-modified-binary"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mismatch := assessIntegrityAt(otherExe, dir2, "", "0.4.6", pubHex)
+	if mismatch.ManifestOK || !slices.Contains(mismatch.ManifestIssues, "agy-usage.exe") {
+		t.Fatalf("expected binary mismatch detection, got %+v", mismatch)
+	}
+
+	// 4. Staged auto-update binary (0.4.7) running from plugin-updates/ verifies via signed Release + plugin-root manifest.
+	dataDir := t.TempDir()
+	updDir := filepath.Join(dataDir, "plugin-updates")
+	if err := os.MkdirAll(updDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	stagedPayload := []byte("official-signed-binary-0.4.7")
+	stagedPath := filepath.Join(updDir, "agy-0.4.7.exe")
+	if err := os.WriteFile(stagedPath, stagedPayload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(stagedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := familyupdate.Describe(clientKind, "0.4.7", f, priv)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relRaw, _ := json.Marshal(rel)
+	if err := os.WriteFile(filepath.Join(updDir, "agy.json"), relRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	staged := assessIntegrityAt(stagedPath, dir2, dataDir, "0.4.7", pubHex)
+	if !staged.ManifestOK || staged.ManifestSig != rel.Signature || staged.BinaryHash != rel.SHA256 {
+		t.Fatalf("expected staged update verification to pass, got %+v", staged)
+	}
+}

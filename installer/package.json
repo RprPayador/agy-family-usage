@@ -1,0 +1,40 @@
+{
+  "name": "agy-usage-installer",
+  "version": "0.4.6",
+  "description": "One-command Windows installer for the official signed agy-usage Antigravity family usage plugin with GitHub Releases default and SHA-256 verification.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "agy-usage-installer": "bin/cli.mjs"
+  },
+  "files": [
+    "bin/cli.mjs",
+    "install.ps1",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "keywords": [
+    "antigravity",
+    "agy",
+    "agy-usage",
+    "agy-family-usage",
+    "installer"
+  ],
+  "homepage": "https://github.com/RprPayador/agy-family-usage#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RprPayador/agy-family-usage.git",
+    "directory": "installer"
+  },
+  "bugs": {
+    "url": "https://github.com/RprPayador/agy-family-usage/issues"
+  }
+}

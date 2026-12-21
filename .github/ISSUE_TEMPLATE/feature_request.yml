@@ -1,0 +1,16 @@
+name: Feature Request
+description: Propose an enhancement or new capability for agy-usage
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature Summary
+      description: Describe the improvement and why it helps family members.
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Proposed UX / Implementation Notes
+      placeholder: "Optional details or screenshots (redacted of personal data)"
