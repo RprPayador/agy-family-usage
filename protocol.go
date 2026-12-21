@@ -36,8 +36,14 @@ var (
 	identityMissing   = errors.New("identity")
 	invalidInvite     = errors.New("invite")
 	invalidStorage    = errors.New("storage")
-	noQuota           = errors.New("quota")
-	noEvidence        = errors.New("evidence")
+	noQuota            = errors.New("quota")
+	quotaNoExe         = errors.New("quota:no_exe")
+	quotaTimeout       = errors.New("quota:timeout")
+	quotaExecErr       = errors.New("quota:exec_err")
+	quotaParseErr      = errors.New("quota:parse_err")
+	quotaEmailMismatch = errors.New("quota:email_mismatch")
+	quotaNoReset       = errors.New("quota:no_reset")
+	noEvidence         = errors.New("evidence")
 	refreshFailed     = errors.New("refresh")
 	readOnly          = errors.New("view-only")
 	reportUnavailable = errors.New("report-unavailable")
@@ -502,6 +508,9 @@ func (member membership) policy(ctx context.Context, client, version, state stri
 		return clientPolicy{}, err
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusBadRequest && strings.HasPrefix(state, "quota:") {
+		return member.policy(ctx, client, version, noQuota.Error())
+	}
 	if response.StatusCode != http.StatusOK {
 		return clientPolicy{}, offline
 	}

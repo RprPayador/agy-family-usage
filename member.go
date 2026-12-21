@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -259,11 +260,36 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		return dirs.sent(&saved, st, time.Now())
 	}
 	saved.Pending = nil
-	quota := dirs.quota(ctx, member, login)
+	quota, quotaErr := dirs.quotaWithErr(ctx, member, login)
+	if quotaErr != nil && !isQuotaDiagnostic(quotaErr) {
+		return dirs.fail(&saved, st, quotaErr, time.Now())
+	}
 	now = time.Now()
-	pools := choosePools(parseUsage([]byte(quota.Raw), login, member.Permit, quota.At), member.Permit, now.UnixMilli())
+	var pools []reading
+	if quotaErr == nil {
+		var readings []reading
+		readings, quotaErr = parseUsageWithReason([]byte(quota.Raw), login, member.Permit, quota.At)
+		if quotaErr == nil {
+			pools = choosePools(readings, member.Permit, now.UnixMilli())
+			if len(pools) == 0 {
+				quotaErr = quotaNoReset
+			}
+		}
+	}
 	if len(pools) == 0 {
-		return dirs.fail(&saved, st, noQuota, now)
+		serverReport, repErr := member.report(ctx)
+		if repErr == nil {
+			now = time.Now()
+			pools = serverFallbackPools(serverReport, member.Permit, now.UnixMilli())
+		} else if errors.Is(repErr, denied) || errors.Is(repErr, integrityRejected) {
+			return dirs.fail(&saved, st, repErr, time.Now())
+		}
+	}
+	if len(pools) == 0 {
+		if quotaErr == nil {
+			quotaErr = noQuota
+		}
+		return dirs.fail(&saved, st, quotaErr, now)
 	}
 	book := dirs.loadBook(member)
 	calls, skips := dirs.evidence(ctx, member.Scope, login, dirs.loadAnchors(), time.UnixMilli(member.Permit.usageFrom()), now)
@@ -376,76 +402,174 @@ type quotaCache struct {
 }
 
 var usageSource func(context.Context, paths) []byte
+var usageSourceErr func(context.Context, paths) ([]byte, error)
+
+func isQuotaDiagnostic(err error) bool {
+	return errors.Is(err, noQuota) ||
+		errors.Is(err, quotaNoExe) ||
+		errors.Is(err, quotaTimeout) ||
+		errors.Is(err, quotaExecErr) ||
+		errors.Is(err, quotaParseErr) ||
+		errors.Is(err, quotaEmailMismatch) ||
+		errors.Is(err, quotaNoReset)
+}
 
 func (dirs paths) fetchUsage(ctx context.Context) []byte {
-	if usageSource != nil {
-		return usageSource(ctx, dirs)
+	raw, _ := dirs.fetchUsageWithErr(ctx)
+	return raw
+}
+
+func (dirs paths) fetchUsageWithErr(ctx context.Context) ([]byte, error) {
+	if usageSourceErr != nil {
+		raw, err := usageSourceErr(ctx, dirs)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, quotaTimeout
+			}
+			if isQuotaDiagnostic(err) {
+				return nil, err
+			}
+			return nil, quotaExecErr
+		}
+		return raw, nil
 	}
-	return dirs.runUsage(ctx)
+	if usageSource != nil {
+		raw := usageSource(ctx, dirs)
+		if raw == nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, quotaTimeout
+			}
+			return nil, quotaExecErr
+		}
+		return raw, nil
+	}
+	return dirs.runUsageWithErr(ctx)
 }
 
 // quota returns the weekly quota document from `agy usage`, cached for two
 // minutes so repeated hooks do not re-run the CLI.
 func (dirs paths) quota(ctx context.Context, member membership, login string) quotaCache {
-	return dirs.quotaWithTimeout(ctx, member, login, 25*time.Second)
+	cached, _ := dirs.quotaWithTimeoutErr(ctx, member, login, 25*time.Second)
+	return cached
+}
+
+func (dirs paths) quotaWithErr(ctx context.Context, member membership, login string) (quotaCache, error) {
+	return dirs.quotaWithTimeoutErr(ctx, member, login, 25*time.Second)
 }
 
 // localQuota reads local `agy usage` with a bounded timeout suitable for live
 // panel display overlay (reusing the same 2-minute bound quota cache).
 func (dirs paths) localQuota(ctx context.Context, member membership, login string) quotaCache {
-	return dirs.quotaWithTimeout(ctx, member, login, 10*time.Second)
+	cached, _ := dirs.quotaWithTimeoutErr(ctx, member, login, 10*time.Second)
+	return cached
 }
 
-func (dirs paths) quotaWithTimeout(ctx context.Context, member membership, login string, timeout time.Duration) quotaCache {
+func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, login string, timeout time.Duration) (quotaCache, error) {
 	binding := member.localBinding(login)
 	var cached quotaCache
 	if readJSON(filepath.Join(dirs.data, quotaCacheFile), 2<<20, &cached) && cached.Binding == binding && cached.Raw != "" {
 		if age := time.Now().UnixMilli() - cached.At; cached.At >= member.Permit.From && age >= 0 && age <= 2*60*1000 {
-			return cached
+			return cached, nil
 		}
 	}
 	run, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	raw := dirs.fetchUsage(run)
-	if raw == nil || dirs.guard(member, login, time.Now()) != nil {
-		return quotaCache{}
+	raw, err := dirs.fetchUsageWithErr(run)
+	if err != nil {
+		return quotaCache{}, err
+	}
+	if raw == nil {
+		return quotaCache{}, quotaExecErr
+	}
+	if guardErr := dirs.guard(member, login, time.Now()); guardErr != nil {
+		return quotaCache{}, guardErr
 	}
 	cached = quotaCache{At: time.Now().UnixMilli(), Raw: string(raw), Binding: binding}
 	if os.MkdirAll(dirs.data, 0700) == nil {
 		_ = writeJSON(filepath.Join(dirs.data, quotaCacheFile), cached)
 	}
-	return cached
+	return cached, nil
+}
+
+var usageEnvAllowlist = []string{
+	"SystemRoot", "WINDIR", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA",
+	"USERPROFILE", "HOME", "PATH", "PROGRAMDATA", "LANG", "COMSPEC",
+	"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+	"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+}
+
+func usageEnv(environ []string) []string {
+	allowed := make(map[string]bool, len(usageEnvAllowlist))
+	for _, name := range usageEnvAllowlist {
+		allowed[strings.ToUpper(name)] = true
+	}
+	var env []string
+	seen := map[string]bool{}
+	for _, entry := range environ {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok || val == "" {
+			continue
+		}
+		upper := strings.ToUpper(key)
+		if !allowed[upper] || seen[upper] {
+			continue
+		}
+		seen[upper] = true
+		env = append(env, key+"="+val)
+	}
+	return env
+}
+
+func (dirs paths) findAgyExe() string {
+	isRegular := func(path string) bool {
+		info, err := os.Stat(path)
+		return err == nil && info.Mode().IsRegular()
+	}
+	if dirs.local != "" {
+		if exe := filepath.Join(dirs.local, "agy", "bin", "agy.exe"); isRegular(exe) {
+			return exe
+		}
+	}
+	if found, err := exec.LookPath("agy.exe"); err == nil && isRegular(found) {
+		return found
+	}
+	if dirs.home != "" {
+		if exe := filepath.Join(dirs.home, ".local", "bin", "agy.exe"); isRegular(exe) {
+			return exe
+		}
+	}
+	return ""
 }
 
 func (dirs paths) runUsage(ctx context.Context) []byte {
-	exe := filepath.Join(dirs.local, "agy", "bin", "agy.exe")
-	if info, err := os.Stat(exe); err != nil || !info.Mode().IsRegular() {
-		found, err := exec.LookPath("agy.exe")
-		if err != nil {
-			return nil
-		}
-		exe = found
+	raw, _ := dirs.runUsageWithErr(ctx)
+	return raw
+}
+
+func (dirs paths) runUsageWithErr(ctx context.Context) ([]byte, error) {
+	exe := dirs.findAgyExe()
+	if exe == "" {
+		return nil, quotaNoExe
 	}
 	if os.MkdirAll(dirs.data, 0700) != nil {
-		return nil
+		return nil, quotaExecErr
 	}
 	run, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(run, exe, "usage", "--output-format", "json")
 	cmd.Dir = dirs.data
-	for _, name := range []string{"SystemRoot", "WINDIR", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "PATH", "PROGRAMDATA", "LANG", "COMSPEC"} {
-		if value := os.Getenv(name); value != "" {
-			cmd.Env = append(cmd.Env, name+"="+value)
-		}
-	}
+	cmd.Env = usageEnv(os.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 	var output bytes.Buffer
 	cmd.Stdout = &limitedWriter{buffer: &output, limit: 1 << 20}
 	cmd.WaitDelay = time.Second
-	if cmd.Run() != nil {
-		return nil
+	if err := cmd.Run(); err != nil {
+		if errors.Is(run.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, quotaTimeout
+		}
+		return nil, quotaExecErr
 	}
-	return output.Bytes()
+	return output.Bytes(), nil
 }
 
 type limitedWriter struct {

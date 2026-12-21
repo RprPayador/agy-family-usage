@@ -1,8 +1,8 @@
-[CmdletBinding(PositionalBinding = $false)]
+﻿[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$Invite = $env:AGY_USAGE_INVITE,
     [string]$Source = $(if ($env:AGY_USAGE_SOURCE) { $env:AGY_USAGE_SOURCE } else { 'auto' }),
-    [string]$Version = $(if ($env:AGY_USAGE_VERSION) { $env:AGY_USAGE_VERSION } else { '0.4.7' }),
+    [string]$Version = $(if ($env:AGY_USAGE_VERSION) { $env:AGY_USAGE_VERSION } else { '0.4.8' }),
     [string]$Mirror = $(if ($env:AGY_USAGE_MIRROR_URL) { $env:AGY_USAGE_MIRROR_URL } else { '' }),
     [string]$Dir = $env:AGY_USAGE_DIR,
     [string]$Scope = 'cli,desktop',
@@ -18,9 +18,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$InstallerVersion = '0.4.7'
+$InstallerVersion = '0.4.8'
 $GitHubReleaseBase = 'https://github.com/RprPayador/agy-family-usage/releases/download'
 $KnownReleases = @{
+    '0.4.8' = @{
+        Sha256 = '632b15cbef23a4fbc15496f3362a38f13a9e1fd862c849782b64a485818b8d1f'
+        Size   = 4815351L
+    }
     '0.4.7' = @{
         Sha256 = '448f7f50e0b573a73acbbb34dd1f3a0308de8ceb7316bb2c0002d0d4cd35ec98'
         Size   = 4805018L
@@ -86,7 +90,7 @@ agy-usage Windows 一键安装脚本 v$InstallerVersion
   -Invite / --invite "<邀请串>"   安装后自动调用 agy-usage.exe join 加入家庭组
   -Source / --source <auto|github|mirror>
                                   下载源策略，默认 auto（默认 GitHub Release；若配置了 -Mirror 则优先镜像并自动回退 GitHub）
-  -Version / --version <版本号>   插件版本，默认 0.4.7
+  -Version / --version <版本号>   插件版本，默认 0.4.8
   -Mirror / --mirror <URL>        可选自定义镜像基地址（或设置环境变量 AGY_USAGE_MIRROR_URL）
   -Dir / --dir <目标目录>         解压目录，默认 %LOCALAPPDATA%\agy-usage-plugin\agy-usage
   -Scope / --scope <范围>         上报范围，默认 cli,desktop
@@ -121,7 +125,7 @@ if ($Source -notin @('auto', 'github', 'mirror')) {
     exit 2
 }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') {
-    Write-Error "[参数错误] 无效的版本号格式: $Version（应为如 0.4.6）"
+    Write-Error "[参数错误] 无效的版本号格式: $Version（应为如 0.4.8）"
     exit 2
 }
 $Mirror = if ($Mirror) { $Mirror.Trim().TrimEnd('/') } else { '' }
@@ -217,7 +221,13 @@ function Get-JoinStateMessage {
         'sent'      { return '已加入家庭组并完成首次上报' }
         'offline'   { return '已加入家庭组，当前网络暂不可达，已进入离线队列自动重试' }
         'evidence'  { return '已加入家庭组（暂无新的可核验调用，正常使用 AGY 后将自动上报）' }
-        'quota'     { return '已加入家庭组（暂未读到周配额，请确认 agy login 状态正常）' }
+        'quota'                { return '已加入家庭组（暂未读到周配额，请确认 agy login 状态正常）' }
+        'quota:no_exe'         { return '已加入家庭组（未找到 agy.exe，请确认已安装 Antigravity CLI）' }
+        'quota:timeout'        { return '已加入家庭组（读取本机周配额超时，请检查代理/TUN 或 HTTP_PROXY/HTTPS_PROXY 设置）' }
+        'quota:exec_err'       { return '已加入家庭组（执行 agy usage 失败，请检查代理/TUN 及 agy login 状态）' }
+        'quota:parse_err'      { return '已加入家庭组（本机 agy usage 返回格式异常，请检查 CLI 版本与登录状态）' }
+        'quota:email_mismatch' { return '已加入家庭组（本机 agy usage 账号与家庭授权不一致，请切换对应 Google 账号）' }
+        'quota:no_reset'       { return '已加入家庭组（本机与服务端均暂无已激活的周额度周期，开始使用模型后将自动恢复同步）' }
         'identity'  { return '当前 AGY 登录账号与邀请/授权不符，未上传，请先核对登录账号' }
         'integrity' { return '客户端完整性校验未通过，请重新安装官方签名版本（https://github.com/RprPayador/agy-family-usage）' }
         'denied'    { return '服务端拒绝或已撤销授权，请联系管理员确认邀请有效' }

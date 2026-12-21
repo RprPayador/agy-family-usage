@@ -518,4 +518,27 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.doesNotMatch(personalText, /暂无可核验/);
     assert.equal(await find("#bars > *").count(), 2);
   });
+
+  test(`${engine} renders clear Chinese guidance for every quota:* diagnostic state`, async context => {
+    const cases = [
+      ["quota:no_exe", /未找到 agy\.exe/],
+      ["quota:timeout", /超时.*代理|HTTP_PROXY/],
+      ["quota:exec_err", /执行 agy usage 失败.*代理|agy login/],
+      ["quota:parse_err", /无法解析|状态异常/],
+      ["quota:email_mismatch", /Google 账号.*不一致/],
+      ["quota:no_reset", /未检测到已激活的共享周额度周期/],
+      ["quota:unknown_future", /目前没有可核验的共享周额度读数/]
+    ];
+    const {find, refresh} = await openPanel(context, engine, {
+      local: { ...local, state: cases[0][0], version: "0.4.8" },
+      report,
+      personal: []
+    });
+    for (const [state, pattern] of cases) {
+      await refresh({ local: { ...local, state, version: "0.4.8" }, report, personal: [] });
+      const text = await find("#state").innerText();
+      assert.match(text, pattern, `state ${state} shows clear Chinese guidance`);
+      assert.doesNotMatch(text, /C:\\|@/, `state ${state} contains zero PII`);
+    }
+  });
 }

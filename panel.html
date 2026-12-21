@@ -1027,7 +1027,14 @@ function track(width) {
 const messages = {
   off: "尚未加入家庭。", waiting: "已授权，等待首次同步。",
   offline: "家庭服务暂时无法连接。", evidence: "本机暂时没有符合授权和周周期的可核验调用。",
-  quota: "目前没有可核验的共享周额度读数。", invite: "邀请无效。请核对完整地址和邀请码。",
+  quota: "目前没有可核验的共享周额度读数。",
+  "quota:no_exe": "未找到 agy.exe，无法读取本机周额度。请确认已安装 Antigravity CLI（%LOCALAPPDATA%\\agy\\bin\\agy.exe 或 %USERPROFILE%\\.local\\bin\\agy.exe）后刷新重试。",
+  "quota:timeout": "读取本机周额度超时（agy usage 无响应）。请检查网络代理 / TUN 模式或 HTTP_PROXY / HTTPS_PROXY 环境变量后点击同步重试。",
+  "quota:exec_err": "执行 agy usage 失败。请检查网络代理 / TUN 是否连通并确认已执行 agy login 登录，然后点击同步重试。",
+  "quota:parse_err": "本机 agy usage 返回结果无法解析或状态异常。请确认 Antigravity CLI 状态正常并重新登录后重试。",
+  "quota:email_mismatch": "本机 agy usage 登录的 Google 账号与家庭授权账号不一致。请切换到已授权的 Google 账号后重试。",
+  "quota:no_reset": "本机与服务端目前均未检测到已激活的共享周额度周期（尚未触发 7 天重置）。开始正常使用模型后将自动恢复同步。",
+  invite: "邀请无效。请核对完整地址和邀请码。",
   identity: "当前 AGY 登录账号与家庭授权不匹配。", denied: "家庭授权已撤销或失效，请向管理员索取新邀请。",
   integrity: "客户端完整性校验未通过（疑似修改或非官方构建）。请前往 https://github.com/RprPayador/agy-family-usage 重新安装官方签名版本，如需功能改进欢迎提交 Issue 或 PR。",
   expired: "家庭授权已到期。", storage: "无法读取本机授权。", busy: "插件正在同步，请稍后刷新。",
@@ -2195,7 +2202,7 @@ function draw(result) {
   node("subtitle").textContent = family ? `${members.length} 位成员 · ${sync ? `每 ${interval} 分钟自动同步` : "仅查看"}` : "";
   node("subtitle").classList.toggle("sync", !!sync && status === "sent");
   node("state").className = "";
-  node("state").textContent = messages[status] || "";
+  node("state").textContent = messages[status] || (typeof status === "string" && status.startsWith("quota:") ? messages.quota : "");
   node("coverage").textContent = (validTime(local.historyFrom) ? `授权回填自 ${showDate(local.historyFrom)}。` : "") +
     "仅统计可核验记录，其他设备或缺失日志可能影响覆盖。金额按 API 价格折算。";
   node("version").textContent = [
@@ -2706,7 +2713,7 @@ node("leaveNo").onclick = () => { node("leaveConfirm").hidden = true; };
 node("leaveYes").onclick = () => { node("leaveConfirm").hidden = true; act("leave", { consent: true }); };
 (async () => {
   try {
-    const host = await request("ui/initialize", { appInfo: { name: "家庭组用量", version: "0.4.5" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
+    const host = await request("ui/initialize", { appInfo: { name: "家庭组用量", version: "0.4.8" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
     theme(host?.hostContext?.theme);
     send({ method: "ui/notifications/initialized" });
     new ResizeObserver(() => send({ method: "ui/notifications/size-changed", params: { height: document.body.offsetHeight, width: document.documentElement.clientWidth } })).observe(document.body);

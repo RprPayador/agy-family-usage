@@ -18,14 +18,18 @@ import { createInterface } from 'node:readline/promises';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-const INSTALLER_VERSION = '0.4.7';
-const DEFAULT_VERSION = '0.4.7';
+const INSTALLER_VERSION = '0.4.8';
+const DEFAULT_VERSION = '0.4.8';
 const DEFAULT_MIRROR_URL = (process.env.AGY_USAGE_MIRROR_URL || '').trim();
 const GITHUB_RELEASE_BASE =
   'https://github.com/RprPayador/agy-family-usage/releases/download';
 
 // Built-in pinned release digests for offline-safe SHA-256 verification.
 const KNOWN_RELEASES = Object.freeze({
+  '0.4.8': {
+    sha256: '632b15cbef23a4fbc15496f3362a38f13a9e1fd862c849782b64a485818b8d1f',
+    size: 4815351,
+  },
   '0.4.7': {
     sha256: '448f7f50e0b573a73acbbb34dd1f3a0308de8ceb7316bb2c0002d0d4cd35ec98',
     size: 4805018,
@@ -151,7 +155,7 @@ function parseArgs(argv) {
     throw new Error(`无效的 --source 值: ${opts.source}（仅支持 auto | github | mirror）`);
   }
   if (!/^\d+\.\d+\.\d+$/.test(opts.version)) {
-    throw new Error(`无效的版本号格式: ${opts.version}（应为如 0.4.6）`);
+    throw new Error(`无效的版本号格式: ${opts.version}（应为如 0.4.8）`);
   }
   opts.mirror = opts.mirror.trim().replace(/\/+$/, '');
   if (opts.source === 'mirror' && !opts.mirror) {
@@ -409,6 +413,12 @@ function describeJoinState(state) {
     offline: '已加入家庭组，当前网络暂不可达，已进入离线队列自动重试',
     evidence: '已加入家庭组（暂无新的可核验调用，正常使用 AGY 后将自动上报）',
     quota: '已加入家庭组（暂未读到周配额，请确认 agy login 状态正常）',
+    'quota:no_exe': '已加入家庭组（未找到 agy.exe，请确认已安装 Antigravity CLI）',
+    'quota:timeout': '已加入家庭组（读取本机周配额超时，请检查代理/TUN 或 HTTP_PROXY/HTTPS_PROXY 设置）',
+    'quota:exec_err': '已加入家庭组（执行 agy usage 失败，请检查代理/TUN 及 agy login 状态）',
+    'quota:parse_err': '已加入家庭组（本机 agy usage 返回格式异常，请检查 CLI 版本与登录状态）',
+    'quota:email_mismatch': '已加入家庭组（本机 agy usage 账号与家庭授权不一致，请切换对应 Google 账号）',
+    'quota:no_reset': '已加入家庭组（本机与服务端均暂无已激活的周额度周期，开始使用模型后将自动恢复同步）',
     identity: '当前 AGY 登录账号与邀请/授权不符，未上传，请先核对登录账号',
     integrity: '客户端完整性校验未通过，请重新安装官方签名版本（https://github.com/RprPayador/agy-family-usage）',
     denied: '服务端拒绝或已撤销授权，请联系管理员确认邀请有效',

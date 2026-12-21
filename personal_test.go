@@ -237,13 +237,13 @@ func TestPersonalUnboundQuotaIsMissing(test *testing.T) {
 	if err := writeJSON(filepath.Join(dirs.data, quotaCacheFile), legacy); err != nil {
 		test.Fatal(err)
 	}
-	if result := dirs.panelAction(panelAction{Op: "sync"}); result.Local.State != "quota" || len(result.Report.Pools) != 0 {
-		test.Fatal("used legacy quota with no owner")
+	if result := dirs.panelAction(panelAction{Op: "sync"}); result.Local.State != "quota:no_exe" || len(result.Report.Pools) != 0 {
+		test.Fatalf("used legacy quota with no owner: got state=%q pools=%d", result.Local.State, len(result.Report.Pools))
 	}
 	foreign := strings.Replace(legacy.Raw, `"status":"SUCCESS"`, `"status":"SUCCESS","email":"other@example.invalid"`, 1)
 	cacheQuotaDocument(test, dirs, now, []byte(foreign))
-	if result := dirs.panelAction(panelAction{Op: "sync"}); result.Local.State != "quota" || len(result.Report.Pools) != 0 || len(family.uploads) != 0 {
-		test.Fatal("used quota explicitly owned by a different account")
+	if result := dirs.panelAction(panelAction{Op: "sync"}); result.Local.State != "quota:email_mismatch" || len(result.Report.Pools) != 0 || len(family.uploads) != 0 {
+		test.Fatalf("used quota explicitly owned by a different account: got state=%q pools=%d uploads=%d", result.Local.State, len(result.Report.Pools), len(family.uploads))
 	}
 }
 

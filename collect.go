@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"maps"
@@ -17,11 +18,12 @@ import (
 const basis = "agy-bound-week-usd-v3"
 
 type reading struct {
-	Pool        string
-	Read, Reset int64
-	Used        float64
-	Models      []string
-	Recovered   bool
+	Pool           string
+	Read, Reset    int64
+	Used           float64
+	Models         []string
+	Recovered      bool
+	ServerFallback bool
 }
 
 func (record reading) current(grant permit, now int64) bool {
@@ -81,6 +83,14 @@ func (item bucket) deadline() int64 {
 var modelName = regexp.MustCompile(`(?i)\b(?:(?:gemini|claude|gpt)[ -]+(?:[a-z]+[ -]+)?\d+(?:\.\d+)?(?:[ -]+(?:neon|argon|carbon|helium|hydrogen|flash(?:[ -]+lite)?|pro|opus|sonnet|haiku|oss))?|gemini[ -]+(?:neon|argon|carbon|helium|hydrogen))\b`)
 
 func parseUsage(raw []byte, login string, grant permit, now int64) []reading {
+	readings, _ := parseUsageWithReason(raw, login, grant, now)
+	return readings
+}
+
+func parseUsageWithReason(raw []byte, login string, grant permit, now int64) ([]reading, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, quotaParseErr
+	}
 	var report struct {
 		Status, Email string
 		Command       struct {
@@ -96,11 +106,11 @@ func parseUsage(raw []byte, login string, grant permit, now int64) []reading {
 		}
 	}
 	if json.Unmarshal(raw, &report) != nil || report.Status != "SUCCESS" || report.Command.Name != "usage" {
-		return nil
+		return nil, quotaParseErr
 	}
 	for _, email := range []string{report.Email, report.Command.Data.Email} {
 		if email != "" && normalize(email) != login {
-			return nil
+			return nil, quotaEmailMismatch
 		}
 	}
 	var result []reading
@@ -148,7 +158,10 @@ func parseUsage(raw []byte, login string, grant permit, now int64) []reading {
 			}
 		}
 	}
-	return result
+	if len(result) == 0 {
+		return nil, quotaNoReset
+	}
+	return result, nil
 }
 
 type localQuotaReading struct {
@@ -299,6 +312,84 @@ func poolID(pool string) string {
 	return digest(normalize(pool))[:16]
 }
 
+func serverFallbackPools(report familyReport, grant permit, now int64) []reading {
+	var result []reading
+	seen := map[string]bool{}
+	for _, pool := range report.Pools {
+		id := poolID(pool.Name)
+		if pool.Name == "" || seen[id] || pool.Reset <= now || pool.Reset-week > now {
+			continue
+		}
+		if pool.Used == nil || math.IsNaN(*pool.Used) || math.IsInf(*pool.Used, 0) || *pool.Used < 0 || *pool.Used > 100 {
+			continue
+		}
+		start := pool.Reset - week
+		readAt := pool.Read
+		if readAt <= 0 || readAt < start || readAt >= pool.Reset {
+			continue
+		}
+		if readAt > now {
+			if readAt-now > (5 * time.Minute).Milliseconds() {
+				continue
+			}
+			readAt = now
+		}
+		if readAt < grant.From {
+			if grant.From > now || grant.From < start || grant.From >= pool.Reset {
+				continue
+			}
+			readAt = grant.From
+		}
+		rec := reading{
+			Pool:           pool.Name,
+			Read:           readAt,
+			Reset:          pool.Reset,
+			Used:           *pool.Used,
+			ServerFallback: true,
+		}
+		if rec.current(grant, now) {
+			seen[id] = true
+			result = append(result, rec)
+		}
+	}
+	if len(result) > 32 {
+		return nil
+	}
+	slices.SortFunc(result, func(left, right reading) int {
+		return cmp.Compare(left.Pool, right.Pool)
+	})
+	return result
+}
+
+func readingMatchesModel(pool reading, model string) bool {
+	if len(pool.Models) > 0 {
+		return slices.Contains(pool.Models, model)
+	}
+	if !pool.ServerFallback {
+		return false
+	}
+	switch poolID(pool.Pool) {
+	case "Gemini":
+		return strings.HasPrefix(model, "gemini-")
+	case "Claude & GPT":
+		return strings.HasPrefix(model, "claude-") || strings.HasPrefix(model, "gpt-")
+	case "Claude":
+		return strings.HasPrefix(model, "claude-")
+	case "GPT":
+		return strings.HasPrefix(model, "gpt-")
+	}
+	return false
+}
+
+func readingAcceptsModel(pool reading, pools []reading, model string) bool {
+	if !readingMatchesModel(pool, model) {
+		return false
+	}
+	return !slices.ContainsFunc(pools, func(other reading) bool {
+		return other.Pool != pool.Pool && readingMatchesModel(other, model)
+	})
+}
+
 func choosePools(all []reading, grant permit, now int64) []reading {
 	var latest int64
 	for _, item := range all {
@@ -438,7 +529,7 @@ func (dirs paths) collect(member membership, login string, pools []reading, call
 		}
 		for _, row := range calls {
 			model := familyID(row.Model)
-			if !slices.Contains(pool.Models, model) || slices.ContainsFunc(pools, func(other reading) bool { return other.Pool != pool.Pool && slices.Contains(other.Models, model) }) {
+			if !readingAcceptsModel(pool, pools, model) {
 				continue
 			}
 			at := row.At.UnixMilli()
