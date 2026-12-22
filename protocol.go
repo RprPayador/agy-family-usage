@@ -201,6 +201,8 @@ type memberPool struct {
 	CapacityX        float64            `json:"capacityX,omitempty"`
 	Estimate         float64            `json:"estimate,omitempty"`
 	AtRead           float64            `json:"atRead,omitempty"`
+	Reason           string             `json:"reason,omitempty"`
+	Recovered        bool               `json:"recovered,omitempty"`
 	QuotaSource      string             `json:"quotaSource,omitempty"`
 	QuotaReadAt      int64              `json:"quotaReadAt,omitempty"`
 	LastUsageAt      int64              `json:"lastUsageAt,omitempty"`

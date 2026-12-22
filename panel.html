@@ -1178,16 +1178,20 @@ function personalPoolAmount(personal, pool) {
 }
 function fallbackEstimate(pool, family, personal, measured) {
   if (!measured || pool.used <= 0) return null;
+  const recovered = pool.reason === "recovered" || !!pool.recovered;
   if (pool.quotaBehindUsage && numeric(pool.atRead) && pool.atRead > 0) {
     const val = pool.atRead / (pool.used / 100);
-    return Number.isFinite(val) && val > 0 ? { value: val, partial: true, alignedAtRead: true } : null;
+    return Number.isFinite(val) && val > 0 ? { value: val, partial: true, alignedAtRead: true, recovered } : null;
   }
   const reported = reportedPoolAmount(family, pool.name);
   const local = personalPoolAmount(personal, pool);
-  const evidence = Number.isFinite(reported?.amount) && reported.amount > 0 ? reported : local;
+  let evidence = Number.isFinite(reported?.amount) && reported.amount > 0 ? reported : local;
+  if ((!Number.isFinite(evidence?.amount) || evidence.amount <= 0) && numeric(pool.atRead) && pool.atRead > 0) {
+    evidence = { amount: pool.atRead, partial: true };
+  }
   if (!Number.isFinite(evidence?.amount) || evidence.amount <= 0) return null;
   const value = evidence.amount / (pool.used / 100);
-  return Number.isFinite(value) && value > 0 ? { value, partial: !!evidence.partial } : null;
+  return Number.isFinite(value) && value > 0 ? { value, partial: !!evidence.partial, recovered } : null;
 }
 
 function resolveMemberColors(family, targetPoolNames) {
@@ -1257,26 +1261,32 @@ function drawPool(pool, now, limit, family, personal) {
   hero.append(s1);
 
   // Col 2: Prominent Whole-Window Valuation (omitted when expired or limit reset mismatches)
+  const recovered = pool.reason === "recovered" || !!pool.recovered;
   const untriggered = !validTime(pool.reset) && measured && pool.used === 0;
   const officialVal = !stale && !invalidLimit
     ? (numeric(pool.estimate) && pool.estimate > 0 ? pool.estimate : (numeric(activeLimit?.estimate) && activeLimit.estimate > 0 ? activeLimit.estimate : 0))
     : 0;
   const estimate = (!stale && !invalidLimit)
-    ? (officialVal > 0 ? { value: officialVal, partial: false, official: true, alignedAtRead: !!pool.quotaBehindUsage && numeric(pool.atRead) && pool.atRead > 0 } : fallbackEstimate(pool, family, personal, measured))
+    ? (officialVal > 0 ? { value: officialVal, partial: false, official: true, alignedAtRead: !!pool.quotaBehindUsage && numeric(pool.atRead) && pool.atRead > 0, recovered } : fallbackEstimate(pool, family, personal, measured))
     : null;
   if (measured && !invalidLimit) {
     const s2 = make("div", "", "pool-stat");
     const l2 = make("div", "", "pool-stat-label");
     l2.append(make("span", "整窗估值"));
     if (estimate) {
-      const tagLabel = estimate.alignedAtRead ? "读数点对齐" : (estimate.official ? "官方对齐" : (estimate.partial ? "本地估算 · 部分证据" : "本地估算"));
+      let tagLabel;
+      if (estimate.recovered) {
+        tagLabel = estimate.partial && !estimate.alignedAtRead ? "参考估值 · 额度回升 · 部分证据" : "参考估值 · 额度回升";
+      } else {
+        tagLabel = estimate.alignedAtRead ? "读数点对齐" : (estimate.official ? "官方对齐" : (estimate.partial ? "本地估算 · 部分证据" : "本地估算"));
+      }
       l2.append(make("span", tagLabel));
     }
     s2.append(l2);
     if (estimate) {
       const valStr = estimate.partial ? `至少 ${money(estimate.value)}` : `≈ ${money(estimate.value)}`;
       s2.append(make("strong", valStr, "pool-big"));
-      const remStr = `约余 ${estimate.partial ? "至少 " : ""}${money(estimate.value * left / 100)}`;
+      const remStr = `约余 ${estimate.partial ? "至少 " : ""}${money(estimate.value * left / 100)}` + (estimate.recovered ? " · 周期内额度曾回升，仅供参考" : "");
       s2.append(make("span", remStr, "pool-sub"));
     } else if (untriggered) {
       s2.append(make("strong", "尚未触发", "pool-big muted-val"));
@@ -2713,7 +2723,7 @@ node("leaveNo").onclick = () => { node("leaveConfirm").hidden = true; };
 node("leaveYes").onclick = () => { node("leaveConfirm").hidden = true; act("leave", { consent: true }); };
 (async () => {
   try {
-    const host = await request("ui/initialize", { appInfo: { name: "家庭组用量", version: "0.4.8" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
+    const host = await request("ui/initialize", { appInfo: { name: "家庭组用量", version: "0.4.11" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
     theme(host?.hostContext?.theme);
     send({ method: "ui/notifications/initialized" });
     new ResizeObserver(() => send({ method: "ui/notifications/size-changed", params: { height: document.body.offsetHeight, width: document.documentElement.clientWidth } })).observe(document.body);

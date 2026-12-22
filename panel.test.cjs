@@ -519,6 +519,58 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.equal(await find("#bars > *").count(), 2);
   });
 
+  test(`${engine} renders reference full-window estimate when pool reason is recovered`, async context => {
+    const recoveredReport = {
+      group: "Ultra-Recovered",
+      now,
+      uploadAllowed: true,
+      pools: [
+        {
+          name: "Gemini",
+          start,
+          reset,
+          read: now - 2 * minute,
+          used: 18.824673,
+          capacityX: 20,
+          estimate: 0,
+          reason: "recovered",
+          quotaSource: "agy-cli"
+        }
+      ],
+      members: [
+        {
+          name: "小林",
+          you: true,
+          usage: [usage("Gemini", 150.0, 220.0, 28.33)]
+        }
+      ]
+    };
+    const {find, refresh} = await openPanel(context, engine, {
+      local: { ...local, version: "0.4.11" },
+      report: recoveredReport,
+      personal: []
+    });
+    const firstPoolText = await find(".pool").first().innerText();
+    assert.match(firstPoolText, /整窗估值/);
+    assert.match(firstPoolText, /参考估值 · 额度回升/);
+    assert.match(firstPoolText, /≈ \$2116\.00/);
+    assert.match(firstPoolText, /周期内额度曾回升，仅供参考/);
+    assert.doesNotMatch(firstPoolText, /缺少证据|待计价估值/);
+
+    await refresh({
+      local: { ...local, version: "0.4.11" },
+      report: {
+        ...recoveredReport,
+        pools: [{ ...recoveredReport.pools[0], estimate: 2116.5, reason: "recovered" }]
+      },
+      personal: []
+    });
+    const officialRecoveredText = await find(".pool").first().innerText();
+    assert.match(officialRecoveredText, /参考估值 · 额度回升/);
+    assert.match(officialRecoveredText, /≈ \$2116\.50/);
+    assert.match(officialRecoveredText, /周期内额度曾回升，仅供参考/);
+  });
+
   test(`${engine} renders clear Chinese guidance for every quota:* diagnostic state`, async context => {
     const cases = [
       ["quota:no_exe", /未找到 agy\.exe/],

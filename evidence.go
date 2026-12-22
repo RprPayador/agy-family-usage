@@ -51,6 +51,8 @@ const (
 	desktopLogSkew       = 2 * time.Minute
 	desktopProofMaxAge   = 14 * 24 * time.Hour
 	maxDesktopProofs     = 20000
+	verifiedCallMaxAge   = 14 * 24 * time.Hour
+	maxVerifiedCalls     = 100000
 )
 
 var (
@@ -1024,4 +1026,195 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 		}
 	}
 	return found, skips
+}
+
+type verifiedCallBook struct {
+	Login string          `json:"login,omitempty"`
+	Calls map[string]call `json:"calls,omitempty"`
+}
+
+func verifiedCallsBinding(login string) string {
+	return digest("agy-verified-calls\x00" + normalize(login))
+}
+
+func (dirs paths) loadVerifiedCalls() (verifiedCallBook, bool) {
+	var book verifiedCallBook
+	if !readJSON(filepath.Join(dirs.data, verifiedCallsFile), 32<<20, &book) {
+		return verifiedCallBook{}, false
+	}
+	return book, true
+}
+
+func evictOldestVerifiedCalls(calls map[string]call, limit int) bool {
+	if len(calls) <= limit {
+		return false
+	}
+	type entry struct {
+		id string
+		at time.Time
+	}
+	items := make([]entry, 0, len(calls))
+	for id, row := range calls {
+		items = append(items, entry{id: id, at: row.At})
+	}
+	slices.SortFunc(items, func(a, b entry) int {
+		if !a.at.Equal(b.at) {
+			if a.at.Before(b.at) {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	for _, item := range items[:len(items)-limit] {
+		delete(calls, item.id)
+	}
+	return true
+}
+
+func sanitizeVerifiedCall(id string, row call) (call, bool) {
+	if id == "" {
+		id = row.ID
+	}
+	if id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
+		return call{}, false
+	}
+	return call{
+		tokens: row.tokens,
+		ID:     id,
+		Model:  row.Model,
+		At:     row.At.UTC(),
+	}, true
+}
+
+func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]call, since, now time.Time) map[string]call {
+	login = normalize(login)
+	if login == "" {
+		return live
+	}
+	handle, err := dirs.lockNamed("verified-calls.lock")
+	if err != nil {
+		return live
+	}
+	defer closeLock(handle)
+	if dirs.login() != login {
+		return live
+	}
+	binding := verifiedCallsBinding(login)
+	path := filepath.Join(dirs.data, verifiedCallsFile)
+	book, loaded := dirs.loadVerifiedCalls()
+	dirty := false
+	if !loaded {
+		if _, statErr := os.Lstat(path); statErr == nil {
+			dirty = true
+		}
+		book = verifiedCallBook{Login: binding, Calls: map[string]call{}}
+	} else if book.Login != binding {
+		dirty = true
+		book = verifiedCallBook{Login: binding, Calls: map[string]call{}}
+	}
+	if book.Calls == nil {
+		book.Calls = map[string]call{}
+	}
+
+	merged := make(map[string]call, len(live))
+	for id, row := range book.Calls {
+		clean, ok := sanitizeVerifiedCall(id, row)
+		if !ok || (row.ID != "" && row.ID != id) {
+			delete(book.Calls, id)
+			dirty = true
+			continue
+		}
+		if !clean.At.Before(since) && !clean.At.After(now) {
+			merged[id] = clean
+		}
+	}
+	for id, row := range live {
+		if id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
+			continue
+		}
+		if row.ID == "" {
+			row.ID = id
+		}
+		merged[id] = row
+	}
+
+	cutoff := now.Add(-verifiedCallMaxAge)
+	for id, row := range book.Calls {
+		if row.At.Before(cutoff) {
+			delete(book.Calls, id)
+			dirty = true
+		}
+	}
+	for id, row := range live {
+		clean, ok := sanitizeVerifiedCall(id, row)
+		if !ok || clean.At.Before(cutoff) {
+			continue
+		}
+		if existing, exists := book.Calls[id]; !exists ||
+			existing.ID != clean.ID ||
+			existing.Model != clean.Model ||
+			existing.tokens != clean.tokens ||
+			!existing.At.Equal(clean.At) {
+			book.Calls[id] = clean
+			dirty = true
+		}
+	}
+	if evictOldestVerifiedCalls(book.Calls, maxVerifiedCalls) {
+		dirty = true
+	}
+	if dirty && dirs.login() == login {
+		if os.MkdirAll(dirs.data, 0700) == nil {
+			_ = writeJSON(path, book)
+		}
+	}
+	return merged
+}
+
+func (dirs paths) mergeVerifiedCallsReadOnly(login string, live map[string]call, since, now time.Time) map[string]call {
+	login = normalize(login)
+	if login == "" || dirs.login() != login {
+		return live
+	}
+	book, loaded := dirs.loadVerifiedCalls()
+	if !loaded || book.Login != verifiedCallsBinding(login) || len(book.Calls) == 0 {
+		return live
+	}
+	merged := make(map[string]call, len(live))
+	for id, row := range book.Calls {
+		clean, ok := sanitizeVerifiedCall(id, row)
+		if !ok || (row.ID != "" && row.ID != id) {
+			continue
+		}
+		if !clean.At.Before(since) && !clean.At.After(now) {
+			merged[id] = clean
+		}
+	}
+	for id, row := range live {
+		if id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
+			continue
+		}
+		if row.ID == "" {
+			row.ID = id
+		}
+		merged[id] = row
+	}
+	return merged
+}
+
+func (dirs paths) pruneForeignVerifiedCalls(login string) {
+	login = normalize(login)
+	path := filepath.Join(dirs.data, verifiedCallsFile)
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	handle, err := dirs.lockNamed("verified-calls.lock")
+	if err != nil {
+		return
+	}
+	defer closeLock(handle)
+	book, loaded := dirs.loadVerifiedCalls()
+	if login == "" || !loaded || book.Login != verifiedCallsBinding(login) {
+		_ = os.Remove(path)
+	}
 }

@@ -275,6 +275,7 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	if scanCtx.Err() != nil || dirs.guard(member, login, time.Now()) != nil {
 		return visible
 	}
+	calls = dirs.mergeVerifiedCallsReadOnly(login, calls, time.UnixMilli(since), time.UnixMilli(now))
 	prices := loadPrices(dirs.cache)
 	remaining := maxPersonalBuckets
 	resultCache := personalCache{Binding: binding, At: now}

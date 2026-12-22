@@ -1,0 +1,394 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestVerifiedCallsLedgerPersistsCLIAndDesktopZeroPII(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	writeDesktopProfile(t, dirs, account)
+
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(t, cli, account, "resp-cli-persist-0001")
+	writeStep(t, cli, "cli-conv", "resp-cli-persist-0001", "gemini-4-carbon", now.Add(-12*time.Minute), tokens{Input: 300000, Output: 100000, Read: 150000})
+
+	desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
+	tDesk := now.Add(-8 * time.Minute)
+	writeDesktopLog(t, dirs, desktopResponseLine(tDesk.Add(200*time.Millisecond), "resp-desk-persist-001"))
+	writeStep(t, desktop, "desk-conv", "resp-desk-persist-001", "gemini-4-carbon", tDesk, tokens{Input: 380000, Output: 100000, Read: 250000})
+
+	live, _ := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	if len(live) != 2 {
+		t.Fatalf("expected 2 live verified calls (CLI+Desktop), got %d", len(live))
+	}
+	merged := dirs.mergeAndPersistVerifiedCalls(account, live, now.Add(-time.Hour), now)
+	if len(merged) != 2 {
+		t.Fatalf("expected 2 merged calls, got %d", len(merged))
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dirs.data, verifiedCallsFile))
+	if err != nil {
+		t.Fatalf("verified-calls.json not written: %v", err)
+	}
+	text := string(raw)
+	for _, forbidden := range []string{"@", account, dirs.home, dirs.roaming, "conversations", "cli-conv", "desk-conv", "DesktopRoot", "Began", "End"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("verified-calls.json leaked forbidden string %q: %s", forbidden, text)
+		}
+	}
+
+	var book verifiedCallBook
+	if err := json.Unmarshal(raw, &book); err != nil {
+		t.Fatalf("invalid verified-calls.json: %v", err)
+	}
+	if book.Login != verifiedCallsBinding(account) {
+		t.Fatalf("unexpected login binding: got %q want %q", book.Login, verifiedCallsBinding(account))
+	}
+	if len(book.Calls) != 2 {
+		t.Fatalf("expected 2 persisted calls, got %d", len(book.Calls))
+	}
+	if got := book.Calls["resp-cli-persist-0001"]; got.ID != "resp-cli-persist-0001" || got.Model != "gemini-4-carbon" || got.Input != 300000 || got.Output != 100000 || got.Read != 150000 {
+		t.Fatalf("unexpected persisted CLI call: %+v", got)
+	}
+	if got := book.Calls["resp-desk-persist-001"]; got.ID != "resp-desk-persist-001" || got.Model != "gemini-4-carbon" || got.Input != 380000 || got.Output != 100000 || got.Read != 250000 {
+		t.Fatalf("unexpected persisted Desktop call: %+v", got)
+	}
+}
+
+func TestDeleteSessionPreservesSpendExact680(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	t.Cleanup(server.Close)
+
+	invite := server.URL + "#" + family.secret + family.permit.Code
+	if st, err := dirs.join(invite, scope{CLI: true, Desktop: true}); err != nil || st.State != "waiting" {
+		t.Fatalf("join failed: %v %+v", err, st)
+	}
+	cacheQuota(t, dirs, now)
+
+	// Session A: exact $3.23 (gemini-4-carbon: 300k*4 + 100k*20 + 150k*0.2 / 1e6 = 1.20 + 2.00 + 0.03)
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(t, cli, account, "resp-session-a-000001")
+	writeStep(t, cli, "session-a", "resp-session-a-000001", "gemini-4-carbon", now.Add(-15*time.Minute), tokens{Input: 300000, Output: 100000, Read: 150000})
+
+	st1 := dirs.syncRun(true)
+	if st1.State != "sent" || len(family.uploads) != 1 {
+		t.Fatalf("first sync failed: %+v uploads=%d", st1, len(family.uploads))
+	}
+	usd1 := family.uploads[0].Windows[0].total()
+	if math.Abs(usd1-3.23) > 1e-9 {
+		t.Fatalf("first upload spend: got %.6f, want 3.230000", usd1)
+	}
+
+	// Delete Session A .db and .log completely from disk.
+	if err := os.Remove(filepath.Join(cli, "conversations", "session-a.db")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(cli, "log", "acp-server-20261218_090522-7340.log")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add Session B: exact $3.57 (gemini-4-carbon: 380k*4 + 100k*20 + 250k*0.2 / 1e6 = 1.52 + 2.00 + 0.05)
+	writeLog(t, cli, account, "resp-session-b-000001")
+	writeStep(t, cli, "session-b", "resp-session-b-000001", "gemini-4-carbon", now.Add(-5*time.Minute), tokens{Input: 380000, Output: 100000, Read: 250000})
+
+	st2 := dirs.syncRun(true)
+	if st2.State != "sent" || len(family.uploads) != 2 {
+		t.Fatalf("second sync after deleting session A failed: %+v uploads=%d", st2, len(family.uploads))
+	}
+	usd2 := family.uploads[1].Windows[0].total()
+	if math.Abs(usd2-6.80) > 1e-9 {
+		t.Fatalf("second upload spend after deleting Session A: got %.6f, want 6.800000 (lost %.6f)", usd2, 6.80-usd2)
+	}
+
+	// Third sync must not double count either Session A (persisted) or Session B (live + persisted).
+	st3 := dirs.syncRun(true)
+	if st3.State != "sent" || len(family.uploads) != 3 {
+		t.Fatalf("third sync failed: %+v uploads=%d", st3, len(family.uploads))
+	}
+	usd3 := family.uploads[2].Windows[0].total()
+	if math.Abs(usd3-6.80) > 1e-9 {
+		t.Fatalf("third upload double counted: got %.6f, want 6.800000", usd3)
+	}
+
+	// Multi-step update on the same ResponseID overwrites cleanly with zero double counting.
+	writeStep(t, cli, "session-b", "resp-session-b-000001", "gemini-4-carbon", now.Add(-4*time.Minute), tokens{Input: 405000, Output: 100000, Read: 250000})
+	st4 := dirs.syncRun(true)
+	if st4.State != "sent" || len(family.uploads) != 4 {
+		t.Fatalf("fourth sync failed: %+v uploads=%d", st4, len(family.uploads))
+	}
+	// +25,000 input tokens on gemini-4-carbon = +$0.10 => $6.90 total
+	usd4 := family.uploads[3].Windows[0].total()
+	if math.Abs(usd4-6.90) > 1e-9 {
+		t.Fatalf("same ResponseID update double counted or missed update: got %.6f, want 6.900000", usd4)
+	}
+
+	// Personal panel view also retains both deleted Session A and live Session B.
+	panel := dirs.panelStatus()
+	if len(panel.Personal) != 1 {
+		t.Fatalf("expected 1 personal window, got %+v", panel.Personal)
+	}
+	var personalUSD float64
+	for _, b := range panel.Personal[0].Buckets {
+		personalUSD += b.USD
+	}
+	if math.Abs(personalUSD-6.90) > 1e-9 {
+		t.Fatalf("personal panel lost deleted session spend: got %.6f, want 6.900000", personalUSD)
+	}
+}
+
+func TestVerifiedCallsPersistedEvenWhenUploadOffline(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	t.Cleanup(server.Close)
+
+	if _, err := dirs.join(server.URL+"#"+family.secret+family.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	cacheQuota(t, dirs, now)
+
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(t, cli, account, "resp-offline-a-000001")
+	writeStep(t, cli, "offline-a", "resp-offline-a-000001", "gemini-4-carbon", now.Add(-10*time.Minute), tokens{Input: 300000, Output: 100000, Read: 150000})
+
+	family.fail = true
+	st := dirs.syncRun(true)
+	if st.State != "offline" {
+		t.Fatalf("expected offline state, got %+v", st)
+	}
+	book, loaded := dirs.loadVerifiedCalls()
+	if !loaded || len(book.Calls) != 1 {
+		t.Fatalf("expected verified-calls.json persisted before offline upload failure: loaded=%v calls=%d", loaded, len(book.Calls))
+	}
+
+	// Delete Session A .db/.log and clear pending so next sync must rely on verified-calls.json.
+	if err := os.Remove(filepath.Join(cli, "conversations", "offline-a.db")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(cli, "log", "acp-server-20261218_090522-7340.log")); err != nil {
+		t.Fatal(err)
+	}
+	var saved stateData
+	if err := dirs.load(stateFile, &saved); err != nil {
+		t.Fatal(err)
+	}
+	saved.Pending = nil
+	if err := dirs.save(stateFile, saved); err != nil {
+		t.Fatal(err)
+	}
+	family.fail = false
+	writeLog(t, cli, account, "resp-offline-b-000001")
+	writeStep(t, cli, "offline-b", "resp-offline-b-000001", "gemini-4-carbon", now.Add(-3*time.Minute), tokens{Input: 380000, Output: 100000, Read: 250000})
+
+	st2 := dirs.syncRun(true)
+	if st2.State != "sent" || len(family.uploads) != 1 {
+		t.Fatalf("recovery sync failed: %+v uploads=%d", st2, len(family.uploads))
+	}
+	if got := family.uploads[0].Windows[0].total(); math.Abs(got-6.80) > 1e-9 {
+		t.Fatalf("expected $6.80 after offline persist + delete: got %.6f", got)
+	}
+}
+
+func TestVerifiedCallsAccountIsolationStopAndJoinHistory(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+
+	callA := map[string]call{
+		"resp-acct-a-00000001": {
+			ID:     "resp-acct-a-00000001",
+			Model:  "gemini-4-carbon",
+			At:     now.Add(-10 * time.Minute),
+			tokens: tokens{Input: 300000, Output: 100000, Read: 150000},
+		},
+	}
+	mergedA := dirs.mergeAndPersistVerifiedCalls(account, callA, now.Add(-time.Hour), now)
+	if len(mergedA) != 1 {
+		t.Fatalf("expected 1 call for account A, got %d", len(mergedA))
+	}
+
+	// Switching login to account B must NEVER leak account A's calls and must reset the ledger.
+	const otherAccount = "b@example.invalid"
+	stubIdentity(t, otherAccount)
+	readOnlyB := dirs.mergeVerifiedCallsReadOnly(otherAccount, nil, now.Add(-time.Hour), now)
+	if len(readOnlyB) != 0 {
+		t.Fatalf("read-only merge leaked account A calls to account B: %+v", readOnlyB)
+	}
+	mergedB := dirs.mergeAndPersistVerifiedCalls(otherAccount, nil, now.Add(-time.Hour), now)
+	if len(mergedB) != 0 {
+		t.Fatalf("account switch leaked account A calls to account B: %+v", mergedB)
+	}
+	book, loaded := dirs.loadVerifiedCalls()
+	if !loaded || book.Login != verifiedCallsBinding(otherAccount) || len(book.Calls) != 0 {
+		t.Fatalf("ledger was not cleanly reset for account B: loaded=%v book=%+v", loaded, book)
+	}
+
+	// Re-populate for account A and test joinHistory preservation vs foreign pruning.
+	stubIdentity(t, account)
+	dirs.mergeAndPersistVerifiedCalls(account, callA, now.Add(-time.Hour), now)
+
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	t.Cleanup(server.Close)
+	inviteA := server.URL + "#" + family.secret + family.permit.Code
+	if _, err := dirs.join(inviteA, scope{CLI: true}); err != nil {
+		t.Fatalf("join A failed: %v", err)
+	}
+	if book, ok := dirs.loadVerifiedCalls(); !ok || len(book.Calls) != 1 || book.Login != verifiedCallsBinding(account) {
+		t.Fatalf("joinHistory dropped same-account verified-calls.json: ok=%v book=%+v", ok, book)
+	}
+
+	// Joining when verified-calls.json belongs to a foreign account must prune it.
+	foreignBook := verifiedCallBook{
+		Login: verifiedCallsBinding(otherAccount),
+		Calls: callA,
+	}
+	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), foreignBook); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dirs.join(inviteA, scope{CLI: true}); err != nil {
+		t.Fatalf("join A with foreign ledger failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dirs.data, verifiedCallsFile)); !os.IsNotExist(err) {
+		t.Fatalf("joinHistory left foreign account verified-calls.json on disk: err=%v", err)
+	}
+
+	// Re-populate and verify stop --consent removes verified-calls.json.
+	dirs.mergeAndPersistVerifiedCalls(account, callA, now.Add(-time.Hour), now)
+	if _, err := os.Stat(filepath.Join(dirs.data, verifiedCallsFile)); err != nil {
+		t.Fatalf("expected verified-calls.json before stop: %v", err)
+	}
+	if st := dirs.stopWithConsent(true); st.State != "off" {
+		t.Fatalf("stopWithConsent failed: %+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(dirs.data, verifiedCallsFile)); !os.IsNotExist(err) {
+		t.Fatalf("stop --consent did not remove verified-calls.json: err=%v", err)
+	}
+}
+
+func TestVerifiedCallsRetention14DaysAndCapEviction(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+
+	seed := verifiedCallBook{
+		Login: verifiedCallsBinding(account),
+		Calls: map[string]call{
+			"resp-expired-15d": {
+				ID:     "resp-expired-15d",
+				Model:  "gemini-4-carbon",
+				At:     now.Add(-15 * 24 * time.Hour),
+				tokens: tokens{Input: 1000, Output: 500},
+			},
+			"resp-kept-13d": {
+				ID:     "resp-kept-13d",
+				Model:  "gemini-4-carbon",
+				At:     now.Add(-13 * 24 * time.Hour),
+				tokens: tokens{Input: 2000, Output: 500},
+			},
+			"resp-current-1h": {
+				ID:     "resp-current-1h",
+				Model:  "gemini-4-carbon",
+				At:     now.Add(-time.Hour),
+				tokens: tokens{Input: 3000, Output: 500},
+			},
+		},
+	}
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), seed); err != nil {
+		t.Fatal(err)
+	}
+
+	since := now.Add(-7 * 24 * time.Hour)
+	merged := dirs.mergeAndPersistVerifiedCalls(account, nil, since, now)
+	if len(merged) != 1 || merged["resp-current-1h"].Input != 3000 {
+		t.Fatalf("expected only current 7d call in merged output, got %+v", merged)
+	}
+
+	book, loaded := dirs.loadVerifiedCalls()
+	if !loaded {
+		t.Fatal("expected persisted ledger after pruning")
+	}
+	if _, expiredPresent := book.Calls["resp-expired-15d"]; expiredPresent {
+		t.Fatal("15-day-old call was not pruned")
+	}
+	if _, kept13d := book.Calls["resp-kept-13d"]; !kept13d {
+		t.Fatal("13-day-old call within 14-day retention was wrongly pruned")
+	}
+	if _, kept1h := book.Calls["resp-current-1h"]; !kept1h {
+		t.Fatal("current call missing from ledger")
+	}
+
+	// Verify oldest-first eviction cap helper.
+	many := map[string]call{
+		"c1": {ID: "c1", At: now.Add(-5 * time.Hour)},
+		"c2": {ID: "c2", At: now.Add(-4 * time.Hour)},
+		"c3": {ID: "c3", At: now.Add(-3 * time.Hour)},
+		"c4": {ID: "c4", At: now.Add(-2 * time.Hour)},
+	}
+	if !evictOldestVerifiedCalls(many, 2) || len(many) != 2 {
+		t.Fatalf("evictOldestVerifiedCalls failed: %+v", many)
+	}
+	if _, ok := many["c3"]; !ok {
+		t.Fatalf("expected c3 retained, got %+v", many)
+	}
+	if _, ok := many["c4"]; !ok {
+		t.Fatalf("expected c4 retained, got %+v", many)
+	}
+}
+
+func TestViewOnlyReadOnlyPersonalScanPreservesDeletedSessionFromLedger(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	t.Cleanup(server.Close)
+	if _, err := dirs.join(server.URL+"#"+family.secret+family.permit.Code, scope{}); err != nil {
+		t.Fatal(err)
+	}
+	reset := now.Add(3 * 24 * time.Hour).Truncate(time.Second)
+	rawUsage := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[` +
+		`{"name":"Gemini Models","description":"Models within this group: Gemini Carbon","buckets":[` +
+		`{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9,"reset_time":"` + reset.UTC().Format(time.RFC3339) + `"}]}]}}}`)
+	prevUsage := usageSource
+	usageSource = func(context.Context, paths) []byte { return rawUsage }
+	t.Cleanup(func() { usageSource = prevUsage })
+
+	// Persist a verified call for a session whose .db has already been deleted from disk.
+	base := now.Truncate(5 * time.Minute).Add(-10 * time.Minute)
+	dirs.mergeAndPersistVerifiedCalls(account, map[string]call{
+		"resp-deleted-view-001": {
+			ID:     "resp-deleted-view-001",
+			Model:  "gemini-4-carbon",
+			At:     base,
+			tokens: tokens{Input: 300000, Output: 100000, Read: 150000},
+		},
+	}, now.Add(-time.Hour), now)
+
+	got := dirs.panelStatus()
+	if got.Local.State != "view-only" || len(family.uploads) != 0 {
+		t.Fatalf("unexpected view-only state/uploads: %+v uploads=%d", got.Local, len(family.uploads))
+	}
+	if len(got.Personal) != 1 || len(got.Personal[0].Buckets) != 1 || math.Abs(got.Personal[0].Buckets[0].USD-3.23) > 1e-9 {
+		t.Fatalf("view-only personal scan lost deleted session from ledger: %+v", got.Personal)
+	}
+}

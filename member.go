@@ -18,6 +18,7 @@ const (
 	authorizationFile = "membership.dat"
 	stateFile         = "state.dat"
 	anchorFile        = "anchors.json"
+	verifiedCallsFile = "verified-calls.json"
 	historyFile       = "history.json"
 	quotaCacheFile    = "quota.json"
 )
@@ -119,16 +120,17 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 	if os.MkdirAll(dirs.data, 0700) != nil || dirs.save(authorizationFile, member) != nil {
 		return reportStatus{State: "storage"}, invalidStorage
 	}
-	// A fresh invitation starts a clean schedule; anchors are kept only when
-	// they already belong to the same signed-in account.
+	// A fresh invitation starts a clean schedule; anchors and verified-calls are
+	// kept only when they already belong to the same signed-in account.
 	_ = os.Remove(filepath.Join(dirs.data, stateFile))
 	_ = os.Remove(filepath.Join(dirs.data, personalFile))
 	_ = os.Remove(filepath.Join(dirs.data, personalViewFile))
+	dirs.pruneForeignVerifiedCalls(login)
 	return dirs.currentStatus(), nil
 }
 
 func (dirs paths) stop(reason string) reportStatus {
-	for _, name := range []string{authorizationFile, stateFile, anchorFile, historyFile, quotaCacheFile, personalFile, personalViewFile} {
+	for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile} {
 		_ = os.Remove(filepath.Join(dirs.data, name))
 	}
 	return reportStatus{State: reason}
@@ -292,8 +294,12 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		return dirs.fail(&saved, st, quotaErr, now)
 	}
 	book := dirs.loadBook(member)
-	calls, skips := dirs.evidence(ctx, member.Scope, login, dirs.loadAnchors(), time.UnixMilli(member.Permit.usageFrom()), now)
-	_ = dirs.persistDesktopProofs(login, calls, now)
+	usageFrom := time.UnixMilli(member.Permit.usageFrom())
+	calls, skips := dirs.evidence(ctx, member.Scope, login, dirs.loadAnchors(), usageFrom, now)
+	if ctx.Err() == nil {
+		_ = dirs.persistDesktopProofs(login, calls, now)
+		calls = dirs.mergeAndPersistVerifiedCalls(login, calls, usageFrom, now)
+	}
 	st.Skipped = skips
 	saved.Skipped = skips
 	report, personal, err := dirs.collect(member, login, pools, calls, book, now)
