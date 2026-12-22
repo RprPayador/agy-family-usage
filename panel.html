@@ -274,6 +274,35 @@ label { display: block; margin-top: 14px; font-weight: 500 }
 }
 .pool-big.left { color: var(--color) }
 .pool-big.muted-val { font-size: 14px; font-weight: 500; color: var(--mute) }
+.pool-val-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+  min-width: 0;
+}
+.est-bias {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  padding: 1px 6px;
+  border-radius: 5px;
+  max-width: 100%;
+  white-space: normal;
+}
+.est-bias[data-bias="low"],
+.est-bias[data-bias="high"] {
+  color: var(--warn);
+  background: var(--warm);
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
+}
+.est-bias[data-bias="uncertain"] {
+  color: var(--text-2);
+  background: var(--pill);
+  border: 1px solid var(--line);
+}
 .pool-sub { font-size: 11px; color: var(--mute); line-height: 1.35 }
 .pool-session {
   display: grid;
@@ -1120,13 +1149,14 @@ function reportedPoolAmount(family, targetPool) {
   let found = false;
   let partial = false;
   let tracked = 0;
+  let missingMembers = 0;
   let totalTok = 0;
   let estTok = false;
   for (const member of members) {
     if (member?.viewOnly) continue;
     tracked++;
     const usage = list(member?.usage).filter(part => part.pool === targetPool);
-    if (!usage.length) { partial = true; continue; }
+    if (!usage.length) { partial = true; missingMembers++; continue; }
     let memberFound = false;
     for (const part of usage) {
       const evidence = pricedAmount(part);
@@ -1141,11 +1171,11 @@ function reportedPoolAmount(family, targetPool) {
       }
       partial = partial || evidence.partial;
     }
-    partial = partial || !memberFound;
+    if (!memberFound) { partial = true; missingMembers++; }
   }
   return found
-    ? { amount, partial, tracked, tokens: totalTok, estimatedTokens: estTok }
-    : { amount: null, partial, tracked, tokens: totalTok, estimatedTokens: estTok };
+    ? { amount, partial, tracked, missingMembers, tokens: totalTok, estimatedTokens: estTok }
+    : { amount: null, partial, tracked, missingMembers, tokens: totalTok, estimatedTokens: estTok };
 }
 const auditNames = { ok: "一致", review: "需要复核", limited: "证据有限", learning: "积累样本中" };
 function auditSummary(audit) {
@@ -1176,22 +1206,113 @@ function personalPoolAmount(personal, pool) {
   }
   return matched && found ? { amount, partial, source: "local" } : { amount: null, partial: matched && partial, source: "local" };
 }
-function fallbackEstimate(pool, family, personal, measured) {
-  if (!measured || pool.used <= 0) return null;
+function latestObservationEstimate(pool) {
+  const obs = list(pool?.observations)
+    .filter(item => numeric(item?.used) && item.used > 0 && numeric(item?.usd) && item.usd > 0)
+    .sort((a, b) => (a.at || 0) - (b.at || 0));
+  if (!obs.length) return null;
+  const latest = obs.at(-1);
+  const value = latest.usd / (latest.used / 100);
+  return Number.isFinite(value) && value > 0 ? { value, at: latest.at || 0 } : null;
+}
+function fallbackEstimate(pool, family, personal, measured, reported) {
   const recovered = pool.reason === "recovered" || !!pool.recovered;
-  if (pool.quotaBehindUsage && numeric(pool.atRead) && pool.atRead > 0) {
+  // Priority 2: used > 0 && atRead > 0
+  if (measured && pool.used > 0 && numeric(pool.atRead) && pool.atRead > 0) {
     const val = pool.atRead / (pool.used / 100);
-    return Number.isFinite(val) && val > 0 ? { value: val, partial: true, alignedAtRead: true, recovered } : null;
+    if (Number.isFinite(val) && val > 0) {
+      return { value: val, partial: !!(reported?.partial), official: false, alignedAtRead: true, recovered, source: "atRead" };
+    }
   }
-  const reported = reportedPoolAmount(family, pool.name);
-  const local = personalPoolAmount(personal, pool);
-  let evidence = Number.isFinite(reported?.amount) && reported.amount > 0 ? reported : local;
-  if ((!Number.isFinite(evidence?.amount) || evidence.amount <= 0) && numeric(pool.atRead) && pool.atRead > 0) {
-    evidence = { amount: pool.atRead, partial: true };
+  // Priority 3: used > 0 && totalUSD > 0 (reported members, else local personal)
+  if (measured && pool.used > 0) {
+    const local = personalPoolAmount(personal, pool);
+    const evidence = Number.isFinite(reported?.amount) && reported.amount > 0 ? reported : local;
+    if (Number.isFinite(evidence?.amount) && evidence.amount > 0) {
+      const value = evidence.amount / (pool.used / 100);
+      if (Number.isFinite(value) && value > 0) {
+        return { value, partial: !!evidence.partial, official: false, alignedAtRead: false, recovered, source: "live_total" };
+      }
+    }
   }
-  if (!Number.isFinite(evidence?.amount) || evidence.amount <= 0) return null;
-  const value = evidence.amount / (pool.used / 100);
-  return Number.isFinite(value) && value > 0 ? { value, partial: !!evidence.partial, recovered } : null;
+  // Priority 4: latest cycle observation with used > 0 && usd > 0
+  const hist = latestObservationEstimate(pool);
+  if (hist) {
+    return { value: hist.value, partial: false, official: false, alignedAtRead: false, recovered, source: "cycle_history" };
+  }
+  return null;
+}
+const validEstimateBiases = new Set(["normal", "low", "high", "uncertain"]);
+function resolveEstimateBias(pool, est, reported) {
+  const basis = typeof pool?.estimateBasis === "string" ? pool.estimateBasis.trim() : "";
+  const serverBias = typeof pool?.estimateBias === "string" ? pool.estimateBias.trim() : "";
+  const serverNote = typeof pool?.estimateNote === "string" ? pool.estimateNote.trim() : "";
+  const hasServerBias = validEstimateBiases.has(serverBias);
+
+  const recovered = pool?.reason === "recovered" || !!pool?.recovered || basis === "recovered";
+  const issues = list(pool?.issues).map(x => String(x || "").toLowerCase());
+  const hasIssueUnsynced = issues.some(s => /stale|wait|missing|pending|offline|unreported|partial|incomplete/.test(s));
+  const coverageIncomplete = typeof pool?.coverage === "string" && pool.coverage !== "" && pool.coverage !== "complete";
+  const memberMissing = (reported?.missingMembers || 0) > 0;
+  const memberPartial = !!(reported?.partial) || !!est.partial;
+  const hasUnsyncedMember = coverageIncomplete || hasIssueUnsynced || memberMissing;
+  const isHistoryBasis = basis === "cycle_history" || basis === "prior_cycle" || basis === "plan_history" || est.source === "cycle_history";
+  const quotaLagHigh = !!pool?.quotaBehindUsage && (basis === "live_total" || !est.alignedAtRead);
+
+  if (serverNote) {
+    let bias = hasServerBias ? serverBias : "";
+    if (!bias || bias === "normal") {
+      if (isHistoryBasis) bias = "uncertain";
+      else if (quotaLagHigh && !recovered) bias = "high";
+      else if (recovered || hasUnsyncedMember) bias = "low";
+      else bias = "uncertain";
+    }
+    return { bias, note: serverNote };
+  }
+
+  if (serverBias === "normal" && !isHistoryBasis && !recovered) {
+    return { bias: "normal", note: "" };
+  }
+
+  if (isHistoryBasis) {
+    const bias = hasServerBias && serverBias !== "normal" ? serverBias : "uncertain";
+    if (basis === "prior_cycle") return { bias, note: "参考估值 · 沿用上周期" };
+    if (basis === "plan_history") return { bias, note: "参考估值 · 沿用历史同档估值" };
+    return { bias, note: "参考估值 · 沿用历史读数" };
+  }
+
+  if (recovered) {
+    if (quotaLagHigh && !hasUnsyncedMember && !hasServerBias) {
+      return { bias: "uncertain", note: "参考估值 · 额度回升且读数滞后" };
+    }
+    const bias = hasServerBias && serverBias !== "normal" ? serverBias : "low";
+    if (hasUnsyncedMember) {
+      return { bias, note: "可能偏低 · 额度回升且有成员未同步" };
+    }
+    return { bias, note: "可能偏低 · 额度回升" };
+  }
+
+  if (quotaLagHigh) {
+    const bias = hasServerBias && serverBias !== "normal" ? serverBias : "high";
+    return { bias, note: "可能偏高 · 额度落后于用量" };
+  }
+
+  if (hasUnsyncedMember && basis !== "aligned") {
+    const bias = hasServerBias && serverBias !== "normal" ? serverBias : "low";
+    return { bias, note: "可能偏低 · 有成员未同步" };
+  }
+
+  if (hasServerBias && serverBias !== "normal") {
+    if (serverBias === "low") return { bias: "low", note: "可能偏低" };
+    if (serverBias === "high") return { bias: "high", note: "可能偏高" };
+    return { bias: "uncertain", note: "参考估值 · 仅供参考" };
+  }
+
+  if (!est.official && memberPartial && basis !== "aligned") {
+    return { bias: "low", note: "可能偏低 · 部分证据" };
+  }
+
+  return { bias: "normal", note: "" };
 }
 
 function resolveMemberColors(family, targetPoolNames) {
@@ -1263,31 +1384,51 @@ function drawPool(pool, now, limit, family, personal) {
   // Col 2: Prominent Whole-Window Valuation (omitted when expired or limit reset mismatches)
   const recovered = pool.reason === "recovered" || !!pool.recovered;
   const untriggered = !validTime(pool.reset) && measured && pool.used === 0;
+  const basis = typeof pool.estimateBasis === "string" ? pool.estimateBasis.trim() : "";
   const officialVal = !stale && !invalidLimit
     ? (numeric(pool.estimate) && pool.estimate > 0 ? pool.estimate : (numeric(activeLimit?.estimate) && activeLimit.estimate > 0 ? activeLimit.estimate : 0))
     : 0;
+  const officialAlignedAtRead = basis === "live_total"
+    ? false
+    : (basis === "aligned" ? true : (!!pool.quotaBehindUsage && numeric(pool.atRead) && pool.atRead > 0));
   const estimate = (!stale && !invalidLimit)
-    ? (officialVal > 0 ? { value: officialVal, partial: false, official: true, alignedAtRead: !!pool.quotaBehindUsage && numeric(pool.atRead) && pool.atRead > 0, recovered } : fallbackEstimate(pool, family, personal, measured))
+    ? (officialVal > 0
+      ? { value: officialVal, partial: false, official: true, alignedAtRead: officialAlignedAtRead, recovered, source: basis || "server" }
+      : fallbackEstimate(pool, family, personal, measured, memberAmount))
     : null;
-  if (measured && !invalidLimit) {
+  if ((measured || estimate) && !invalidLimit) {
     const s2 = make("div", "", "pool-stat");
     const l2 = make("div", "", "pool-stat-label");
     l2.append(make("span", "整窗估值"));
+    const biasMeta = estimate ? resolveEstimateBias(pool, estimate, memberAmount) : null;
     if (estimate) {
-      let tagLabel;
-      if (estimate.recovered) {
-        tagLabel = estimate.partial && !estimate.alignedAtRead ? "参考估值 · 额度回升 · 部分证据" : "参考估值 · 额度回升";
+      let tagLabel = "";
+      if (estimate.official) {
+        if (biasMeta.bias === "normal") {
+          tagLabel = estimate.alignedAtRead && basis !== "aligned" ? "读数点对齐" : "官方对齐";
+        } else if (estimate.alignedAtRead && basis !== "aligned") {
+          tagLabel = "读数点对齐";
+        }
       } else {
-        tagLabel = estimate.alignedAtRead ? "读数点对齐" : (estimate.official ? "官方对齐" : (estimate.partial ? "本地估算 · 部分证据" : "本地估算"));
+        tagLabel = estimate.partial ? "本地估算 · 部分证据" : "本地估算";
       }
-      l2.append(make("span", tagLabel));
+      if (tagLabel) l2.append(make("span", tagLabel));
     }
     s2.append(l2);
     if (estimate) {
+      const valRow = make("div", "", "pool-val-row");
       const valStr = estimate.partial ? `至少 ${money(estimate.value)}` : `≈ ${money(estimate.value)}`;
-      s2.append(make("strong", valStr, "pool-big"));
-      const remStr = `约余 ${estimate.partial ? "至少 " : ""}${money(estimate.value * left / 100)}` + (estimate.recovered ? " · 周期内额度曾回升，仅供参考" : "");
-      s2.append(make("span", remStr, "pool-sub"));
+      valRow.append(make("strong", valStr, "pool-big"));
+      if (biasMeta.bias !== "normal" && biasMeta.note) {
+        const badge = make("span", biasMeta.note, "est-bias");
+        badge.dataset.bias = biasMeta.bias;
+        valRow.append(badge);
+      }
+      s2.append(valRow);
+      if (measured) {
+        const remStr = `约余 ${estimate.partial ? "至少 " : ""}${money(estimate.value * left / 100)}`;
+        s2.append(make("span", remStr, "pool-sub"));
+      }
     } else if (untriggered) {
       s2.append(make("strong", "尚未触发", "pool-big muted-val"));
       s2.append(make("span", "本周期尚未消耗，首次调用后开始计窗", "pool-sub"));
@@ -2723,7 +2864,7 @@ node("leaveNo").onclick = () => { node("leaveConfirm").hidden = true; };
 node("leaveYes").onclick = () => { node("leaveConfirm").hidden = true; act("leave", { consent: true }); };
 (async () => {
   try {
-    const host = await request("ui/initialize", { appInfo: { name: "家庭组用量", version: "0.4.11" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
+    const host = await request("ui/initialize", { appInfo: { name: "家庭组用量", version: "0.4.12" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
     theme(host?.hostContext?.theme);
     send({ method: "ui/notifications/initialized" });
     new ResizeObserver(() => send({ method: "ui/notifications/size-changed", params: { height: document.body.offsetHeight, width: document.documentElement.clientWidth } })).observe(document.body);

@@ -1,6 +1,6 @@
 {
   "name": "agy-usage-installer",
-  "version": "0.4.11",
+  "version": "0.4.12",
   "description": "One-command Windows installer for the official signed agy-usage Antigravity family usage plugin with GitHub Releases default and SHA-256 verification.",
   "type": "module",
   "license": "MIT",

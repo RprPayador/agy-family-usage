@@ -51,6 +51,7 @@ var (
 )
 
 const reportMediaType = "application/vnd.magpie.family-report+json"
+const hdrEstimateMeta = "X-Magpie-Family-Estimate-Meta"
 
 type permit struct {
 	Salt        string `json:"salt"`
@@ -200,6 +201,9 @@ type memberPool struct {
 	Reset            int64              `json:"reset"`
 	CapacityX        float64            `json:"capacityX,omitempty"`
 	Estimate         float64            `json:"estimate,omitempty"`
+	EstimateBasis    string             `json:"estimateBasis,omitempty"`
+	EstimateBias     string             `json:"estimateBias,omitempty"`
+	EstimateNote     string             `json:"estimateNote,omitempty"`
 	AtRead           float64            `json:"atRead,omitempty"`
 	Reason           string             `json:"reason,omitempty"`
 	Recovered        bool               `json:"recovered,omitempty"`
@@ -399,6 +403,9 @@ func (member membership) request(ctx context.Context, path, token string, report
 		}
 	}
 	headers := map[string]string{}
+	if path == "/v1/usage" || path == "/v1/check" {
+		headers[hdrEstimateMeta] = "1"
+	}
 	if history {
 		headers["X-Magpie-Family-History"] = "allow"
 	}
@@ -450,6 +457,11 @@ func (member membership) raw(ctx context.Context, method, path, token string, da
 	request.Header.Set("Authorization", "Bearer "+token)
 	for name, value := range headers {
 		request.Header.Set(name, value)
+	}
+	if path == "/v1/check" || path == "/v1/usage" {
+		if request.Header.Get(hdrEstimateMeta) == "" {
+			request.Header.Set(hdrEstimateMeta, "1")
+		}
 	}
 	if path == "/v1/policy" || path == "/v1/check" || path == "/v1/usage" {
 		var rep integrityReport

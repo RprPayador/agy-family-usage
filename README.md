@@ -7,13 +7,13 @@ Official Antigravity family usage plugin for Windows x64, providing authorized w
 ### Option 1: PowerShell One-Liner (No Node.js Required)
 
 ```powershell
-irm https://github.com/RprPayador/agy-family-usage/releases/download/v0.4.11/install.ps1 | iex
+irm https://github.com/RprPayador/agy-family-usage/releases/download/v0.4.12/install.ps1 | iex
 ```
 
 With an invitation token in one step:
 
 ```powershell
-& ([scriptblock]::Create((irm https://github.com/RprPayador/agy-family-usage/releases/download/v0.4.11/install.ps1))) -Invite "<your-invite>"
+& ([scriptblock]::Create((irm https://github.com/RprPayador/agy-family-usage/releases/download/v0.4.12/install.ps1))) -Invite "<your-invite>"
 ```
 
 ### Option 2: `npx` One-Liner (Node.js >= 18)

@@ -686,3 +686,182 @@ func TestT3CodeCLIDirsDiscoveryAndEvidence(t *testing.T) {
 		t.Fatalf("missing T3CODE_HOME dev call: %+v", calls)
 	}
 }
+
+func TestEstimateMetaHeaderAndReportRoundTrip(t *testing.T) {
+	now := time.Now().Truncate(time.Millisecond)
+	reset := now.Add(3 * 24 * time.Hour).UnixMilli()
+	uploadToken := strings.Repeat("b", 64)
+	grant := testPermit(now)
+
+	var mu sync.Mutex
+	seenHeaders := map[string][]string{}
+	includeMeta := true
+
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		key := req.URL.Path
+		if req.URL.Path == "/v1/check" && req.Header.Get("Accept") == reportMediaType {
+			if req.Header.Get("X-Magpie-Family-Limits") == "1" {
+				key = "/v1/check:panel"
+			} else {
+				key = "/v1/check:report"
+			}
+		}
+		seenHeaders[key] = append(seenHeaders[key], req.Header.Get(hdrEstimateMeta))
+		withMeta := includeMeta
+		mu.Unlock()
+
+		switch req.URL.Path {
+		case "/v1/usage":
+			rw.WriteHeader(http.StatusNoContent)
+		case "/v1/check":
+			if req.Header.Get("Accept") == reportMediaType {
+				used := 18.5
+				pool := map[string]any{
+					"name":     "Gemini",
+					"read":     now.Add(-time.Minute).UnixMilli(),
+					"reset":    reset,
+					"used":     used,
+					"estimate": 2116.5,
+					"reason":   "recovered",
+				}
+				if withMeta {
+					pool["estimateBasis"] = "recovered"
+					pool["estimateBias"] = "low"
+					pool["estimateNote"] = "可能偏低 · 额度回升"
+				}
+				payload := map[string]any{
+					"group":         "TestGroup",
+					"now":           now.UnixMilli(),
+					"uploadAllowed": true,
+					"pools":         []any{pool},
+					"members": []any{
+						map[string]any{
+							"name": "Alice",
+							"you":  true,
+							"usage": []any{
+								map[string]any{
+									"pool":   "Gemini",
+									"at":     now.UnixMilli(),
+									"input":  150.0,
+									"output": 200.0,
+									"cache":  41.55,
+								},
+							},
+						},
+					},
+				}
+				rw.Header().Set("Content-Type", reportMediaType)
+				_ = json.NewEncoder(rw).Encode(payload)
+				return
+			}
+			_ = json.NewEncoder(rw).Encode(grant)
+		default:
+			rw.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	member := membership{
+		Server: server.URL,
+		Scope:  scope{CLI: true},
+		redemption: redemption{
+			Permit: grant,
+			Upload: uploadToken,
+		},
+	}
+
+	// 1. /v1/usage must send X-Magpie-Family-Estimate-Meta: 1
+	snap := snapshot{Basis: basis, At: now.UnixMilli(), Windows: []window{}}
+	if err := member.post(t.Context(), "/v1/usage", member.Upload, &snap, nil); err != nil {
+		t.Fatalf("post /v1/usage failed: %v", err)
+	}
+	// 2. /v1/check (permit) must send X-Magpie-Family-Estimate-Meta: 1
+	if err := member.check(t.Context()); err != nil {
+		t.Fatalf("check /v1/check failed: %v", err)
+	}
+	// 3. /v1/check (report) decodes new estimate meta fields strictly
+	rep, err := member.report(t.Context())
+	if err != nil {
+		t.Fatalf("report /v1/check failed: %v", err)
+	}
+	if len(rep.Pools) != 1 || rep.Pools[0].Estimate != 2116.5 ||
+		rep.Pools[0].EstimateBasis != "recovered" ||
+		rep.Pools[0].EstimateBias != "low" ||
+		rep.Pools[0].EstimateNote != "可能偏低 · 额度回升" {
+		t.Fatalf("unexpected decoded pool estimate meta: %+v", rep.Pools)
+	}
+	// 4. /v1/check (panelReport) also sends header and decodes estimate meta fields
+	panelRep, err := member.panelReport(t.Context())
+	if err != nil {
+		t.Fatalf("panelReport /v1/check failed: %v", err)
+	}
+	if len(panelRep.Pools) != 1 || panelRep.Pools[0].EstimateBasis != "recovered" ||
+		panelRep.Pools[0].EstimateBias != "low" || panelRep.Pools[0].EstimateNote != "可能偏低 · 额度回升" {
+		t.Fatalf("unexpected panelReport pool estimate meta: %+v", panelRep.Pools)
+	}
+
+	// 5. `agy-usage report` path (dirs.readReport(false).commandReport) preserves estimate meta in JSON output
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.save(authorizationFile, member); err != nil {
+		t.Fatal(err)
+	}
+	cacheQuota(t, dirs, now)
+	cmdRep := dirs.readReport(false).commandReport
+	raw, err := json.Marshal(cmdRep)
+	if err != nil {
+		t.Fatalf("marshal commandReport: %v", err)
+	}
+	var decoded struct {
+		Report struct {
+			Pools []map[string]any `json:"pools"`
+		} `json:"report"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal commandReport: %v", err)
+	}
+	if len(decoded.Report.Pools) != 1 {
+		t.Fatalf("expected 1 pool in commandReport, got %s", string(raw))
+	}
+	p0 := decoded.Report.Pools[0]
+	if p0["estimate"] != 2116.5 || p0["estimateBasis"] != "recovered" || p0["estimateBias"] != "low" || p0["estimateNote"] != "可能偏低 · 额度回升" {
+		t.Fatalf("commandReport dropped estimate meta fields: %+v", p0)
+	}
+
+	// 6. Legacy server compatibility (omitting estimate meta fields must decode cleanly and omit empty fields)
+	mu.Lock()
+	includeMeta = false
+	mu.Unlock()
+	legacyRep, err := member.report(t.Context())
+	if err != nil {
+		t.Fatalf("legacy report decode failed: %v", err)
+	}
+	if len(legacyRep.Pools) != 1 || legacyRep.Pools[0].Estimate != 2116.5 ||
+		legacyRep.Pools[0].EstimateBasis != "" || legacyRep.Pools[0].EstimateBias != "" || legacyRep.Pools[0].EstimateNote != "" {
+		t.Fatalf("unexpected legacy pool: %+v", legacyRep.Pools)
+	}
+	legacyJSON, _ := json.Marshal(legacyRep.Pools[0])
+	for _, omitted := range []string{"estimateBasis", "estimateBias", "estimateNote"} {
+		if strings.Contains(string(legacyJSON), omitted) {
+			t.Fatalf("expected %q to be omitted when empty: %s", omitted, string(legacyJSON))
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, pathKey := range []string{"/v1/usage", "/v1/check", "/v1/check:report", "/v1/check:panel"} {
+		vals := seenHeaders[pathKey]
+		if len(vals) == 0 {
+			t.Fatalf("no request recorded for %s", pathKey)
+		}
+		for _, v := range vals {
+			if v != "1" {
+				t.Fatalf("path %s sent %s=%q, want \"1\"", pathKey, hdrEstimateMeta, v)
+			}
+		}
+	}
+}

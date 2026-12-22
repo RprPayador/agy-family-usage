@@ -519,56 +519,180 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.equal(await find("#bars > *").count(), 2);
   });
 
-  test(`${engine} renders reference full-window estimate when pool reason is recovered`, async context => {
-    const recoveredReport = {
-      group: "Ultra-Recovered",
-      now,
-      uploadAllowed: true,
-      pools: [
-        {
-          name: "Gemini",
-          start,
-          reset,
-          read: now - 2 * minute,
-          used: 18.824673,
-          capacityX: 20,
-          estimate: 0,
-          reason: "recovered",
-          quotaSource: "agy-cli"
-        }
-      ],
-      members: [
-        {
-          name: "小林",
-          you: true,
-          usage: [usage("Gemini", 150.0, 220.0, 28.33)]
-        }
-      ]
+  test(`${engine} always shows full-window valuation with restrained bias badges and frontend fallbacks`, async context => {
+    const basePool = {
+      name: "Gemini",
+      start,
+      reset,
+      read: now - 2 * minute,
+      used: 18.824673,
+      capacityX: 20,
+      quotaSource: "agy-cli"
     };
-    const {find, refresh} = await openPanel(context, engine, {
-      local: { ...local, version: "0.4.11" },
-      report: recoveredReport,
-      personal: []
-    });
-    const firstPoolText = await find(".pool").first().innerText();
-    assert.match(firstPoolText, /整窗估值/);
-    assert.match(firstPoolText, /参考估值 · 额度回升/);
-    assert.match(firstPoolText, /≈ \$2116\.00/);
-    assert.match(firstPoolText, /周期内额度曾回升，仅供参考/);
-    assert.doesNotMatch(firstPoolText, /缺少证据|待计价估值/);
+    const oneMember = [{ name: "小林", you: true, usage: [usage("Gemini", 150.0, 220.0, 28.33)] }];
 
-    await refresh({
-      local: { ...local, version: "0.4.11" },
+    // 1. aligned: clean official estimate, zero bias badges
+    const {find, refresh, capture} = await openPanel(context, engine, {
+      local: { ...local, version: "0.4.12" },
       report: {
-        ...recoveredReport,
-        pools: [{ ...recoveredReport.pools[0], estimate: 2116.5, reason: "recovered" }]
+        group: "Ultra-Estimate",
+        now,
+        uploadAllowed: true,
+        pools: [{ ...basePool, estimate: 2116.5, estimateBasis: "aligned", estimateBias: "normal", estimateNote: "" }],
+        members: oneMember
       },
       personal: []
     });
-    const officialRecoveredText = await find(".pool").first().innerText();
-    assert.match(officialRecoveredText, /参考估值 · 额度回升/);
-    assert.match(officialRecoveredText, /≈ \$2116\.50/);
-    assert.match(officialRecoveredText, /周期内额度曾回升，仅供参考/);
+    const alignedPool = find(".pool").first();
+    assert.match(await alignedPool.innerText(), /≈ \$2116\.50/);
+    assert.match(await alignedPool.innerText(), /官方对齐/);
+    assert.equal(await alignedPool.locator(".est-bias").count(), 0);
+    assert.doesNotMatch(await alignedPool.innerText(), /待计价估值|缺少证据/);
+
+    // 2. recovered: concrete dollar amount + low bias badge (server-provided meta)
+    await refresh({
+      local: { ...local, version: "0.4.12" },
+      report: {
+        group: "Ultra-Estimate",
+        now,
+        uploadAllowed: true,
+        pools: [{ ...basePool, estimate: 2116.5, reason: "recovered", estimateBasis: "recovered", estimateBias: "low", estimateNote: "可能偏低 · 额度回升" }],
+        members: oneMember
+      },
+      personal: []
+    });
+    assert.match(await alignedPool.innerText(), /≈ \$2116\.50/);
+    assert.equal(await alignedPool.locator('.est-bias[data-bias="low"]').innerText(), "可能偏低 · 额度回升");
+    assert.doesNotMatch(await alignedPool.innerText(), /待计价估值|缺少证据/);
+
+    // 3. recovered + stale/waiting: concrete dollar amount + low bias badge mentioning unsynced members
+    await refresh({
+      local: { ...local, version: "0.4.12" },
+      report: {
+        group: "Ultra-Estimate",
+        now,
+        uploadAllowed: true,
+        pools: [{ ...basePool, estimate: 2116.5, reason: "recovered", coverage: "partial", issues: ["stale", "waiting"] }],
+        members: [...oneMember, { name: "阿澄", usage: [] }]
+      },
+      personal: []
+    });
+    assert.match(await alignedPool.innerText(), /≈ \$2116\.50/);
+    assert.match(await alignedPool.locator('.est-bias[data-bias="low"]').innerText(), /可能偏低.*额度回升.*成员未同步/);
+    assert.doesNotMatch(await alignedPool.innerText(), /待计价估值|缺少证据/);
+
+    // 4. live_total + quotaBehindUsage: high bias badge
+    await refresh({
+      local: { ...local, version: "0.4.12" },
+      report: {
+        group: "Ultra-Estimate",
+        now,
+        uploadAllowed: true,
+        pools: [{
+          ...basePool,
+          used: 20,
+          estimate: 2450,
+          quotaBehindUsage: true,
+          quotaLagSeconds: 720,
+          estimateBasis: "live_total",
+          estimateBias: "high",
+          estimateNote: "可能偏高 · 额度落后于用量"
+        }],
+        members: [{ name: "小林", you: true, usage: [usage("Gemini", 200, 250, 40)] }]
+      },
+      personal: []
+    });
+    assert.match(await alignedPool.innerText(), /≈ \$2450\.00/);
+    assert.equal(await alignedPool.locator('.est-bias[data-bias="high"]').innerText(), "可能偏高 · 额度落后于用量");
+    await capture("estimate-bias-narrow", 340, "light");
+
+    // 5. cycle_history / prior_cycle / plan_history: uncertain reference badge (including used=0 and waiting used)
+    await refresh({
+      local: { ...local, version: "0.4.12" },
+      report: {
+        group: "Ultra-Estimate",
+        now,
+        uploadAllowed: true,
+        pools: [
+          { ...basePool, name: "Gemini", used: 10, estimate: 1920, estimateBasis: "cycle_history", estimateBias: "uncertain", estimateNote: "参考估值 · 沿用本周期历史读数" },
+          { ...basePool, name: "Claude & GPT", used: 0, estimate: 1850, estimateBasis: "prior_cycle", estimateBias: "uncertain", estimateNote: "参考估值 · 沿用上周期" },
+          { name: "GPT", reset, read: now - 2 * minute, estimate: 1700, estimateBasis: "plan_history", estimateBias: "uncertain", estimateNote: "参考估值 · 沿用历史同档估值" }
+        ],
+        members: oneMember
+      },
+      personal: []
+    });
+    const p0 = find(".pool").nth(0);
+    const p1 = find(".pool").nth(1);
+    const p2 = find(".pool").nth(2);
+    assert.match(await p0.innerText(), /≈ \$1920\.00/);
+    assert.equal(await p0.locator('.est-bias[data-bias="uncertain"]').innerText(), "参考估值 · 沿用本周期历史读数");
+    assert.match(await p1.innerText(), /≈ \$1850\.00/);
+    assert.equal(await p1.locator('.est-bias[data-bias="uncertain"]').innerText(), "参考估值 · 沿用上周期");
+    assert.match(await p2.innerText(), /≈ \$1700\.00/);
+    assert.equal(await p2.locator('.est-bias[data-bias="uncertain"]').innerText(), "参考估值 · 沿用历史同档估值");
+    assert.doesNotMatch(await find("#pools").innerText(), /NaN|待计价估值|尚未触发/);
+
+    // 6. Legacy server omitting estimate & estimateNote: pure frontend fallback priorities 2, 3, 4
+    await refresh({
+      local: { ...local, version: "0.4.12" },
+      report: {
+        group: "Ultra-Legacy",
+        now,
+        uploadAllowed: true,
+        pools: [
+          // Priority 2: used > 0 && atRead > 0 (recovered -> low)
+          { ...basePool, name: "Gemini", used: 25, atRead: 420, estimate: 0, reason: "recovered" },
+          // Priority 3: used > 0 && totalUSD > 0 + quotaBehindUsage -> high
+          { ...basePool, name: "Claude & GPT", used: 20, atRead: 0, estimate: 0, quotaBehindUsage: true },
+          // Priority 4: used === 0 but observations has used > 0 && usd > 0 -> cycle_history uncertain
+          {
+            ...basePool,
+            name: "GPT",
+            used: 0,
+            atRead: 0,
+            estimate: 0,
+            observations: [
+              { at: start + hour, used: 10, usd: 180 },
+              { at: start + 2 * hour, used: 25, usd: 475 }
+            ]
+          }
+        ],
+        members: [
+          { name: "小林", you: true, usage: [usage("Gemini", 200, 200, 50), usage("Claude & GPT", 200, 250, 40)] }
+        ]
+      },
+      personal: []
+    });
+    assert.match(await p0.innerText(), /\$1680\.00/);
+    assert.equal(await p0.locator('.est-bias[data-bias="low"]').innerText(), "可能偏低 · 额度回升");
+    assert.match(await p1.innerText(), /\$2450\.00/);
+    assert.equal(await p1.locator('.est-bias[data-bias="high"]').innerText(), "可能偏高 · 额度落后于用量");
+    assert.match(await p2.innerText(), /\$1900\.00/);
+    assert.equal(await p2.locator('.est-bias[data-bias="uncertain"]').innerText(), "参考估值 · 沿用历史读数");
+    assert.doesNotMatch(await find("#pools").innerText(), /待计价估值/);
+    for (const poolCard of [p0, p1, p2]) {
+      assert.doesNotMatch(await poolCard.locator(".pool-stat").nth(1).innerText(), /待计价估值|缺少证据/);
+    }
+
+    // 7. All-zero no-data fallback: untriggered vs active-no-evidence, never $0.00 / NaN / 待计价估值
+    await refresh({
+      local: { ...local, version: "0.4.12" },
+      report: {
+        group: "Ultra-Empty",
+        now,
+        uploadAllowed: true,
+        pools: [
+          { name: "Gemini", used: 0, reset: 0, read: now - 2 * minute, estimate: 0 },
+          { name: "Claude & GPT", used: 0, reset, read: now - 2 * minute, estimate: 0, observations: [] }
+        ],
+        members: [{ name: "小林", you: true, usage: [] }]
+      },
+      personal: []
+    });
+    assert.match(await find(".pool").nth(0).innerText(), /尚未触发/);
+    assert.match(await find(".pool").nth(1).innerText(), /缺少证据/);
+    assert.doesNotMatch(await find("#pools").innerText(), /\$0\.00|NaN|待计价估值/);
   });
 
   test(`${engine} renders clear Chinese guidance for every quota:* diagnostic state`, async context => {

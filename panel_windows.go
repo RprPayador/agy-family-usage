@@ -33,6 +33,7 @@ func (member membership) panelReport(ctx context.Context) (familyReport, error) 
 		"Accept":                  reportMediaType,
 		"X-Magpie-Family-Metrics": "1",
 		"X-Magpie-Family-Limits":  "1",
+		hdrEstimateMeta:           "1",
 	}
 	response, err := member.raw(ctx, http.MethodPost, "/v1/check", member.Upload, nil, headers)
 	if err != nil {
