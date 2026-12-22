@@ -43,13 +43,21 @@ type call struct {
 	Overlap    bool      `json:"-"`
 }
 
+const (
+	maxDesktopLogBytes   = 64 << 20
+	maxDesktopLogEntries = 100000
+	desktopLogSkew       = 2 * time.Minute
+)
+
 var (
-	processName = regexp.MustCompile(`^(?:acp-server-\d{8}_\d{6}-\d+|cli-\d{8}_\d{6})\.log$`)
-	consumer    = regexp.MustCompile(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+ server_oauth\.go:\d+\] applyAuthResult: email=([^,\s]+), authMethod=consumer, quotaProject=$`)
-	direct      = regexp.MustCompile(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+ http_helpers\.go:\d+\] URL: https://(?:daily-)?cloudcode-pa\.googleapis\.com/v1internal:(?:streamGenerateContent\?alt=sse|generateContent) Trace: [\w-]+ ResponseID: ([\w-]{12,128})$`)
-	desktopTime = regexp.MustCompile(`^I(\d{4} \d\d:\d\d:\d\d\.\d+)`)
-	deployment  = regexp.MustCompile(`^(gemini-.+)-[a-z]$`)
-	effort      = regexp.MustCompile(`-(?:low|medium|high|xhigh|minimal|none|thinking)$`)
+	processName           = regexp.MustCompile(`^(?:acp-server-\d{8}_\d{6}-\d+|cli-\d{8}_\d{6})\.log$`)
+	consumer              = regexp.MustCompile(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+ server_oauth\.go:\d+\] applyAuthResult: email=([^,\s]+), authMethod=consumer, quotaProject=$`)
+	direct                = regexp.MustCompile(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+ http_helpers\.go:\d+\] URL: https://(?:daily-)?cloudcode-pa\.googleapis\.com/v1internal:(?:streamGenerateContent\?alt=sse|generateContent) Trace: [\w-]+ ResponseID: ([\w-]{12,128})$`)
+	desktopTime           = regexp.MustCompile(`^I(\d{4} \d\d:\d\d:\d\d\.\d+)`)
+	desktopLogPrefix      = []byte("ERROR: logging before google.Init: ")
+	desktopSignOutPattern = regexp.MustCompile(`(?i)\b(?:logout|signout|sign_out|sign-out)\b`)
+	deployment            = regexp.MustCompile(`^(gemini-.+)-[a-z]$`)
+	effort                = regexp.MustCompile(`-(?:low|medium|high|xhigh|minimal|none|thinking)$`)
 )
 
 func familyID(model string) string {
@@ -358,13 +366,10 @@ func (dirs paths) recordDesktop(login, conversation string, invocation, steps in
 	}
 	defer closeLock(handle)
 	root := filepath.Join(dirs.roaming, "Antigravity")
-	var profile struct {
-		Email string `json:"agy.onboarding.lastLoginUsername"`
-	}
-	if !readJSON(filepath.Join(root, "app_storage.json"), 8<<20, &profile) || normalize(profile.Email) != login {
+	if desktopProfileEmail(root) != login {
 		return identityMissing
 	}
-	log, err := readFile(filepath.Join(root, "logs", "language_server.log"), 32<<20)
+	log, err := readFile(filepath.Join(root, "logs", "language_server.log"), maxDesktopLogBytes)
 	if err != nil || len(log) == 0 || log[len(log)-1] != '\n' || dirs.login() != login {
 		return noEvidence
 	}
@@ -403,25 +408,192 @@ func (dirs paths) recordDesktop(login, conversation string, invocation, steps in
 	return writeJSON(filepath.Join(dirs.data, anchorFile), book)
 }
 
+type desktopAuthEvent int
+
+const (
+	desktopAuthNone desktopAuthEvent = iota
+	desktopAuthSame
+	desktopAuthBoundary
+	desktopAuthForeign
+)
+
+func trimDesktopLogLine(line []byte) []byte {
+	line = bytes.TrimRight(line, "\r\n")
+	line = bytes.TrimPrefix(line, desktopLogPrefix)
+	return bytes.TrimSpace(line)
+}
+
+func parseDesktopTime(stamp []byte, ref time.Time) (time.Time, bool) {
+	event, err := time.ParseInLocation("20060102 15:04:05.999999999", ref.Format("2006")+string(stamp), ref.Location())
+	if err != nil {
+		return time.Time{}, false
+	}
+	if event.After(ref.AddDate(0, 6, 0)) {
+		event = event.AddDate(-1, 0, 0)
+	}
+	return event, true
+}
+
+func isTransientDesktopAuthStatus(trimmed []byte) bool {
+	return bytes.Contains(trimmed, []byte("reason=transient")) ||
+		bytes.Contains(trimmed, []byte("net_error=")) ||
+		bytes.Contains(trimmed, []byte("reason=other"))
+}
+
+func classifyDesktopAuth(trimmed []byte, login string) desktopAuthEvent {
+	if bytes.Contains(trimmed, []byte("[auth-login]")) || bytes.Contains(trimmed, []byte("has_token=false")) {
+		return desktopAuthBoundary
+	}
+	if bytes.Contains(trimmed, []byte("applyAuthResult:")) {
+		if match := consumer.FindSubmatch(trimmed); match != nil && login != "" && normalize(string(match[1])) == login {
+			return desktopAuthSame
+		}
+		return desktopAuthForeign
+	}
+	if bytes.Contains(trimmed, []byte("valid=false")) {
+		if isTransientDesktopAuthStatus(trimmed) {
+			return desktopAuthNone
+		}
+		return desktopAuthBoundary
+	}
+	if bytes.Contains(trimmed, []byte("[auth-status]")) {
+		if bytes.Contains(trimmed, []byte("has_token=true")) || bytes.Contains(trimmed, []byte("valid=true")) ||
+			isTransientDesktopAuthStatus(trimmed) {
+			return desktopAuthNone
+		}
+		return desktopAuthBoundary
+	}
+	if desktopSignOutPattern.Match(trimmed) {
+		return desktopAuthBoundary
+	}
+	return desktopAuthNone
+}
+
+func desktopProfileEmail(root string) string {
+	var profile struct {
+		Email string `json:"agy.onboarding.lastLoginUsername"`
+	}
+	if !readJSON(filepath.Join(root, "app_storage.json"), 16<<20, &profile) {
+		return ""
+	}
+	return normalize(profile.Email)
+}
+
+func desktopLogEventAccepts(event time.Time, row call) bool {
+	if event.IsZero() {
+		return false
+	}
+	return !event.Before(row.Began.Add(-desktopLogSkew)) && !event.After(row.End.Add(desktopLogSkew))
+}
+
+// desktopLogOwnership returns desktop ResponseIDs recorded in language_server.log
+// after the most recent account-continuity boundary (login/logout/switch),
+// causally bound to login via app_storage.json. Fail-closed on missing or
+// mismatched profile, symlink/oversized log, or conflicting duplicate entries.
+func desktopLogOwnership(root, login string, since, now time.Time) map[string]time.Time {
+	login = normalize(login)
+	if login == "" || desktopProfileEmail(root) != login {
+		return nil
+	}
+	logPath := filepath.Join(root, "logs", "language_server.log")
+	info, err := os.Lstat(logPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxDesktopLogBytes {
+		return nil
+	}
+	file, err := os.Open(logPath)
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+
+	reader := bufio.NewReaderSize(io.LimitReader(file, maxDesktopLogBytes+1), 128<<10)
+	seen := map[string]time.Time{}
+	foreignAuth := false
+	minEvent := since.Add(-desktopLogSkew)
+	maxEvent := now.Add(desktopLogSkew)
+	var total int64
+
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		total += int64(len(line))
+		if total > maxDesktopLogBytes {
+			return nil
+		}
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil
+		}
+		complete := len(line) > 0 && line[len(line)-1] == '\n'
+		trimmed := trimDesktopLogLine(line)
+		if len(trimmed) > 0 {
+			switch classifyDesktopAuth(trimmed, login) {
+			case desktopAuthBoundary:
+				clear(seen)
+				foreignAuth = false
+			case desktopAuthForeign:
+				clear(seen)
+				foreignAuth = true
+			case desktopAuthSame:
+				foreignAuth = false
+			case desktopAuthNone:
+				if complete && !foreignAuth && bytes.Contains(trimmed, []byte(" ResponseID: ")) {
+					response := direct.FindSubmatch(trimmed)
+					stamp := desktopTime.FindSubmatch(trimmed)
+					if response != nil && stamp != nil {
+						if event, ok := parseDesktopTime(stamp[1], now); ok {
+							id := string(response[1])
+							if prev, exists := seen[id]; exists {
+								if !prev.Equal(event) {
+									seen[id] = time.Time{}
+								}
+							} else if !event.Before(minEvent) && !event.After(maxEvent) && len(seen) < maxDesktopLogEntries {
+								seen[id] = event
+							}
+						}
+					}
+				}
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+	}
+
+	if desktopProfileEmail(root) != login {
+		return nil
+	}
+	for id, event := range seen {
+		if event.IsZero() {
+			delete(seen, id)
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	return seen
+}
+
 func (book anchorBook) addDesktop(raw []byte, login string, from int64, until time.Time) {
 	for line := range bytes.Lines(raw) {
-		if bytes.Contains(line, []byte("[auth-login]")) || bytes.Contains(line, []byte("[auth-status]")) ||
-			bytes.Contains(line, []byte("applyAuthResult:")) {
+		trimmed := trimDesktopLogLine(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if bytes.Contains(trimmed, []byte("applyAuthResult:")) {
+			return
+		}
+		if ev := classifyDesktopAuth(trimmed, login); ev == desktopAuthBoundary || ev == desktopAuthForeign {
 			return
 		}
 	}
 	for line := range bytes.Lines(raw) {
-		line = bytes.TrimSpace(bytes.TrimPrefix(line, []byte("ERROR: logging before google.Init: ")))
-		response := direct.FindSubmatch(line)
-		stamp := desktopTime.FindSubmatch(line)
+		trimmed := trimDesktopLogLine(line)
+		response := direct.FindSubmatch(trimmed)
+		stamp := desktopTime.FindSubmatch(trimmed)
 		if response == nil || stamp == nil {
 			continue
 		}
-		event, err := time.ParseInLocation("20060102 15:04:05.999999999", until.Format("2006")+string(stamp[1]), until.Location())
-		if event.After(until.AddDate(0, 6, 0)) {
-			event = event.AddDate(-1, 0, 0)
-		}
-		if err != nil || event.UnixNano() < from || event.After(until) {
+		event, ok := parseDesktopTime(stamp[1], until)
+		if !ok || event.UnixNano() < from || event.After(until) {
 			continue
 		}
 		id := digest(string(response[1]))
@@ -505,10 +677,14 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 	}
 	desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
 	var saved map[string]desktopProof
+	var desktopLog map[string]time.Time
 	if selected.Desktop {
 		if info, err := os.Stat(desktop); err == nil && info.IsDir() {
 			sources = append(sources, desktop)
 			readJSON(filepath.Join(dirs.config, "family-desktop.json"), 16<<20, &saved)
+			if dirs.login() == login {
+				desktopLog = desktopLogOwnership(filepath.Join(dirs.roaming, "Antigravity"), login, since, now)
+			}
 		}
 	}
 	bound := book.Login != "" && book.Login == anchorBinding(login)
@@ -537,6 +713,9 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 						return record.accepts(response, login, row)
 					}
 					if saved[response].accepts(response, login, row) {
+						return true
+					}
+					if event, ok := desktopLog[row.ID]; ok && desktopLogEventAccepts(event, row) {
 						return true
 					}
 				}

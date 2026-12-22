@@ -18,14 +18,18 @@ import { createInterface } from 'node:readline/promises';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-const INSTALLER_VERSION = '0.4.8';
-const DEFAULT_VERSION = '0.4.8';
+const INSTALLER_VERSION = '0.4.9';
+const DEFAULT_VERSION = '0.4.9';
 const DEFAULT_MIRROR_URL = (process.env.AGY_USAGE_MIRROR_URL || '').trim();
 const GITHUB_RELEASE_BASE =
   'https://github.com/RprPayador/agy-family-usage/releases/download';
 
 // Built-in pinned release digests for offline-safe SHA-256 verification.
 const KNOWN_RELEASES = Object.freeze({
+  '0.4.9': {
+    sha256: '8b89ca78851650a598f8cf039a7092061a673a9b2b3244ba5023c8dbf30bb682',
+    size: 4820042,
+  },
   '0.4.8': {
     sha256: '632b15cbef23a4fbc15496f3362a38f13a9e1fd862c849782b64a485818b8d1f',
     size: 4815351,
@@ -155,7 +159,7 @@ function parseArgs(argv) {
     throw new Error(`无效的 --source 值: ${opts.source}（仅支持 auto | github | mirror）`);
   }
   if (!/^\d+\.\d+\.\d+$/.test(opts.version)) {
-    throw new Error(`无效的版本号格式: ${opts.version}（应为如 0.4.8）`);
+    throw new Error(`无效的版本号格式: ${opts.version}（应为如 0.4.9）`);
   }
   opts.mirror = opts.mirror.trim().replace(/\/+$/, '');
   if (opts.source === 'mirror' && !opts.mirror) {
