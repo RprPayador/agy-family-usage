@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,7 +14,7 @@ import (
 
 const clientKind = "agy"
 
-var version = "0.4.9"
+var version = "0.4.10"
 var releasePublicKey string
 
 func (dirs paths) engine() familyupdate.Engine {
@@ -99,13 +98,22 @@ func runHook(dirs paths) {
 	}
 	_ = json.Unmarshal(raw, &payload)
 	now := time.Now()
-	if payload.Invocation != nil && payload.Steps != nil && (payload.Event == "PreInvocation" || payload.Event == "PostInvocation") &&
-		strings.EqualFold(appDataDir(payload.TranscriptPath, dirs.home), filepath.Join(dirs.home, ".gemini", "antigravity")) {
-		var member membership
-		login := dirs.login()
-		if dirs.load(authorizationFile, &member) == nil && member.Scope.Desktop &&
-			member.Permit.matches(login, now.UnixMilli()) && dirs.currentStatus().State != readOnly.Error() {
-			_ = dirs.recordDesktop(login, payload.ConversationID, *payload.Invocation, *payload.Steps, payload.Event, now)
+	if payload.Invocation != nil && payload.Steps != nil && (payload.Event == "PreInvocation" || payload.Event == "PostInvocation") {
+		appDir := appDataDir(payload.TranscriptPath, dirs.home)
+		var desktopRoot string
+		for _, src := range dirs.desktopSources() {
+			if strings.EqualFold(appDir, src.dir) {
+				desktopRoot = src.root
+				break
+			}
+		}
+		if desktopRoot != "" {
+			var member membership
+			login := dirs.login()
+			if dirs.load(authorizationFile, &member) == nil && member.Scope.Desktop &&
+				member.Permit.matches(login, now.UnixMilli()) && dirs.currentStatus().State != readOnly.Error() {
+				_ = dirs.recordDesktopAt(desktopRoot, login, payload.ConversationID, *payload.Invocation, *payload.Steps, payload.Event, now)
+			}
 		}
 	}
 	dirs.startWatch()

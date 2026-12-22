@@ -45,6 +45,7 @@ func testPaths(t *testing.T) paths {
 	t.Helper()
 	t.Setenv("ORCA_USER_DATA_PATH", "")
 	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+	t.Setenv("T3CODE_HOME", "")
 	t.Setenv("PATH", "")
 	home := t.TempDir()
 	return paths{
@@ -580,5 +581,108 @@ func TestPinnedLeafAndRedirect(t *testing.T) {
 		if _, err := member.transport(); err == nil {
 			t.Fatalf("accepted %q", bad)
 		}
+	}
+}
+
+func TestLogIDsLongLineAndRepeatedSameEmail(t *testing.T) {
+	dir := t.TempDir()
+	longPayload := strings.Repeat("x", 200<<10) // >128 KiB single line
+	authLine := "I1222 09:05:20.275008       1 server_oauth.go:215] applyAuthResult: email=" + account + ", authMethod=consumer, quotaProject=\r\n"
+	resp1 := "I1222 09:05:22.330498    1855 http_helpers.go:92] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: t1 ResponseID: resp-long-line-00001\r\n"
+	resp2 := "I1222 09:15:22.330498    1855 http_helpers.go:92] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: t2 ResponseID: resp-repeat-auth-002\r\n"
+
+	goodLog := filepath.Join(dir, "good.log")
+	content := authLine + "I1222 09:05:21.000000 1 dump.go:1] " + longPayload + "\r\n" + resp1 + authLine + resp2
+	if err := os.WriteFile(goodLog, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ids, ok := logIDs(goodLog, account)
+	if !ok || len(ids) != 2 || ids[0] != "resp-long-line-00001" || ids[1] != "resp-repeat-auth-002" {
+		t.Fatalf("expected long-line & repeated same-email log to succeed, got ok=%v ids=%v", ok, ids)
+	}
+
+	// Fail closed on foreign email, non-consumer authMethod, or non-empty quotaProject.
+	badAuths := []string{
+		"I1222 09:10:00.000000 1 server_oauth.go:215] applyAuthResult: email=other@example.invalid, authMethod=consumer, quotaProject=\r\n",
+		"I1222 09:10:00.000000 1 server_oauth.go:215] applyAuthResult: email=" + account + ", authMethod=api_key, quotaProject=\r\n",
+		"I1222 09:10:00.000000 1 server_oauth.go:215] applyAuthResult: email=" + account + ", authMethod=consumer, quotaProject=my-proj\r\n",
+	}
+	for i, bad := range badAuths {
+		p := filepath.Join(dir, "bad-"+string(rune('0'+i))+".log")
+		if err := os.WriteFile(p, []byte(authLine+resp1+bad+resp2), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := logIDs(p, account); ok {
+			t.Fatalf("case %d: expected logIDs to fail closed for %q", i, bad)
+		}
+	}
+}
+
+func TestStepsCheckpointedZeroByteWALWithFreshShmOrWalModTime(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	since := now.Add(-30 * time.Minute)
+	oldMod := since.Add(-2 * time.Hour)
+	callAt := now.Add(-10 * time.Minute)
+
+	for _, freshSidecar := range []string{"-wal", "-shm"} {
+		t.Run("fresh"+freshSidecar, func(t *testing.T) {
+			appDir := t.TempDir()
+			writeStep(t, appDir, "conv-wal", "resp-wal-fresh-00001", "gemini-4-neon-d", callAt, tokens{Input: 10000, Output: 2000})
+			dbPath := filepath.Join(appDir, "conversations", "conv-wal.db")
+			walPath := dbPath + "-wal"
+			shmPath := dbPath + "-shm"
+			// Create 0-byte checkpointed WAL + SHM, and backdate main .db ModTime < since.
+			if err := os.WriteFile(walPath, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(shmPath, make([]byte, 32), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(dbPath, oldMod, oldMod); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(walPath, oldMod, oldMod); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(shmPath, oldMod, oldMod); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(dbPath+freshSidecar, now, now); err != nil {
+				t.Fatal(err)
+			}
+			got := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
+			if len(got) != 1 || got[0].ID != "resp-wal-fresh-00001" {
+				t.Fatalf("expected steps() to read checkpointed .db with fresh %s, got %+v", freshSidecar, got)
+			}
+		})
+	}
+}
+
+func TestT3CodeCLIDirsDiscoveryAndEvidence(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+
+	// Default ~/.t3/userdata/providers/antigravity/<profile>/antigravity-acp
+	t3Default := filepath.Join(dirs.home, ".t3", "userdata", "providers", "antigravity", "profile-1", "antigravity-acp")
+	writeLog(t, t3Default, account, "resp-t3-default-0001")
+	writeStep(t, t3Default, "conv-t3-1", "resp-t3-default-0001", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 20000, Output: 5000})
+
+	// Custom $T3CODE_HOME/dev/providers/antigravity/<profile>/antigravity-acp
+	customHome := t.TempDir()
+	t.Setenv("T3CODE_HOME", customHome)
+	t3Dev := filepath.Join(customHome, "dev", "providers", "antigravity", "profile-dev", "antigravity-acp")
+	writeLog(t, t3Dev, account, "resp-t3-custom-00002")
+	writeStep(t, t3Dev, "conv-t3-2", "resp-t3-custom-00002", "gemini-4-carbon-d", now.Add(-8*time.Minute), tokens{Input: 15000, Output: 4000})
+
+	calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 T3 Code calls, got %d (%+v) skips=%v cliDirs=%v", len(calls), calls, skips, dirs.cliDirs())
+	}
+	if _, ok := calls["resp-t3-default-0001"]; !ok {
+		t.Fatalf("missing ~/.t3 call: %+v", calls)
+	}
+	if _, ok := calls["resp-t3-custom-00002"]; !ok {
+		t.Fatalf("missing T3CODE_HOME dev call: %+v", calls)
 	}
 }

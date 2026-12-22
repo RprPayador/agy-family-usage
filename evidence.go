@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/binary"
@@ -36,28 +37,33 @@ func (counts tokens) valid() bool {
 
 type call struct {
 	tokens
-	ID         string    `json:"response_id"`
-	Model      string    `json:"model"`
-	At         time.Time `json:"t"`
-	Began, End time.Time `json:"-"`
-	Overlap    bool      `json:"-"`
+	ID          string    `json:"response_id"`
+	Model       string    `json:"model"`
+	At          time.Time `json:"t"`
+	Began, End  time.Time `json:"-"`
+	Overlap     bool      `json:"-"`
+	DesktopRoot string    `json:"-"`
 }
 
 const (
 	maxDesktopLogBytes   = 64 << 20
 	maxDesktopLogEntries = 100000
 	desktopLogSkew       = 2 * time.Minute
+	desktopProofMaxAge   = 14 * 24 * time.Hour
+	maxDesktopProofs     = 20000
 )
 
 var (
-	processName           = regexp.MustCompile(`^(?:acp-server-\d{8}_\d{6}-\d+|cli-\d{8}_\d{6})\.log$`)
-	consumer              = regexp.MustCompile(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+ server_oauth\.go:\d+\] applyAuthResult: email=([^,\s]+), authMethod=consumer, quotaProject=$`)
-	direct                = regexp.MustCompile(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+ http_helpers\.go:\d+\] URL: https://(?:daily-)?cloudcode-pa\.googleapis\.com/v1internal:(?:streamGenerateContent\?alt=sse|generateContent) Trace: [\w-]+ ResponseID: ([\w-]{12,128})$`)
-	desktopTime           = regexp.MustCompile(`^I(\d{4} \d\d:\d\d:\d\d\.\d+)`)
-	desktopLogPrefix      = []byte("ERROR: logging before google.Init: ")
-	desktopSignOutPattern = regexp.MustCompile(`(?i)\b(?:logout|signout|sign_out|sign-out)\b`)
-	deployment            = regexp.MustCompile(`^(gemini-.+)-[a-z]$`)
-	effort                = regexp.MustCompile(`-(?:low|medium|high|xhigh|minimal|none|thinking)$`)
+	processName              = regexp.MustCompile(`^(?:acp-server-\d{8}_\d{6}-\d+|cli-\d{8}_\d{6})\.log$`)
+	consumer                 = regexp.MustCompile(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+ server_oauth\.go:\d+\] applyAuthResult: email=([^,\s]+), authMethod=consumer, quotaProject=$`)
+	direct                   = regexp.MustCompile(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+ http_helpers\.go:\d+\] URL: https://(?:daily-)?cloudcode-pa\.googleapis\.com/v1internal:(?:streamGenerateContent\?alt=sse|generateContent) Trace: [\w-]+ ResponseID: ([\w-]{12,128})$`)
+	desktopTime              = regexp.MustCompile(`^I(\d{4} \d\d:\d\d:\d\d\.\d+)`)
+	desktopLineTime          = regexp.MustCompile(`^[IWEF](\d{4} \d\d:\d\d:\d\d\.\d+)`)
+	desktopLogPrefix         = []byte("ERROR: logging before google.Init: ")
+	desktopAuthModulePattern = regexp.MustCompile(`(?i)(?:^|\s)[a-z0-9_/-]*(?:auth|oauth|login|session)[a-z0-9_.-]*\.go:\d+\]`)
+	desktopSignOutPattern    = regexp.MustCompile(`(?i)\b(?:logout|signout|sign_out|sign-out)\b`)
+	deployment               = regexp.MustCompile(`^(gemini-.+)-[a-z]$`)
+	effort                   = regexp.MustCompile(`-(?:low|medium|high|xhigh|minimal|none|thinking)$`)
 )
 
 func familyID(model string) string {
@@ -69,17 +75,26 @@ func familyID(model string) string {
 }
 
 func logIDs(path, login string) ([]string, bool) {
+	login = normalize(login)
+	if login == "" {
+		return nil, false
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, false
 	}
 	defer file.Close()
-	reader := bufio.NewReaderSize(file, 128<<10)
+	reader := bufio.NewReaderSize(io.LimitReader(file, maxDesktopLogBytes+1), 128<<10)
 	var ids []string
+	var total int64
 	authenticated, valid := false, true
 	for {
-		line, err := reader.ReadSlice('\n')
-		if err == io.EOF {
+		line, err := reader.ReadBytes('\n')
+		total += int64(len(line))
+		if total > maxDesktopLogBytes {
+			return ids, false
+		}
+		if errors.Is(err, io.EOF) {
 			return ids, valid && authenticated && len(line) == 0
 		}
 		if err != nil {
@@ -88,7 +103,7 @@ func logIDs(path, login string) ([]string, bool) {
 		line = bytes.TrimRight(line, "\r\n")
 		if bytes.Contains(line, []byte("applyAuthResult:")) {
 			match := consumer.FindSubmatch(line)
-			valid = valid && !authenticated && match != nil && normalize(string(match[1])) == login
+			valid = valid && match != nil && normalize(string(match[1])) == login
 			authenticated = true
 		} else if bytes.Contains(line, []byte(" ResponseID: ")) {
 			if match := direct.FindSubmatch(line); match != nil {
@@ -102,6 +117,11 @@ func logIDs(path, login string) ([]string, bool) {
 func (dirs paths) cliDirs() []string {
 	gemini := filepath.Join(dirs.home, ".gemini")
 	all := []string{filepath.Join(gemini, "antigravity-cli"), filepath.Join(gemini, "antigravity-acp")}
+	addUnique := func(slot string) {
+		if !slices.ContainsFunc(all, func(other string) bool { return strings.EqualFold(slot, other) }) {
+			all = append(all, slot)
+		}
+	}
 	roots := []string{filepath.Join(gemini, "sessions")}
 	for _, base := range []string{filepath.Join(dirs.roaming, "orca"), filepath.Join(dirs.roaming, "orca-dev"), os.Getenv("ORCA_USER_DATA_PATH"), os.Getenv("ORCA_DEV_USER_DATA_PATH")} {
 		if localPath(base) {
@@ -121,8 +141,26 @@ func (dirs paths) cliDirs() []string {
 					continue
 				}
 			}
-			if !slices.ContainsFunc(all, func(other string) bool { return strings.EqualFold(slot, other) }) {
-				all = append(all, slot)
+			addUnique(slot)
+		}
+	}
+	for _, t3Base := range []string{os.Getenv("T3CODE_HOME"), filepath.Join(dirs.home, ".t3")} {
+		if !localPath(t3Base) {
+			continue
+		}
+		for _, sub := range []string{"userdata", "dev"} {
+			provRoot := filepath.Join(t3Base, sub, "providers", "antigravity")
+			entries, _ := os.ReadDir(provRoot)
+			for _, entry := range entries {
+				if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+					continue
+				}
+				slot := filepath.Join(provRoot, entry.Name(), "antigravity-acp")
+				info, err := os.Lstat(slot)
+				if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+					continue
+				}
+				addUnique(slot)
 			}
 		}
 	}
@@ -255,16 +293,30 @@ func servedModel(raw []byte) string {
 
 func steps(ctx context.Context, path string, since, now time.Time, accept func(call) bool) []call {
 	flags := "mode=ro&immutable=1"
-	if wal, err := os.Lstat(path + "-wal"); err == nil && wal.Size() > 0 {
+	wal, walErr := os.Lstat(path + "-wal")
+	if walErr == nil && wal.Size() > 0 {
 		shared, err := os.Lstat(path + "-shm")
 		if err != nil || !wal.Mode().IsRegular() || !shared.Mode().IsRegular() {
 			return nil
 		}
 		flags = "mode=ro"
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+	} else if walErr != nil && !errors.Is(walErr, os.ErrNotExist) {
 		return nil
-	} else if info, err := os.Stat(path); err != nil || info.ModTime().Before(since) {
-		return nil
+	} else {
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil
+		}
+		latestMod := info.ModTime()
+		if walErr == nil && wal.Mode().IsRegular() && wal.ModTime().After(latestMod) {
+			latestMod = wal.ModTime()
+		}
+		if shm, err := os.Lstat(path + "-shm"); err == nil && shm.Mode().IsRegular() && shm.ModTime().After(latestMod) {
+			latestMod = shm.ModTime()
+		}
+		if latestMod.Before(since) {
+			return nil
+		}
 	}
 	dsn := url.URL{Scheme: "file", Path: "/" + filepath.ToSlash(path), RawQuery: flags + "&_pragma=query_only(1)&_pragma=trusted_schema(0)"}
 	db, err := sql.Open("sqlite", dsn.String())
@@ -348,15 +400,65 @@ func anchorBinding(login string) string {
 	return digest("agy-anchor\x00" + normalize(login))
 }
 
+type desktopSource struct {
+	dir  string
+	root string
+}
+
+func (dirs paths) desktopSources() []desktopSource {
+	return []desktopSource{
+		{
+			dir:  filepath.Join(dirs.home, ".gemini", "antigravity"),
+			root: filepath.Join(dirs.roaming, "Antigravity"),
+		},
+		{
+			dir:  filepath.Join(dirs.home, ".gemini", "antigravity-insiders"),
+			root: filepath.Join(dirs.roaming, "Antigravity - Insiders"),
+		},
+	}
+}
+
 func (dirs paths) loadAnchors() anchorBook {
 	var book anchorBook
-	if !readJSON(filepath.Join(dirs.data, "anchors.json"), 4<<20, &book) {
+	if !readJSON(filepath.Join(dirs.data, "anchors.json"), 16<<20, &book) {
 		return anchorBook{}
 	}
 	return book
 }
 
+func evictOldestProofs(proofs map[string]desktopProof, limit int) bool {
+	if len(proofs) <= limit {
+		return false
+	}
+	type entry struct {
+		id    string
+		at    int64
+		until int64
+	}
+	items := make([]entry, 0, len(proofs))
+	for id, p := range proofs {
+		items = append(items, entry{id: id, at: p.At, until: p.Until})
+	}
+	slices.SortFunc(items, func(a, b entry) int {
+		if c := cmp.Compare(a.at, b.at); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.until, b.until); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	for _, item := range items[:len(items)-limit] {
+		delete(proofs, item.id)
+	}
+	return true
+}
+
 func (dirs paths) recordDesktop(login, conversation string, invocation, steps int, event string, at time.Time) error {
+	return dirs.recordDesktopAt(filepath.Join(dirs.roaming, "Antigravity"), login, conversation, invocation, steps, event, at)
+}
+
+func (dirs paths) recordDesktopAt(root, login, conversation string, invocation, steps int, event string, at time.Time) error {
 	if login == "" || conversation == "" || len(conversation) > 128 || invocation < 0 || steps < 0 {
 		return noEvidence
 	}
@@ -365,7 +467,6 @@ func (dirs paths) recordDesktop(login, conversation string, invocation, steps in
 		return err
 	}
 	defer closeLock(handle)
-	root := filepath.Join(dirs.roaming, "Antigravity")
 	if desktopProfileEmail(root) != login {
 		return identityMissing
 	}
@@ -390,11 +491,11 @@ func (dirs paths) recordDesktop(login, conversation string, invocation, steps in
 		}
 	}
 	for key, item := range book.Proofs {
-		if at.Sub(time.Unix(0, item.At)) > 7*24*time.Hour {
+		if at.Sub(time.Unix(0, item.At)) > desktopProofMaxAge {
 			delete(book.Proofs, key)
 		}
 	}
-	key := digest(conversation + "\x00" + strconv.Itoa(invocation) + "\x00" + strconv.Itoa(steps))
+	key := digest(root + "\x00" + conversation + "\x00" + strconv.Itoa(invocation) + "\x00" + strconv.Itoa(steps))
 	if event == "PreInvocation" {
 		if len(book.Pending) < 256 {
 			book.Pending[key] = desktopInvocation{Started: at.UnixNano(), Bytes: len(log), Prefix: digest(string(log))}
@@ -404,6 +505,124 @@ func (dirs paths) recordDesktop(login, conversation string, invocation, steps in
 		if prior.Bytes > 0 && prior.Bytes <= len(log) && digest(string(log[:prior.Bytes])) == prior.Prefix {
 			book.addDesktop(log[prior.Bytes:], login, prior.Started, at)
 		}
+	}
+	return writeJSON(filepath.Join(dirs.data, anchorFile), book)
+}
+
+func (dirs paths) persistDesktopProofs(login string, calls map[string]call, at time.Time) error {
+	login = normalize(login)
+	if login == "" || len(calls) == 0 {
+		return nil
+	}
+	var desktopCalls []call
+	for _, row := range calls {
+		if row.DesktopRoot != "" && row.ID != "" && !row.Began.IsZero() && !row.At.IsZero() && !row.End.IsZero() {
+			desktopCalls = append(desktopCalls, row)
+		}
+	}
+	if len(desktopCalls) == 0 {
+		return nil
+	}
+	handle, err := dirs.lockNamed("desktop-evidence.lock")
+	if err != nil {
+		return err
+	}
+	defer closeLock(handle)
+	if dirs.login() != login {
+		return identityMissing
+	}
+	verifiedRoots := map[string]bool{}
+	var allowed []call
+	for _, row := range desktopCalls {
+		ok, checked := verifiedRoots[row.DesktopRoot]
+		if !checked {
+			ok = desktopProfileEmail(row.DesktopRoot) == login
+			verifiedRoots[row.DesktopRoot] = ok
+		}
+		if ok {
+			allowed = append(allowed, row)
+		}
+	}
+	if len(allowed) == 0 {
+		return identityMissing
+	}
+	book := dirs.loadAnchors()
+	binding := anchorBinding(login)
+	dirty := false
+	if book.Login != binding {
+		book = anchorBook{Login: binding}
+		dirty = true
+	}
+	if book.Pending == nil {
+		book.Pending = map[string]desktopInvocation{}
+	}
+	if book.Proofs == nil {
+		book.Proofs = map[string]desktopProof{}
+	}
+	for key, item := range book.Pending {
+		if at.Sub(time.Unix(0, item.Started)) > time.Hour {
+			delete(book.Pending, key)
+			dirty = true
+		}
+	}
+	for key, item := range book.Proofs {
+		if at.Sub(time.Unix(0, item.At)) > desktopProofMaxAge {
+			delete(book.Proofs, key)
+			dirty = true
+		}
+	}
+	for _, row := range allowed {
+		if at.Sub(row.At) > desktopProofMaxAge {
+			continue
+		}
+		beganNano := row.Began.UnixNano()
+		atNano := row.At.UnixNano()
+		endNano := row.End.UnixNano()
+		if beganNano <= 0 || atNano < beganNano || endNano < atNano {
+			continue
+		}
+		id := digest(row.ID)
+		owner := digest(id + login)
+		if existing, exists := book.Proofs[id]; exists && existing.Owner == owner {
+			if existing.accepts(id, login, row) && endNano <= existing.Until {
+				continue
+			}
+			from := beganNano
+			if existing.From > 0 && existing.From < from {
+				from = existing.From
+			}
+			until := endNano
+			if existing.Until > until {
+				until = existing.Until
+			}
+			book.Proofs[id] = desktopProof{
+				Owner: owner,
+				From:  from,
+				At:    atNano,
+				Until: until,
+			}
+			dirty = true
+			continue
+		}
+		book.Proofs[id] = desktopProof{
+			Owner: owner,
+			From:  beganNano,
+			At:    atNano,
+			Until: endNano,
+		}
+		dirty = true
+	}
+	if evictOldestProofs(book.Proofs, maxDesktopProofs) {
+		dirty = true
+	}
+	if !dirty {
+		return nil
+	}
+	if dirs.login() != login {
+		return identityMissing
+	}
+	if os.MkdirAll(dirs.data, 0700) != nil {
+		return invalidStorage
 	}
 	return writeJSON(filepath.Join(dirs.data, anchorFile), book)
 }
@@ -440,6 +659,16 @@ func isTransientDesktopAuthStatus(trimmed []byte) bool {
 		bytes.Contains(trimmed, []byte("reason=other"))
 }
 
+func isDesktopAuthModuleLine(trimmed []byte) bool {
+	if bytes.Contains(trimmed, []byte("[auth-")) {
+		return true
+	}
+	if idx := bytes.IndexByte(trimmed, ']'); idx >= 0 && idx < 256 {
+		return desktopAuthModulePattern.Match(trimmed[:idx+1])
+	}
+	return false
+}
+
 func classifyDesktopAuth(trimmed []byte, login string) desktopAuthEvent {
 	if bytes.Contains(trimmed, []byte("[auth-login]")) || bytes.Contains(trimmed, []byte("has_token=false")) {
 		return desktopAuthBoundary
@@ -463,7 +692,7 @@ func classifyDesktopAuth(trimmed []byte, login string) desktopAuthEvent {
 		}
 		return desktopAuthBoundary
 	}
-	if desktopSignOutPattern.Match(trimmed) {
+	if isDesktopAuthModuleLine(trimmed) && desktopSignOutPattern.Match(trimmed) {
 		return desktopAuthBoundary
 	}
 	return desktopAuthNone
@@ -486,29 +715,40 @@ func desktopLogEventAccepts(event time.Time, row call) bool {
 	return !event.Before(row.Began.Add(-desktopLogSkew)) && !event.After(row.End.Add(desktopLogSkew))
 }
 
+type desktopLogResult struct {
+	verified    map[string]time.Time
+	logStart    time.Time
+	cleanPreLog bool
+}
+
 // desktopLogOwnership returns desktop ResponseIDs recorded in language_server.log
-// after the most recent account-continuity boundary (login/logout/switch),
-// causally bound to login via app_storage.json. Fail-closed on missing or
-// mismatched profile, symlink/oversized log, or conflicting duplicate entries.
-func desktopLogOwnership(root, login string, since, now time.Time) map[string]time.Time {
+// after the most recent account-continuity boundary (login/logout/switch), along
+// with logStart and cleanPreLog (true only when the entire log observed zero
+// auth boundaries and zero foreign auth events while app_storage.json stayed
+// bound to login). Fail-closed on missing or mismatched profile, symlink/oversized
+// log, or conflicting duplicate entries.
+func desktopLogOwnership(root, login string, since, now time.Time) desktopLogResult {
 	login = normalize(login)
 	if login == "" || desktopProfileEmail(root) != login {
-		return nil
+		return desktopLogResult{}
 	}
 	logPath := filepath.Join(root, "logs", "language_server.log")
 	info, err := os.Lstat(logPath)
 	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxDesktopLogBytes {
-		return nil
+		return desktopLogResult{}
 	}
 	file, err := os.Open(logPath)
 	if err != nil {
-		return nil
+		return desktopLogResult{}
 	}
 	defer file.Close()
 
 	reader := bufio.NewReaderSize(io.LimitReader(file, maxDesktopLogBytes+1), 128<<10)
 	seen := map[string]time.Time{}
 	foreignAuth := false
+	hadBoundary := false
+	hadForeign := false
+	var logStart time.Time
 	minEvent := since.Add(-desktopLogSkew)
 	maxEvent := now.Add(desktopLogSkew)
 	var total int64
@@ -517,21 +757,32 @@ func desktopLogOwnership(root, login string, since, now time.Time) map[string]ti
 		line, readErr := reader.ReadBytes('\n')
 		total += int64(len(line))
 		if total > maxDesktopLogBytes {
-			return nil
+			return desktopLogResult{}
 		}
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return nil
+			return desktopLogResult{}
 		}
 		complete := len(line) > 0 && line[len(line)-1] == '\n'
 		trimmed := trimDesktopLogLine(line)
 		if len(trimmed) > 0 {
+			if complete {
+				if stamp := desktopLineTime.FindSubmatch(trimmed); stamp != nil {
+					if ts, ok := parseDesktopTime(stamp[1], now); ok && !ts.After(maxEvent) {
+						if logStart.IsZero() || ts.Before(logStart) {
+							logStart = ts
+						}
+					}
+				}
+			}
 			switch classifyDesktopAuth(trimmed, login) {
 			case desktopAuthBoundary:
 				clear(seen)
 				foreignAuth = false
+				hadBoundary = true
 			case desktopAuthForeign:
 				clear(seen)
 				foreignAuth = true
+				hadForeign = true
 			case desktopAuthSame:
 				foreignAuth = false
 			case desktopAuthNone:
@@ -559,17 +810,13 @@ func desktopLogOwnership(root, login string, since, now time.Time) map[string]ti
 	}
 
 	if desktopProfileEmail(root) != login {
-		return nil
+		return desktopLogResult{}
 	}
-	for id, event := range seen {
-		if event.IsZero() {
-			delete(seen, id)
-		}
+	return desktopLogResult{
+		verified:    seen,
+		logStart:    logStart,
+		cleanPreLog: !hadBoundary && !hadForeign && !logStart.IsZero(),
 	}
-	if len(seen) == 0 {
-		return nil
-	}
-	return seen
 }
 
 func (book anchorBook) addDesktop(raw []byte, login string, from int64, until time.Time) {
@@ -597,16 +844,35 @@ func (book anchorBook) addDesktop(raw []byte, login string, from int64, until ti
 			continue
 		}
 		id := digest(string(response[1]))
+		owner := digest(id + login)
 		if previous, exists := book.Proofs[id]; exists {
+			if previous.Owner == owner && previous.From > 0 &&
+				!event.Before(time.Unix(0, previous.From).Add(-desktopLogSkew)) &&
+				!event.After(time.Unix(0, previous.Until).Add(desktopLogSkew)) {
+				mergedFrom := previous.From
+				if from > 0 && from < mergedFrom {
+					mergedFrom = from
+				}
+				mergedUntil := previous.Until
+				if until.UnixNano() > mergedUntil {
+					mergedUntil = until.UnixNano()
+				}
+				book.Proofs[id] = desktopProof{
+					Owner: owner,
+					From:  mergedFrom,
+					At:    previous.At,
+					Until: mergedUntil,
+				}
+				continue
+			}
 			if previous.At != event.UnixNano() {
 				book.Proofs[id] = desktopProof{At: until.UnixNano()}
 			}
 			continue
 		}
-		if len(book.Proofs) < 20000 {
-			book.Proofs[id] = desktopProof{Owner: digest(id + login), From: from, At: event.UnixNano(), Until: until.UnixNano()}
-		}
+		book.Proofs[id] = desktopProof{Owner: owner, From: from, At: event.UnixNano(), Until: until.UnixNano()}
 	}
+	evictOldestProofs(book.Proofs, maxDesktopProofs)
 }
 
 // appDataDir derives <app_data_dir> from a hook transcriptPath of the form
@@ -675,21 +941,35 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 			}
 		}
 	}
-	desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
 	var saved map[string]desktopProof
-	var desktopLog map[string]time.Time
+	desktopRoots := map[string]string{}
+	desktopLogs := map[string]desktopLogResult{}
 	if selected.Desktop {
-		if info, err := os.Stat(desktop); err == nil && info.IsDir() {
-			sources = append(sources, desktop)
-			readJSON(filepath.Join(dirs.config, "family-desktop.json"), 16<<20, &saved)
+		loadedSaved := false
+		for _, src := range dirs.desktopSources() {
+			info, err := os.Stat(src.dir)
+			if err != nil || !info.IsDir() {
+				continue
+			}
+			sources = append(sources, src.dir)
+			desktopRoots[src.dir] = src.root
+			if !loadedSaved {
+				readJSON(filepath.Join(dirs.config, "family-desktop.json"), 16<<20, &saved)
+				loadedSaved = true
+			}
 			if dirs.login() == login {
-				desktopLog = desktopLogOwnership(filepath.Join(dirs.roaming, "Antigravity"), login, since, now)
+				res := desktopLogOwnership(src.root, login, since, now)
+				if dirs.login() == login {
+					desktopLogs[src.dir] = res
+				}
 			}
 		}
 	}
 	bound := book.Login != "" && book.Login == anchorBinding(login)
 	found := map[string]call{}
 	for _, dir := range sources {
+		desktopRoot, isDesktop := desktopRoots[dir]
+		dl := desktopLogs[dir]
 		folder := filepath.Join(dir, "conversations")
 		files, _ := os.ReadDir(folder)
 		for _, file := range files {
@@ -707,15 +987,19 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 					skips["foreign-owner"]++
 					return false
 				}
-				if dir == desktop {
+				if isDesktop {
 					response := digest(row.ID)
-					if record, observed := book.Proofs[response]; bound && observed {
-						return record.accepts(response, login, row)
+					if bound && book.Proofs[response].accepts(response, login, row) {
+						return true
 					}
 					if saved[response].accepts(response, login, row) {
 						return true
 					}
-					if event, ok := desktopLog[row.ID]; ok && desktopLogEventAccepts(event, row) {
+					if event, inLog := dl.verified[row.ID]; inLog {
+						if desktopLogEventAccepts(event, row) {
+							return true
+						}
+					} else if dl.cleanPreLog && !row.End.After(dl.logStart.Add(desktopLogSkew)) {
 						return true
 					}
 				}
@@ -723,6 +1007,9 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 				return false
 			}
 			for _, row := range steps(ctx, filepath.Join(folder, file.Name()), since, now, accept) {
+				if isDesktop {
+					row.DesktopRoot = desktopRoot
+				}
 				if prior, ok := found[row.ID]; ok && (prior.Model != row.Model || prior.tokens != row.tokens || !prior.At.Equal(row.At)) {
 					row.Model = ""
 					skips["conflicting-duplicate"]++
