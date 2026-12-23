@@ -50,7 +50,7 @@ npx --yes agy-usage-installer
 | --- | --- | --- |
 | `--invite "<完整邀请串>"` | `-Invite "<完整邀请串>"` | 安装完成后自动调用 `agy-usage.exe join` 加入家庭组 |
 | `--source auto\|github\|mirror` | `-Source auto\|github\|mirror` | 下载源策略，默认 `auto`（默认 GitHub Release；若配置 `--mirror` 则优先镜像并自动回退 GitHub） |
-| `--version 0.4.14` | `-Version 0.4.14` | 指定插件版本，默认 `0.4.14` |
+| `--version 0.4.15` | `-Version 0.4.15` | 指定插件版本，默认 `0.4.15` |
 | `--mirror <URL>` | `-Mirror <URL>` | 可选自定义镜像基地址（也可通过环境变量 `AGY_USAGE_MIRROR_URL` 指定） |
 | `--dir <目标目录>` | `-Dir <目标目录>` | 插件解压目录，默认 `%LOCALAPPDATA%\agy-usage-plugin\agy-usage` |
 | `--scope cli,desktop` | `-Scope cli,desktop` | 上报范围，默认 `cli,desktop` |
