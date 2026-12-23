@@ -522,3 +522,130 @@ func TestUpgrade0413RecalculatesLegacyVerifiedCallsAndSurfacesUnknownModel(t *te
 		t.Fatalf("recalculated snapshot rejected by server validation: %+v", report)
 	}
 }
+
+func TestUpgrade0414RecalculatesLDDGemini4NeonControl182Calls(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	grant := testPermit(now)
+	member := membership{
+		Server: "https://example.invalid",
+		Scope:  scope{CLI: true, Desktop: true},
+		redemption: redemption{
+			Permit: grant,
+			Upload: strings.Repeat("e", 64),
+		},
+	}
+
+	// Simulate real LDD dev_c38c4fd3 verified-calls.json:
+	// 182 calls of gemini-4-neon-control totaling:
+	// inputTokens=1,989,034, outputTokens=440,194, cacheTokens=39,887,645
+	// At gemini-4-neon rates ($3 / $15 / $0.15 per 1M):
+	//   input  = 1,989,034 * 3    / 1e6 = $5.967102
+	//   output =   440,194 * 15   / 1e6 = $6.602910
+	//   cache  = 39,887,645 * 0.15 / 1e6 = $5.98314675
+	//   total  = $18.55315875 (~$18.5531)
+	const (
+		totalCalls  = 182
+		totalInput  = int64(1989034)
+		totalOutput = int64(440194)
+		totalCache  = int64(39887645)
+	)
+	lddCalls := make(map[string]call, totalCalls)
+	for i := range totalCalls {
+		in := totalInput / totalCalls
+		out := totalOutput / totalCalls
+		cache := totalCache / totalCalls
+		if i == 0 {
+			in += totalInput % totalCalls
+			out += totalOutput % totalCalls
+			cache += totalCache % totalCalls
+		}
+		id := "resp-ldd-neon-control-" + strings.Repeat("0", 4-len(string(rune('0'+i/100)))) + string([]byte{
+			byte('0' + (i/100)%10),
+			byte('0' + (i/10)%10),
+			byte('0' + i%10),
+		})
+		lddCalls[id] = call{
+			ID:     id,
+			Model:  "gemini-4-neon-control",
+			At:     now.Add(-time.Duration(i+1) * 10 * time.Second),
+			tokens: tokens{Input: in, Output: out, Read: cache},
+		}
+	}
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), verifiedCallBook{
+		Login: verifiedCallsBinding(account),
+		Calls: lddCalls,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := dirs.mergeAndPersistVerifiedCalls(account, nil, time.UnixMilli(grant.usageFrom()), now)
+	if len(calls) != totalCalls {
+		t.Fatalf("expected %d persisted LDD calls loaded, got %d", totalCalls, len(calls))
+	}
+
+	// Verify both ServerFallback pool (no local agy.exe, like dev_c38c4fd3)
+	// and local agy.exe pool (explicit pool.Models from quotaDocument).
+	localReadings := parseUsage(quotaDocument(now), account, grant, now.UnixMilli())
+	localPools := choosePools(localReadings, grant, now.UnixMilli())
+	poolCases := []struct {
+		name  string
+		pools []reading
+	}{
+		{
+			name: "server-fallback",
+			pools: []reading{{
+				Pool:           "Gemini",
+				Read:           now.Add(-time.Minute).UnixMilli(),
+				Reset:          now.Add(3 * 24 * time.Hour).UnixMilli(),
+				Used:           26.2,
+				ServerFallback: true,
+			}},
+		},
+		{
+			name:  "local-agy-quota",
+			pools: localPools,
+		},
+	}
+
+	const (
+		wantInput  = 5.967102
+		wantOutput = 6.602910
+		wantCache  = 5.98314675
+		wantTotal  = wantInput + wantOutput + wantCache // 18.55315875
+	)
+	for _, tc := range poolCases {
+		t.Run(tc.name, func(t *testing.T) {
+			report, _, err := dirs.collect(member, account, tc.pools, calls, &bookFile{Pools: map[string][]bookWindow{}}, now)
+			if err != nil {
+				t.Fatalf("collect failed: %v", err)
+			}
+			if len(report.Windows) != 1 {
+				t.Fatalf("expected 1 window, got %+v", report.Windows)
+			}
+			line := report.Windows[0]
+			if line.Unpriced != 0 {
+				t.Fatalf("expected Unpriced == 0, got %d (models=%+v)", line.Unpriced, line.Models)
+			}
+			if line.InputTokens != totalInput || line.OutputTokens != totalOutput || line.CacheTokens != totalCache {
+				t.Fatalf("token totals mismatch: got (%d, %d, %d), want (%d, %d, %d)",
+					line.InputTokens, line.OutputTokens, line.CacheTokens, totalInput, totalOutput, totalCache)
+			}
+			if math.Abs(line.Input-wantInput) > 1e-6 || math.Abs(line.Output-wantOutput) > 1e-6 ||
+				math.Abs(line.Cache-wantCache) > 1e-6 || math.Abs(line.total()-wantTotal) > 1e-6 {
+				t.Fatalf("USD mismatch: got in=%.6f out=%.6f cache=%.6f total=%.8f, want total=%.8f",
+					line.Input, line.Output, line.Cache, line.total(), wantTotal)
+			}
+			if len(line.Models) != 1 || line.Models[0].Model != "gemini-4-neon" || line.Models[0].Unpriced != 0 {
+				t.Fatalf("expected single priced gemini-4-neon model breakdown, got %+v", line.Models)
+			}
+			if !snapshotValid(report) || !grant.accepts(report) {
+				t.Fatalf("recalculated snapshot rejected by server validation: %+v", report)
+			}
+		})
+	}
+}

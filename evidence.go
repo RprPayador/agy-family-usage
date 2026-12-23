@@ -66,6 +66,7 @@ var (
 	desktopSignOutPattern    = regexp.MustCompile(`(?i)\b(?:logout|signout|sign_out|sign-out)\b`)
 	deployment               = regexp.MustCompile(`^(gemini-.+)-[a-z]$`)
 	effort                   = regexp.MustCompile(`-(?:extra-high|extra-low|minimal|low|medium|high|xhigh|none|thinking)$`)
+	geminiExperiment         = regexp.MustCompile(`^(gemini-.+)-(?:control|treatment|baseline|canary|experiment|shadow|variant)(?:-[a-z0-9]+)?$`)
 	displayParen             = regexp.MustCompile(`\s*\([^)]*\)\s*$`)
 	spaceGaps                = regexp.MustCompile(`[\s_]+`)
 	claudeDot                = regexp.MustCompile(`^(claude-[a-z]+-\d+)\.(\d+.*)$`)
@@ -131,12 +132,13 @@ func familyID(model string) string {
 		}
 	}
 	s = deployment.ReplaceAllString(s, "$1")
-	for range 4 {
+	for range 6 {
 		before := s
 		s = effort.ReplaceAllString(s, "")
 		if strings.HasPrefix(s, "gemini-") {
 			s = strings.TrimSuffix(s, "-tiered")
 			s = strings.TrimSuffix(s, "-trial")
+			s = geminiExperiment.ReplaceAllString(s, "$1")
 		}
 		if s == before {
 			break

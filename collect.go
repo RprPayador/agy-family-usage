@@ -367,6 +367,10 @@ func serverFallbackPools(report familyReport, grant permit, now int64) []reading
 }
 
 func readingMatchesModel(pool reading, model string) bool {
+	model = familyID(model)
+	if model == "" {
+		return false
+	}
 	if len(pool.Models) > 0 {
 		return slices.Contains(pool.Models, model)
 	}

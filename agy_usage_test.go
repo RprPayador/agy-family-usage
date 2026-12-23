@@ -915,11 +915,17 @@ func TestBundledPrices93ModelsNormalizationAndZeroCostProtection(t *testing.T) {
 		t.Fatalf("gemini-helium -> gemini-4-helium fallback failed: %+v", r)
 	}
 
-	// Verify updated Gemini flash/pro rates ($1.5 / $7.5 / $0.15).
+	// Verify updated Gemini flash/pro rates ($1.5 / $7.5 / $0.15) and gemini-3.5-flash-lite ($0.3 / $2.5 / $0.03).
 	for _, id := range []string{"gemini-2.5-pro", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash", "gemini-flash-latest"} {
 		r := prices.forCall(call{Model: id})
 		if r.Input != 1.5 || r.Output != 7.5 || r.Read != 0.15 {
 			t.Errorf("updated rate mismatch for %s: got %+v, want 1.5/7.5/0.15", id, r)
+		}
+	}
+	for _, id := range []string{"gemini-3.5-flash-lite", "gemini-3.5-flash-lite-high", "gemini-3.5-flash-lite-control"} {
+		r := prices.forCall(call{Model: id})
+		if r.Input != 0.3 || r.Output != 2.5 || r.Read != 0.03 {
+			t.Errorf("gemini-3.5-flash-lite rate mismatch for %s: got %+v, want 0.3/2.5/0.03", id, r)
 		}
 	}
 
@@ -965,6 +971,22 @@ func TestBundledPrices93ModelsNormalizationAndZeroCostProtection(t *testing.T) {
 		"gemini-3-flash":                               "gemini-3-flash-preview",
 		"gemini-3.1-flash-lite-preview":                "gemini-3.1-flash-lite",
 		"gemini-3-flash-agent":                         "gemini-3.5-flash",
+		"gemini-3.5-flash-lite":                        "gemini-3.5-flash-lite",
+		"gemini-3.5-flash-lite-control":                "gemini-3.5-flash-lite",
+		"gemini-4-neon-control":                        "gemini-4-neon",
+		"gemini-4-neon-control-high":                   "gemini-4-neon",
+		"gemini-4-neon-high-control":                   "gemini-4-neon",
+		"gemini-4-neon-tiered-control":                 "gemini-4-neon",
+		"gemini-4-neon-control-tiered":                 "gemini-4-neon",
+		"gemini-4-neon-control-v2":                     "gemini-4-neon",
+		"gemini-4-neon-variant-1":                      "gemini-4-neon",
+		"gemini-4-neon-treatment-a":                    "gemini-4-neon",
+		"gemini-4-neon-treatment-a-high":               "gemini-4-neon",
+		"gemini-4-neon-shadow":                         "gemini-4-neon",
+		"gemini-4-neon-experiment":                     "gemini-4-neon",
+		"gemini-4-carbon-treatment":                    "gemini-4-carbon",
+		"gemini-4-helium-canary":                       "gemini-4-helium",
+		"gemini-4-hydrogen-baseline":                   "gemini-4-hydrogen",
 	}
 	for input, want := range cases {
 		if got := familyID(input); got != want {
@@ -974,6 +996,17 @@ func TestBundledPrices93ModelsNormalizationAndZeroCostProtection(t *testing.T) {
 		_, ok := bill.addPart(call{Model: input, tokens: tokens{Input: 1000, Output: 500, Read: 2000}}, prices)
 		if !ok || bill.Unpriced != 0 || bill.total() <= 0 || len(bill.Models) != 1 || bill.Models[0].Model != want {
 			t.Errorf("pricing %q failed: ok=%v bill=%+v", input, ok, bill)
+		}
+	}
+
+	// Must NOT blindly strip -exp (preserves exact keys like gemini-2.0-pro-exp-02-05).
+	for _, preserved := range []string{
+		"gemini-2.0-pro-exp-02-05",
+		"gemini-2.5-pro-exp-03-25",
+		"gemini-2.0-flash-exp",
+	} {
+		if got := familyID(preserved); got != preserved {
+			t.Errorf("familyID(%q) = %q, want preserved %q", preserved, got, preserved)
 		}
 	}
 }
@@ -1038,6 +1071,24 @@ func TestParseUsageAndLocalUsageNormalizeOrchestratorAndWorkerModels(t *testing.
 					t.Errorf("parseLocalUsage Gemini missing %q: %+v", want, lr.Models)
 				}
 			}
+		}
+	}
+
+	// Verify local agy.exe pool matching accepts A/B experiment-suffixed Gemini models.
+	for _, variant := range []string{
+		"gemini-4-neon-control",
+		"gemini-4-neon-control-high",
+		"gemini-4-neon-high-control",
+		"gemini-4-neon-tiered-control",
+		"gemini-4-neon-treatment-a",
+		"gemini-4-helium-canary",
+		"gemini-4-hydrogen-baseline",
+	} {
+		if !readingAcceptsModel(readings[0], readings, variant) {
+			t.Errorf("local Gemini pool rejected %q (normalized %q)", variant, familyID(variant))
+		}
+		if readingAcceptsModel(readings[1], readings, variant) {
+			t.Errorf("Claude & GPT pool wrongly accepted %q", variant)
 		}
 	}
 }
