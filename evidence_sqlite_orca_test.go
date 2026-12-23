@@ -1,0 +1,427 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func insertStepRow(t *testing.T, db *sql.DB, responseID, model string, at time.Time, counts tokens, withGenMeta bool) {
+	t.Helper()
+	var generator int
+	if err := db.QueryRow("SELECT COALESCE(MAX(idx),-1)+1 FROM gen_metadata").Scan(&generator); err != nil {
+		t.Fatal(err)
+	}
+	if withGenMeta {
+		if _, err := db.Exec("INSERT INTO gen_metadata(idx,data) VALUES(?,?)", generator, field(1, field(19, []byte(model)))); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		generator += 100
+	}
+	meta := varintField(2, uint64(counts.Input))
+	meta = append(meta, varintField(3, uint64(counts.Output))...)
+	meta = append(meta, varintField(4, uint64(counts.Write))...)
+	meta = append(meta, varintField(5, uint64(counts.Read))...)
+	meta = append(meta, field(11, []byte(responseID))...)
+	seconds := func(stamp time.Time) []byte {
+		return varintField(1, uint64(stamp.Unix()))
+	}
+	raw := field(1, seconds(at))
+	raw = append(raw, field(8, seconds(at.Add(time.Second)))...)
+	raw = append(raw, field(9, meta)...)
+	location := varintField(2, 1)
+	if generator != 0 {
+		location = append(location, varintField(3, uint64(generator))...)
+	}
+	raw = append(raw, field(20, location)...)
+	if _, err := db.Exec("INSERT INTO steps(metadata) VALUES(?)", raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStepsConcurrentWritesAndCheckpoint(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	since := now.Add(-time.Hour)
+	appDir := t.TempDir()
+	folder := filepath.Join(appDir, "conversations")
+	if err := os.MkdirAll(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(folder, "conv-concurrent.db")
+
+	writerDB, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writerDB.Close()
+
+	if _, err := writerDB.Exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writerDB.Exec("CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)"); err != nil {
+		t.Fatal(err)
+	}
+	insertStepRow(t, writerDB, "resp-concurrent-init", "gemini-4-neon-d", now.Add(-20*time.Minute), tokens{Input: 1000, Output: 200}, true)
+
+	const totalWrites = 20
+	var wg sync.WaitGroup
+	writeErrCh := make(chan error, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 1; i <= totalWrites; i++ {
+			id := "resp-concurrent-" + strconv.Itoa(i)
+			callAt := now.Add(-15*time.Minute + time.Duration(i)*time.Second)
+			var gen int
+			if err := writerDB.QueryRow("SELECT COALESCE(MAX(idx),-1)+1 FROM gen_metadata").Scan(&gen); err != nil {
+				writeErrCh <- err
+				return
+			}
+			if _, err := writerDB.Exec("INSERT INTO gen_metadata(idx,data) VALUES(?,?)", gen, field(1, field(19, []byte("gemini-4-carbon-d")))); err != nil {
+				writeErrCh <- err
+				return
+			}
+			meta := varintField(2, 500)
+			meta = append(meta, varintField(3, 100)...)
+			meta = append(meta, field(11, []byte(id))...)
+			raw := field(1, varintField(1, uint64(callAt.Unix())))
+			raw = append(raw, field(8, varintField(1, uint64(callAt.Add(time.Second).Unix())))...)
+			raw = append(raw, field(9, meta)...)
+			loc := append(varintField(2, 1), varintField(3, uint64(gen))...)
+			raw = append(raw, field(20, loc)...)
+			if _, err := writerDB.Exec("INSERT INTO steps(metadata) VALUES(?)", raw); err != nil {
+				writeErrCh <- err
+				return
+			}
+			if i%5 == 0 {
+				if _, err := writerDB.Exec("PRAGMA wal_checkpoint(PASSIVE)"); err != nil {
+					writeErrCh <- err
+					return
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	for i := 0; i < 15; i++ {
+		got, missingMeta, readErr := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
+		if readErr != nil {
+			t.Fatalf("scan %d failed during concurrent writes: %v", i, readErr)
+		}
+		if missingMeta != 0 {
+			t.Fatalf("scan %d unexpected missingMeta=%d", i, missingMeta)
+		}
+		foundInit := slices.ContainsFunc(got, func(c call) bool { return c.ID == "resp-concurrent-init" })
+		if !foundInit {
+			t.Fatalf("scan %d missing initial committed call, got %d calls", i, len(got))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	wg.Wait()
+	select {
+	case err := <-writeErrCh:
+		t.Fatalf("concurrent writer failed: %v", err)
+	default:
+	}
+
+	got, missingMeta, err := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
+	if err != nil {
+		t.Fatalf("final scan failed: %v", err)
+	}
+	if missingMeta != 0 {
+		t.Fatalf("final scan unexpected missingMeta=%d", missingMeta)
+	}
+	if len(got) != totalWrites+1 {
+		t.Fatalf("expected %d committed calls after concurrent writes, got %d", totalWrites+1, len(got))
+	}
+}
+
+func TestStepsOrphanWALRecoveryWithoutTouchingSourceDir(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	since := now.Add(-time.Hour)
+
+	srcDir := t.TempDir()
+	srcDB := filepath.Join(srcDir, "live.db")
+	db, err := sql.Open("sqlite", srcDB+"?_pragma=journal_mode(WAL)&_pragma=wal_autocheckpoint(0)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)"); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)"); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	insertStepRow(t, db, "resp-orphan-wal-0001", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 4000, Output: 800}, true)
+
+	// Copy only .db and -wal (omitting -shm) while the WAL frames are uncheckpointed.
+	orphanDir := filepath.Join(t.TempDir(), "conversations")
+	if err := os.MkdirAll(orphanDir, 0700); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	orphanDB := filepath.Join(orphanDir, "conv-orphan.db")
+	for _, suffix := range []string{"", "-wal"} {
+		data, err := os.ReadFile(srcDB + suffix)
+		if err != nil {
+			db.Close()
+			t.Fatalf("read %s: %v", srcDB+suffix, err)
+		}
+		if err := os.WriteFile(orphanDB+suffix, data, 0600); err != nil {
+			db.Close()
+			t.Fatalf("write %s: %v", orphanDB+suffix, err)
+		}
+	}
+	db.Close()
+
+	walInfo, err := os.Lstat(orphanDB + "-wal")
+	if err != nil || walInfo.Size() == 0 {
+		t.Fatalf("expected non-empty orphan -wal, err=%v info=%v", err, walInfo)
+	}
+	if _, err := os.Lstat(orphanDB + "-shm"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected missing -shm before scan, got err=%v", err)
+	}
+
+	got, missingMeta, err := steps(t.Context(), orphanDB, since, now, func(call) bool { return true })
+	if err != nil {
+		t.Fatalf("expected orphan WAL recovery to succeed, got err=%v", err)
+	}
+	if missingMeta != 0 {
+		t.Fatalf("expected missingMeta=0, got %d", missingMeta)
+	}
+	if len(got) != 1 || got[0].ID != "resp-orphan-wal-0001" || got[0].Model != "gemini-4-neon" {
+		t.Fatalf("unexpected recovered calls: %+v", got)
+	}
+
+	// Verify original directory was NOT modified (no -shm created).
+	if _, err := os.Lstat(orphanDB + "-shm"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("steps() must not create -shm in original directory, stat err=%v", err)
+	}
+	entries, err := os.ReadDir(orphanDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected only .db and -wal in original dir, got %d entries", len(entries))
+	}
+}
+
+func TestStepsRejectsCorruptAndSymlinkAndReportsMissingGenMetadata(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	since := now.Add(-time.Hour)
+	dirs := testPaths(t)
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+
+	writeLog(t, cli, account, "resp-ok-0001", "resp-missing-meta-0002")
+	writeStep(t, cli, "conv-good", "resp-ok-0001", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 2000, Output: 400})
+
+	// Add a step whose gen_metadata row is missing in conv-good.db.
+	goodDBPath := filepath.Join(cli, "conversations", "conv-good.db")
+	db, err := sql.Open("sqlite", goodDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertStepRow(t, db, "resp-missing-meta-0002", "gemini-4-carbon-d", now.Add(-9*time.Minute), tokens{Input: 1500, Output: 300}, false)
+	db.Close()
+
+	// Add a corrupted .db file alongside the valid one.
+	corruptPath := filepath.Join(cli, "conversations", "conv-corrupt.db")
+	if err := os.WriteFile(corruptPath, []byte("not a valid sqlite database"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct steps() checks.
+	if _, _, err := steps(t.Context(), corruptPath, since, now, func(call) bool { return true }); err == nil {
+		t.Fatal("expected steps() to return error on corrupt database")
+	}
+	gotGood, missingMeta, err := steps(t.Context(), goodDBPath, since, now, func(call) bool { return true })
+	if err != nil {
+		t.Fatalf("unexpected error on conv-good.db: %v", err)
+	}
+	if len(gotGood) != 1 || gotGood[0].ID != "resp-ok-0001" || missingMeta != 1 {
+		t.Fatalf("expected 1 valid call and missingMeta=1, got=%+v missingMeta=%d", gotGood, missingMeta)
+	}
+
+	// evidence() must propagate both db-read-error and gen-metadata-missing into skips.
+	calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+	if len(calls) != 1 || calls["resp-ok-0001"].Model != "gemini-4-neon" {
+		t.Fatalf("expected valid call to still be collected, got %+v", calls)
+	}
+	if skips["db-read-error"] != 1 {
+		t.Fatalf("expected skips[db-read-error]=1, got %v", skips)
+	}
+	if skips["gen-metadata-missing"] != 1 {
+		t.Fatalf("expected skips[gen-metadata-missing]=1, got %v", skips)
+	}
+
+	// Context cancellation stops immediately without hanging.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := steps(canceledCtx, corruptPath, since, now, func(call) bool { return true }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestSyncAndPersonalPartialOnCorruptDBAndMissingGenMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		skipKey   string
+		corruptDB bool
+	}{
+		{name: "corrupt_db", skipKey: "db-read-error", corruptDB: true},
+		{name: "missing_gen_metadata", skipKey: "gen-metadata-missing", corruptDB: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			dirs, member, _ := joinedPanel(t, now)
+			base := now.Truncate(5 * time.Minute).Add(-15 * time.Minute)
+			cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+
+			writeLog(t, cli, account, "resp-partial-ok-0001", "resp-partial-nometa-0002")
+			writeStep(t, cli, "conv-main", "resp-partial-ok-0001", "gemini-4-neon-d", base, tokens{Input: 1000, Output: 200})
+
+			if tc.corruptDB {
+				if err := os.WriteFile(filepath.Join(cli, "conversations", "conv-broken.db"), []byte("corrupt"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				db, err := sql.Open("sqlite", filepath.Join(cli, "conversations", "conv-main.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				insertStepRow(t, db, "resp-partial-nometa-0002", "gemini-4-neon-d", base.Add(time.Minute), tokens{Input: 500, Output: 100}, false)
+				db.Close()
+			}
+
+			// Verify member.go syncRun marks Partial = true and records skip key.
+			status := dirs.syncRun(false)
+			if status.State != "sent" {
+				t.Fatalf("expected sent state, got %+v", status)
+			}
+			if status.Skipped[tc.skipKey] != 1 {
+				t.Fatalf("expected Skipped[%s]=1, got %v", tc.skipKey, status.Skipped)
+			}
+			panel := dirs.panelStatus()
+			if len(panel.Personal) != 1 || !panel.Personal[0].Partial {
+				t.Fatalf("expected member.go personal sample Partial=true, got %+v", panel.Personal)
+			}
+
+			// Verify personal.go live fallback scan also marks Partial = true.
+			_ = os.Remove(filepath.Join(dirs.data, personalFile))
+			_ = os.Remove(filepath.Join(dirs.data, personalViewFile))
+			live := dirs.scanPersonalReadOnly(t.Context(), member, account, panel.Report, nil, now.UnixMilli())
+			if len(live) != 1 || !live[0].Partial {
+				t.Fatalf("expected personal.go live window Partial=true, got %+v", live)
+			}
+		})
+	}
+}
+
+func TestCLIDirsOrcaAndOrcadDiscoveryDedupAndSymlinkRejection(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	// 1. Headless orcad: ~/.orca/agy-sessions/<slot> and canonical ACP dirs.
+	orcadSlot := filepath.Join(dirs.home, ".orca", "agy-sessions", "slot-orcad")
+	orcadAgyACP := filepath.Join(dirs.home, ".orca", "antigravity-agy-chat", "antigravity-acp")
+
+	// 2. Desktop Orca: <roaming>/orca/agy-sessions/<slot> and both canonical ACP dirs.
+	orcaSlot := filepath.Join(dirs.roaming, "orca", "agy-sessions", "slot-orca")
+	orcaAgyACP := filepath.Join(dirs.roaming, "orca", "antigravity-agy-chat", "antigravity-acp")
+	orcaChatACP := filepath.Join(dirs.roaming, "orca", "antigravity-chat", "antigravity-acp")
+
+	// 3. Dev Orca via env var: $ORCA_DEV_USER_DATA_PATH/antigravity-chat/antigravity-acp.
+	customDevOrca := t.TempDir()
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", customDevOrca)
+	customDevChatACP := filepath.Join(customDevOrca, "antigravity-chat", "antigravity-acp")
+
+	// 4. Case-insensitive duplicate via ORCA_USER_DATA_PATH pointing to <roaming>/ORCA.
+	t.Setenv("ORCA_USER_DATA_PATH", filepath.Join(dirs.roaming, "ORCA"))
+
+	for _, dir := range []string{orcadSlot, orcadAgyACP, orcaSlot, orcaAgyACP, orcaChatACP, customDevChatACP} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 5. Symlinked directories that MUST be rejected.
+	symlinkTarget := t.TempDir()
+	symlinkSlot := filepath.Join(dirs.home, ".orca", "agy-sessions", "slot-symlink")
+	symlinkACPDir := filepath.Join(dirs.roaming, "orca-dev", "antigravity-chat")
+	symlinkACP := filepath.Join(symlinkACPDir, "antigravity-acp")
+	symlinkParent := filepath.Join(customDevOrca, "antigravity-agy-chat")
+	if err := os.MkdirAll(filepath.Join(symlinkTarget, "antigravity-acp"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(symlinkACPDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	symlinksCreated := true
+	if err := os.Symlink(symlinkTarget, symlinkSlot); err != nil {
+		symlinksCreated = false
+		t.Logf("skipping symlink assertions (os.Symlink unavailable): %v", err)
+	} else {
+		if err := os.Symlink(symlinkTarget, symlinkACP); err != nil {
+			symlinksCreated = false
+		}
+		if err := os.Symlink(symlinkTarget, symlinkParent); err != nil {
+			symlinksCreated = false
+		}
+	}
+
+	got := dirs.cliDirs()
+	containsFold := func(target string) int {
+		count := 0
+		for _, item := range got {
+			if strings.EqualFold(item, target) {
+				count++
+			}
+		}
+		return count
+	}
+
+	for _, want := range []string{orcadSlot, orcadAgyACP, orcaSlot, orcaAgyACP, orcaChatACP, customDevChatACP} {
+		if n := containsFold(want); n != 1 {
+			t.Fatalf("expected %q exactly once in cliDirs(), got count=%d all=%v", want, n, got)
+		}
+	}
+	if symlinksCreated {
+		for _, forbidden := range []string{symlinkSlot, symlinkACP, filepath.Join(symlinkParent, "antigravity-acp")} {
+			if n := containsFold(forbidden); n != 0 {
+				t.Fatalf("expected symlink path %q to be rejected by cliDirs(), got %v", forbidden, got)
+			}
+		}
+	}
+
+	// Verify end-to-end evidence collection from orcad + Orca canonical ACP dirs.
+	writeLog(t, orcadSlot, account, "resp-orcad-slot-0001")
+	writeStep(t, orcadSlot, "conv-1", "resp-orcad-slot-0001", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 1000, Output: 200})
+
+	writeLog(t, orcaAgyACP, account, "resp-orca-agy-acp-0002")
+	writeStep(t, orcaAgyACP, "conv-2", "resp-orca-agy-acp-0002", "gemini-4-carbon-d", now.Add(-9*time.Minute), tokens{Input: 2000, Output: 300})
+
+	writeLog(t, orcaChatACP, account, "resp-orca-chat-acp-0003")
+	writeStep(t, orcaChatACP, "conv-3", "resp-orca-chat-acp-0003", "gemini-4-helium-d", now.Add(-8*time.Minute), tokens{Input: 3000, Output: 400})
+
+	calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	if len(skips) != 0 {
+		t.Fatalf("unexpected skips: %v", skips)
+	}
+	for _, id := range []string{"resp-orcad-slot-0001", "resp-orca-agy-acp-0002", "resp-orca-chat-acp-0003"} {
+		if _, ok := calls[id]; !ok {
+			t.Fatalf("expected evidence() to collect %s, got %+v", id, calls)
+		}
+	}
+}

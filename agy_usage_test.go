@@ -194,8 +194,8 @@ func TestResponseEvidenceAndDedupe(t *testing.T) {
 	}}}
 	calls, skips := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, book, now.Add(-time.Hour), now)
 	if len(calls) != 2 {
-		direct := steps(t.Context(), filepath.Join(cli, "conversations", "conv-1.db"), now.Add(-time.Hour), now, func(call) bool { return true })
-		t.Fatalf("expected 2 verified calls, got %d (%+v) skips=%v direct=%d cliDirs=%v", len(calls), calls, skips, len(direct), dirs.cliDirs())
+		direct, _, directErr := steps(t.Context(), filepath.Join(cli, "conversations", "conv-1.db"), now.Add(-time.Hour), now, func(call) bool { return true })
+		t.Fatalf("expected 2 verified calls, got %d (%+v) skips=%v direct=%d directErr=%v cliDirs=%v", len(calls), calls, skips, len(direct), directErr, dirs.cliDirs())
 	}
 	if _, ok := calls["response-logged"]; !ok {
 		t.Fatal("log-verified call missing")
@@ -650,9 +650,9 @@ func TestStepsCheckpointedZeroByteWALWithFreshShmOrWalModTime(t *testing.T) {
 			if err := os.Chtimes(dbPath+freshSidecar, now, now); err != nil {
 				t.Fatal(err)
 			}
-			got := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
-			if len(got) != 1 || got[0].ID != "resp-wal-fresh-00001" {
-				t.Fatalf("expected steps() to read checkpointed .db with fresh %s, got %+v", freshSidecar, got)
+			got, missingMeta, err := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
+			if err != nil || missingMeta != 0 || len(got) != 1 || got[0].ID != "resp-wal-fresh-00001" {
+				t.Fatalf("expected steps() to read checkpointed .db with fresh %s, got=%+v missingMeta=%d err=%v", freshSidecar, got, missingMeta, err)
 			}
 		})
 	}

@@ -53,6 +53,13 @@ const (
 	maxDesktopProofs     = 20000
 	verifiedCallMaxAge   = 14 * 24 * time.Hour
 	maxVerifiedCalls     = 100000
+	maxStepDBBytes       = 256 << 20
+	stepsMaxAttempts     = 3
+)
+
+var (
+	errStepDBTooLarge   = errors.New("step database exceeds snapshot size limit")
+	errStepDBNotRegular = errors.New("step database path is not a regular file")
 )
 
 var (
@@ -193,6 +200,11 @@ func logIDs(path, login string) ([]string, bool) {
 	}
 }
 
+func isRegularDir(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0
+}
+
 func (dirs paths) cliDirs() []string {
 	gemini := filepath.Join(dirs.home, ".gemini")
 	all := []string{filepath.Join(gemini, "antigravity-cli"), filepath.Join(gemini, "antigravity-acp")}
@@ -202,9 +214,39 @@ func (dirs paths) cliDirs() []string {
 		}
 	}
 	roots := []string{filepath.Join(gemini, "sessions")}
-	for _, base := range []string{filepath.Join(dirs.roaming, "orca"), filepath.Join(dirs.roaming, "orca-dev"), os.Getenv("ORCA_USER_DATA_PATH"), os.Getenv("ORCA_DEV_USER_DATA_PATH")} {
-		if localPath(base) {
-			roots = append(roots, filepath.Join(base, "agy-sessions"))
+	var orcaBases []string
+	for _, raw := range []string{
+		filepath.Join(dirs.roaming, "orca"),
+		filepath.Join(dirs.roaming, "orca-dev"),
+		filepath.Join(dirs.home, ".orca"),
+		os.Getenv("ORCA_USER_DATA_PATH"),
+		os.Getenv("ORCA_DEV_USER_DATA_PATH"),
+	} {
+		if !localPath(raw) {
+			continue
+		}
+		base := filepath.Clean(raw)
+		if !slices.ContainsFunc(orcaBases, func(other string) bool { return strings.EqualFold(base, other) }) {
+			orcaBases = append(orcaBases, base)
+		}
+	}
+	for _, base := range orcaBases {
+		if !isRegularDir(base) {
+			continue
+		}
+		if sessionsRoot := filepath.Join(base, "agy-sessions"); isRegularDir(sessionsRoot) {
+			roots = append(roots, sessionsRoot)
+		}
+		for _, parent := range []string{"antigravity-agy-chat", "antigravity-chat"} {
+			parentDir := filepath.Join(base, parent)
+			if !isRegularDir(parentDir) {
+				continue
+			}
+			acpDir := filepath.Join(parentDir, "antigravity-acp")
+			if !isRegularDir(acpDir) {
+				continue
+			}
+			addUnique(acpDir)
 		}
 	}
 	for index, root := range roots {
@@ -235,8 +277,7 @@ func (dirs paths) cliDirs() []string {
 					continue
 				}
 				slot := filepath.Join(provRoot, entry.Name(), "antigravity-acp")
-				info, err := os.Lstat(slot)
-				if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				if !isRegularDir(slot) {
 					continue
 				}
 				addUnique(slot)
@@ -370,49 +411,97 @@ func servedModel(raw []byte) string {
 	return ""
 }
 
-func steps(ctx context.Context, path string, since, now time.Time, accept func(call) bool) []call {
-	flags := "mode=ro&immutable=1"
-	wal, walErr := os.Lstat(path + "-wal")
-	if walErr == nil && wal.Size() > 0 {
-		shared, err := os.Lstat(path + "-shm")
-		if err != nil || !wal.Mode().IsRegular() || !shared.Mode().IsRegular() {
-			return nil
+func copyStepFile(src, dst string, remaining *int64, optional bool) (retryable bool, err error) {
+	info, err := os.Lstat(src)
+	if err != nil {
+		if optional && errors.Is(err, os.ErrNotExist) {
+			return false, nil
 		}
-		flags = "mode=ro"
-	} else if walErr != nil && !errors.Is(walErr, os.ErrNotExist) {
-		return nil
-	} else {
-		info, err := os.Stat(path)
-		if err != nil {
-			return nil
+		return !errors.Is(err, os.ErrNotExist), err
+	}
+	if !info.Mode().IsRegular() {
+		return false, errStepDBNotRegular
+	}
+	if info.Size() > *remaining {
+		return false, errStepDBTooLarge
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		if optional && errors.Is(err, os.ErrNotExist) {
+			return false, nil
 		}
-		latestMod := info.ModTime()
-		if walErr == nil && wal.Mode().IsRegular() && wal.ModTime().After(latestMod) {
-			latestMod = wal.ModTime()
+		return true, err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return false, err
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(in, *remaining+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		return true, copyErr
+	}
+	if closeErr != nil {
+		return false, closeErr
+	}
+	if n > *remaining {
+		return false, errStepDBTooLarge
+	}
+	*remaining -= n
+	return false, nil
+}
+
+func stepsOnce(ctx context.Context, path string, since, now time.Time, accept func(call) bool) ([]call, int, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	tmpDir, err := os.MkdirTemp("", "agy-steps-*")
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	remaining := int64(maxStepDBBytes)
+	snapDB := filepath.Join(tmpDir, "conv.db")
+	if retryable, err := copyStepFile(path, snapDB, &remaining, false); err != nil {
+		return nil, 0, retryable, err
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, false, err
 		}
-		if shm, err := os.Lstat(path + "-shm"); err == nil && shm.Mode().IsRegular() && shm.ModTime().After(latestMod) {
-			latestMod = shm.ModTime()
-		}
-		if latestMod.Before(since) {
-			return nil
+		if retryable, err := copyStepFile(path+suffix, snapDB+suffix, &remaining, true); err != nil {
+			return nil, 0, retryable, err
 		}
 	}
-	dsn := url.URL{Scheme: "file", Path: "/" + filepath.ToSlash(path), RawQuery: flags + "&_pragma=query_only(1)&_pragma=trusted_schema(0)"}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, false, err
+	}
+
+	dsn := url.URL{
+		Scheme:   "file",
+		Path:     "/" + strings.TrimPrefix(filepath.ToSlash(snapDB), "/"),
+		RawQuery: "mode=rw&_pragma=busy_timeout(5000)&_pragma=trusted_schema(0)&_pragma=query_only(1)",
+	}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
-		return nil
+		return nil, 0, true, err
 	}
 	defer db.Close()
+
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil
+		return nil, 0, ctx.Err() == nil, err
 	}
 	defer tx.Rollback()
+
 	rows, err := tx.QueryContext(ctx, "SELECT metadata FROM steps WHERE length(metadata) BETWEEN 1 AND 1048576 ORDER BY idx")
 	if err != nil {
-		return nil
+		return nil, 0, ctx.Err() == nil, err
 	}
 	defer rows.Close()
+
 	type record struct {
 		row call
 		gen int64
@@ -420,8 +509,8 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 	final := map[string]record{}
 	for rows.Next() {
 		var raw []byte
-		if rows.Scan(&raw) != nil {
-			return nil
+		if err := rows.Scan(&raw); err != nil {
+			return nil, 0, ctx.Err() == nil, err
 		}
 		row, gen, ok := step(raw)
 		if !ok {
@@ -432,24 +521,83 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 		}
 		final[row.ID] = record{row, gen}
 	}
-	if rows.Err() != nil {
-		return nil
+	if err := rows.Err(); err != nil {
+		return nil, 0, ctx.Err() == nil, err
 	}
+
 	var calls []call
+	var missingMeta int
 	for _, last := range final {
 		row := last.row
 		if last.gen < 0 || row.Began.Before(since) || row.At.Before(row.Began) || row.End.Before(row.At) || row.End.After(now) || !accept(row) {
 			continue
 		}
 		var raw []byte
-		if tx.QueryRowContext(ctx, "SELECT data FROM gen_metadata WHERE idx = ? AND length(data) <= 33554432", last.gen).Scan(&raw) != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT data FROM gen_metadata WHERE idx = ? AND length(data) <= 33554432", last.gen).Scan(&raw); err != nil {
+			if ctx.Err() != nil {
+				return nil, 0, false, ctx.Err()
+			}
+			missingMeta++
 			continue
 		}
 		if row.Model = servedModel(raw); row.Model != "" {
 			calls = append(calls, row)
 		}
 	}
-	return calls
+	return calls, missingMeta, false, nil
+}
+
+func steps(ctx context.Context, path string, since, now time.Time, accept func(call) bool) ([]call, int, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, 0, errStepDBNotRegular
+	}
+	latestMod := info.ModTime()
+	for _, suffix := range []string{"-wal", "-shm"} {
+		sidecar, sideErr := os.Lstat(path + suffix)
+		if sideErr != nil {
+			if errors.Is(sideErr, os.ErrNotExist) {
+				continue
+			}
+			return nil, 0, sideErr
+		}
+		if !sidecar.Mode().IsRegular() {
+			return nil, 0, errStepDBNotRegular
+		}
+		if sidecar.ModTime().After(latestMod) {
+			latestMod = sidecar.ModTime()
+		}
+	}
+	if latestMod.Before(since) {
+		return nil, 0, nil
+	}
+
+	var lastErr error
+	backoff := 50 * time.Millisecond
+	for attempt := 0; attempt < stepsMaxAttempts; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, 0, ctx.Err()
+			case <-timer.C:
+			}
+			backoff *= 3
+		}
+		calls, missingMeta, retryable, err := stepsOnce(ctx, path, since, now, accept)
+		if err == nil {
+			return calls, missingMeta, nil
+		}
+		lastErr = err
+		if !retryable || ctx.Err() != nil {
+			return nil, 0, lastErr
+		}
+	}
+	return nil, 0, lastErr
 }
 
 type desktopProof struct {
@@ -1085,7 +1233,18 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 				skips["unverified-conversation"]++
 				return false
 			}
-			for _, row := range steps(ctx, filepath.Join(folder, file.Name()), since, now, accept) {
+			rows, missingMeta, err := steps(ctx, filepath.Join(folder, file.Name()), since, now, accept)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, skips
+				}
+				skips["db-read-error"]++
+				continue
+			}
+			if missingMeta > 0 {
+				skips["gen-metadata-missing"] += missingMeta
+			}
+			for _, row := range rows {
 				if isDesktop {
 					row.DesktopRoot = desktopRoot
 				}
