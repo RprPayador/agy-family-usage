@@ -33,6 +33,7 @@ var (
 	denied            = errors.New("denied")
 	integrityRejected = errors.New("integrity")
 	offline           = errors.New("offline")
+	rejected          = errors.New("rejected")
 	identityMissing   = errors.New("identity")
 	invalidInvite     = errors.New("invite")
 	invalidStorage    = errors.New("storage")
@@ -437,6 +438,11 @@ func (member membership) request(ctx context.Context, path, token string, report
 			return nil
 		}
 	}
+	if response.StatusCode >= 400 && response.StatusCode < 500 &&
+		response.StatusCode != http.StatusRequestTimeout &&
+		response.StatusCode != http.StatusTooManyRequests {
+		return rejected
+	}
 	return offline
 }
 
@@ -524,6 +530,9 @@ func (member membership) policy(ctx context.Context, client, version, state stri
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusBadRequest && strings.HasPrefix(state, "quota:") {
 		return member.policy(ctx, client, version, noQuota.Error())
+	}
+	if response.StatusCode == http.StatusBadRequest && state == rejected.Error() {
+		return member.policy(ctx, client, version, "")
 	}
 	if response.StatusCode != http.StatusOK {
 		return clientPolicy{}, offline
