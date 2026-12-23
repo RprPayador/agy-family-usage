@@ -65,15 +65,90 @@ var (
 	desktopAuthModulePattern = regexp.MustCompile(`(?i)(?:^|\s)[a-z0-9_/-]*(?:auth|oauth|login|session)[a-z0-9_.-]*\.go:\d+\]`)
 	desktopSignOutPattern    = regexp.MustCompile(`(?i)\b(?:logout|signout|sign_out|sign-out)\b`)
 	deployment               = regexp.MustCompile(`^(gemini-.+)-[a-z]$`)
-	effort                   = regexp.MustCompile(`-(?:low|medium|high|xhigh|minimal|none|thinking)$`)
+	effort                   = regexp.MustCompile(`-(?:extra-high|extra-low|minimal|low|medium|high|xhigh|none|thinking)$`)
+	displayParen             = regexp.MustCompile(`\s*\([^)]*\)\s*$`)
+	spaceGaps                = regexp.MustCompile(`[\s_]+`)
+	claudeDot                = regexp.MustCompile(`^(claude-[a-z]+-\d+)\.(\d+.*)$`)
 )
 
+var agyRoleAliases = map[string]string{
+	"gemini-pro-orchestrator":        "gemini-4-carbon",
+	"gemini-pro-orchestrator-carbon": "gemini-4-carbon",
+	"gemini-pro-orchestrator-argon":  "gemini-4-argon",
+	"gemini-pro-orchestrator-g1-pro": "gemini-4-argon",
+	"gemini-pro-orchestrator-neon":   "gemini-4-neon",
+	"gemini-pro-orchestrator-helium": "gemini-4-helium",
+	"gemini-flash-worker-agy":        "gemini-4-hydrogen",
+}
+
+var agyDisplayRoleAliases = map[string]string{
+	"orchestrator (carbon)": "gemini-4-carbon",
+	"orchestrator (argon)":  "gemini-4-argon",
+	"orchestrator (neon)":   "gemini-4-neon",
+	"orchestrator (helium)": "gemini-4-helium",
+	"gemini flash":          "gemini-4-hydrogen",
+}
+
+var agyCanonicalAliases = map[string]string{
+	"gemini-neon":                   "gemini-4-neon",
+	"gemini-carbon":                 "gemini-4-carbon",
+	"gemini-argon":                  "gemini-4-argon",
+	"gemini-helium":                 "gemini-4-helium",
+	"gemini-hydrogen":               "gemini-4-hydrogen",
+	"gemini-3.1-pro":                "gemini-3.1-pro-preview",
+	"gemini-3-pro":                  "gemini-3.1-pro-preview",
+	"gemini-3-flash":                "gemini-3-flash-preview",
+	"gemini-3.1-flash-lite-preview": "gemini-3.1-flash-lite",
+	"gemini-3-flash-agent":          "gemini-3.5-flash",
+}
+
 func familyID(model string) string {
-	id := effort.ReplaceAllString(deployment.ReplaceAllString(normalize(model), "$1"), "")
-	if id == "gemini-helium" {
-		return "gemini-4-helium"
+	s := normalize(model)
+	if s == "" {
+		return ""
 	}
-	return id
+	if mapped, ok := agyDisplayRoleAliases[s]; ok {
+		return mapped
+	}
+	for _, prefix := range []string{"antigravity/", "agy-cli/", "agy-cli-plugin/", "google/", "anthropic/", "openai/"} {
+		if after, ok := strings.CutPrefix(s, prefix); ok && after != "" {
+			s = after
+			break
+		}
+	}
+	if strings.ContainsAny(s, " ()") {
+		cleaned := strings.TrimSpace(displayParen.ReplaceAllString(s, ""))
+		if mapped, ok := agyDisplayRoleAliases[cleaned]; ok {
+			return mapped
+		}
+		if strings.HasPrefix(cleaned, "gemini ") || strings.HasPrefix(cleaned, "claude ") || strings.HasPrefix(cleaned, "gpt-") || strings.HasPrefix(cleaned, "gpt ") {
+			s = spaceGaps.ReplaceAllString(cleaned, "-")
+		}
+	}
+	if strings.HasPrefix(s, "claude-") {
+		for claudeDot.MatchString(s) {
+			s = claudeDot.ReplaceAllString(s, "$1-$2")
+		}
+	}
+	s = deployment.ReplaceAllString(s, "$1")
+	for range 4 {
+		before := s
+		s = effort.ReplaceAllString(s, "")
+		if strings.HasPrefix(s, "gemini-") {
+			s = strings.TrimSuffix(s, "-tiered")
+			s = strings.TrimSuffix(s, "-trial")
+		}
+		if s == before {
+			break
+		}
+	}
+	if mapped, ok := agyRoleAliases[s]; ok {
+		s = mapped
+	}
+	if mapped, ok := agyCanonicalAliases[s]; ok {
+		s = mapped
+	}
+	return s
 }
 
 func logIDs(path, login string) ([]string, bool) {

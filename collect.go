@@ -80,7 +80,38 @@ func (item bucket) deadline() int64 {
 	return num
 }
 
-var modelName = regexp.MustCompile(`(?i)\b(?:(?:gemini|claude|gpt)[ -]+(?:[a-z]+[ -]+)?\d+(?:\.\d+)?(?:[ -]+(?:neon|argon|carbon|helium|hydrogen|flash(?:[ -]+lite)?|pro|opus|sonnet|haiku|oss))?|gemini[ -]+(?:neon|argon|carbon|helium|hydrogen))\b`)
+var modelName = regexp.MustCompile(`(?i)\b(?:(?:gemini|claude|gpt)[ -]+(?:[a-z]+[ -]+)?\d+(?:\.\d+)?b?(?:[ -]+(?:neon|argon|carbon|helium|hydrogen|flash(?:[ -]+lite)?|pro|opus|sonnet|haiku|oss))?|gemini[ -]+(?:neon|argon|carbon|helium|hydrogen))\b`)
+
+func extractPoolModels(description, fallback string) []string {
+	rawModels := modelName.FindAllString(description, -1)
+	if len(rawModels) == 0 {
+		rawModels = modelName.FindAllString(fallback, -1)
+	}
+	var models []string
+	for _, model := range rawModels {
+		id := familyID(strings.ReplaceAll(normalize(model), " ", "-"))
+		if id != "" && !slices.Contains(models, id) {
+			models = append(models, id)
+		}
+	}
+	descLower := normalize(description)
+	for _, pair := range []struct{ label, target string }{
+		{"orchestrator (neon)", "gemini-4-neon"},
+		{"orchestrator (carbon)", "gemini-4-carbon"},
+		{"orchestrator (argon)", "gemini-4-argon"},
+		{"orchestrator (helium)", "gemini-4-helium"},
+	} {
+		if strings.Contains(descLower, pair.label) {
+			if !slices.Contains(models, pair.target) {
+				models = append(models, pair.target)
+			}
+			if !slices.Contains(models, "gemini-4-hydrogen") {
+				models = append(models, "gemini-4-hydrogen")
+			}
+		}
+	}
+	return models
+}
 
 func parseUsage(raw []byte, login string, grant permit, now int64) []reading {
 	readings, _ := parseUsageWithReason(raw, login, grant, now)
@@ -123,20 +154,7 @@ func parseUsageWithReason(raw []byte, login string, grant permit, now int64) ([]
 			name = group.Name
 		}
 		pool := strings.ReplaceAll(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(name), " models"), " Models"), " and ", " & ")
-		models := modelName.FindAllString(group.Description, -1)
-		if len(models) == 0 {
-			models = modelName.FindAllString(pool, -1)
-		}
-		for index, model := range models {
-			models[index] = strings.ReplaceAll(normalize(model), " ", "-")
-			if name, found := strings.CutPrefix(models[index], "gemini-"); found &&
-				slices.Contains([]string{"neon", "argon", "carbon", "helium", "hydrogen"}, name) {
-				models[index] = "gemini-4-" + name
-			}
-			if strings.HasPrefix(models[index], "claude-") {
-				models[index] = strings.ReplaceAll(models[index], ".", "-")
-			}
-		}
+		models := extractPoolModels(group.Description, pool)
 		for _, item := range group.Buckets {
 			id := normalize(item.BucketID + item.LegacyID + item.ID)
 			if id == "" || item.Disabled {
@@ -216,20 +234,7 @@ func parseLocalUsage(raw []byte, login string, grant permit, now int64) []localQ
 		if pool == "" {
 			continue
 		}
-		models := modelName.FindAllString(group.Description, -1)
-		if len(models) == 0 {
-			models = modelName.FindAllString(name, -1)
-		}
-		for index, model := range models {
-			models[index] = strings.ReplaceAll(normalize(model), " ", "-")
-			if short, found := strings.CutPrefix(models[index], "gemini-"); found &&
-				slices.Contains([]string{"neon", "argon", "carbon", "helium", "hydrogen"}, short) {
-				models[index] = "gemini-4-" + short
-			}
-			if strings.HasPrefix(models[index], "claude-") {
-				models[index] = strings.ReplaceAll(models[index], ".", "-")
-			}
-		}
+		models := extractPoolModels(group.Description, name)
 		var hasWeekly bool
 		var weeklyUsed float64
 		var weeklyReset int64

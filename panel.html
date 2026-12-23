@@ -2143,7 +2143,10 @@ function drawMember(member, family, pools, colorMap, activePoolName, now) {
     const flags = [];
     if (evidence.partial || part.incomplete || part.overlap) flags.push("部分覆盖");
     if (part.retained) flags.push("保留较高记录");
-    if (part.unpriced > 0) flags.push(`${part.unpriced} 笔待计价`);
+    if (part.unpriced > 0) {
+      const upModels = list(part.models).filter(m => (m.unpriced || 0) > 0 && m.model).map(m => `${m.model} ×${m.unpriced}`);
+      flags.push(upModels.length ? `未定价 ${part.unpriced} 笔（${upModels.join("、")}）` : `未定价 ${part.unpriced} 笔（未上报模型名）`);
+    }
     const known = evidence.amount == null ? "—" : money(evidence.amount);
     const detail = make("small", [`${poolName(part.pool)} ${known}`, ...flags].join(" · "));
     if (validTime(part.at)) detail.title = `上报 ${showDate(part.at)}`;
@@ -2169,6 +2172,13 @@ function drawMember(member, family, pools, colorMap, activePoolName, now) {
   if (member.you) ident.append(make("span", "我", "tag"));
   if (softLimit) {
     ident.append(make("span", softLimit.over ? `超限 · ${softLimit.shortTag}` : softLimit.shortTag, "tag " + (softLimit.over ? "danger" : "warning")));
+  }
+  if (focusUse && (focusUse.unpriced || 0) > 0) {
+    const upModels = list(focusUse.models).filter(m => (m.unpriced || 0) > 0 && m.model).map(m => `${m.model} ×${m.unpriced}`);
+    const upTip = upModels.length ? `未定价：${upModels.join("、")}` : `未定价 ${focusUse.unpriced} 笔（未上报模型名）`;
+    const ut = make("span", `未定价 ×${focusUse.unpriced}`, "tag warning");
+    ut.title = upTip;
+    ident.append(ut);
   }
 
   const nums = make("div", "", "mem-nums");
@@ -2430,7 +2440,7 @@ function setPersonal(personal, pools, now, family, local) {
     reportFallback = extractReportPersonal(family, pools, local, now);
     for (const item of reportFallback) {
       for (const m of list(item.use.models)) {
-        const weight = usageTokens(m).total || (knownAmount(m) || 0) * 1e6;
+        const weight = usageTokens(m).total || (knownAmount(m) || 0) * 1e6 || (m.unpriced || 0);
         if (m.model && weight > 0) volume.set(m.model, (volume.get(m.model) || 0) + weight);
       }
     }
@@ -2486,7 +2496,7 @@ function drawReportPersonal() {
     if (validTime(start)) minStart = Math.min(minStart, start);
     for (const m of list(use.models)) {
       if (!m?.model) continue;
-      const cur = modelMap.get(m.model) || { model: m.model, input: 0, output: 0, cache: 0, usd: 0, inUsd: 0, outUsd: 0, cacheUsd: 0 };
+      const cur = modelMap.get(m.model) || { model: m.model, input: 0, output: 0, cache: 0, usd: 0, inUsd: 0, outUsd: 0, cacheUsd: 0, unpriced: 0 };
       const mUsd = knownAmount(m) || 0;
       cur.usd += mUsd;
       cur.inUsd += numeric(m.input) ? m.input : 0;
@@ -2495,6 +2505,7 @@ function drawReportPersonal() {
       cur.input += m.inputTokens || 0;
       cur.output += m.outputTokens || 0;
       cur.cache += m.cacheTokens || 0;
+      cur.unpriced += m.unpriced || 0;
       modelMap.set(m.model, cur);
     }
     const pts = list(use.timeline).filter(p => validTime(p.at)).sort((a, b) => a.at - b.at);
@@ -2538,7 +2549,7 @@ function drawReportPersonal() {
     node("totals").append(stat);
   }
 
-  const ranking = [...modelMap.values()].sort((a, b) => (b.usd - a.usd) || ((b.input + b.output + b.cache) - (a.input + a.output + a.cache)));
+  const ranking = [...modelMap.values()].sort((a, b) => (b.usd - a.usd) || ((b.input + b.output + b.cache) - (a.input + a.output + a.cache)) || (b.unpriced - a.unpriced));
   const host = node("models");
   node("rankTitle").textContent = "模型用量";
   node("modelHint").textContent = "已上报明细";
@@ -2550,11 +2561,15 @@ function drawReportPersonal() {
       const heading = make("span", "", "pair");
       const mTok = entry.input + entry.output + entry.cache;
       const share = sumVal > 0 ? ((entry.usd > 0 ? entry.usd : mTok) / sumVal) * 100 : 0;
-      heading.append(make("span", entry.model, "key"), make("strong", entry.usd > 0 ? money(entry.usd) : compact(mTok)));
-      const capText = mTok > 0
-        ? `输入 ${compact(entry.input)} · 输出 ${compact(entry.output)} · 缓存 ${compact(entry.cache)}`
-        : `输入 ${money(entry.inUsd)} · 输出 ${money(entry.outUsd)} · 缓存 ${money(entry.cacheUsd)}`;
-      btn.append(heading, track(share), make("small", capText));
+      const rightText = entry.usd > 0
+        ? money(entry.usd) + (entry.unpriced > 0 ? ` · 未定价 ×${entry.unpriced}` : "")
+        : (entry.unpriced > 0 ? `未定价 ×${entry.unpriced}` : compact(mTok));
+      heading.append(make("span", entry.model, "key"), make("strong", rightText));
+      const capParts = [];
+      if (mTok > 0) capParts.push(`输入 ${compact(entry.input)} · 输出 ${compact(entry.output)} · 缓存 ${compact(entry.cache)}`);
+      else if (entry.usd > 0) capParts.push(`输入 ${money(entry.inUsd)} · 输出 ${money(entry.outUsd)} · 缓存 ${money(entry.cacheUsd)}`);
+      if (entry.unpriced > 0) capParts.push(`未定价 ${entry.unpriced} 笔`);
+      btn.append(heading, track(share), make("small", capParts.join(" · ") || "—"));
       host.append(btn);
     }
   } else {
@@ -2864,7 +2879,7 @@ node("leaveNo").onclick = () => { node("leaveConfirm").hidden = true; };
 node("leaveYes").onclick = () => { node("leaveConfirm").hidden = true; act("leave", { consent: true }); };
 (async () => {
   try {
-    const host = await request("ui/initialize", { appInfo: { name: "家庭组用量", version: "0.4.12" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
+    const host = await request("ui/initialize", { appInfo: { name: "家庭组用量", version: "0.4.13" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
     theme(host?.hostContext?.theme);
     send({ method: "ui/notifications/initialized" });
     new ResizeObserver(() => send({ method: "ui/notifications/size-changed", params: { height: document.body.offsetHeight, width: document.documentElement.clientWidth } })).observe(document.body);

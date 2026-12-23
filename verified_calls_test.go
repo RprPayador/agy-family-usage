@@ -392,3 +392,133 @@ func TestViewOnlyReadOnlyPersonalScanPreservesDeletedSessionFromLedger(t *testin
 		t.Fatalf("view-only personal scan lost deleted session from ledger: %+v", got.Personal)
 	}
 }
+
+func TestUpgrade0413RecalculatesLegacyVerifiedCallsAndSurfacesUnknownModel(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	grant := testPermit(now)
+	member := membership{
+		Server: "https://example.invalid",
+		Scope:  scope{CLI: true, Desktop: true},
+		redemption: redemption{
+			Permit: grant,
+			Upload: strings.Repeat("f", 64),
+		},
+	}
+
+	// Pre-seed legacy verified-calls.json with the 5 previously unpriced model
+	// variants plus 1 genuinely unknown future model.
+	legacyCalls := map[string]call{
+		"resp-legacy-hyd-tiered": {
+			ID:     "resp-legacy-hyd-tiered",
+			Model:  "gemini-4-hydrogen-tiered-high",
+			At:     now.Add(-20 * time.Minute),
+			tokens: tokens{Input: 1000000, Output: 100000, Read: 1000000}, // $1.50 + $0.75 + $0.075 = $2.325
+		},
+		"resp-legacy-orch-neon": {
+			ID:     "resp-legacy-orch-neon",
+			Model:  "gemini-pro-orchestrator-neon",
+			At:     now.Add(-18 * time.Minute),
+			tokens: tokens{Input: 1000000, Output: 100000, Read: 1000000}, // $3.00 + $1.50 + $0.15 = $4.65
+		},
+		"resp-legacy-worker-agy": {
+			ID:     "resp-legacy-worker-agy",
+			Model:  "gemini-flash-worker-agy",
+			At:     now.Add(-16 * time.Minute),
+			tokens: tokens{Input: 1000000, Output: 100000, Read: 1000000}, // $1.50 + $0.75 + $0.075 = $2.325
+		},
+		"resp-legacy-38-tiered": {
+			ID:     "resp-legacy-38-tiered",
+			Model:  "gemini-3.8-flash-tiered",
+			At:     now.Add(-14 * time.Minute),
+			tokens: tokens{Input: 1000000, Output: 100000, Read: 1000000}, // $1.50 + $0.75 + $0.15 = $2.40
+		},
+		"resp-legacy-argon-trial": {
+			ID:     "resp-legacy-argon-trial",
+			Model:  "gemini-4-argon-trial",
+			At:     now.Add(-12 * time.Minute),
+			tokens: tokens{Input: 1000000, Output: 100000, Read: 1000000}, // $4.00 + $2.00 + $0.20 = $6.20
+		},
+		"resp-legacy-future-x": {
+			ID:     "resp-legacy-future-x",
+			Model:  "gemini-future-x",
+			At:     now.Add(-10 * time.Minute),
+			tokens: tokens{Input: 500000, Output: 50000, Read: 200000}, // unpriced
+		},
+	}
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), verifiedCallBook{
+		Login: verifiedCallsBinding(account),
+		Calls: legacyCalls,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate server fallback pool (like dev_c38c4fd3 without local agy.exe):
+	// all gemini-* calls match Gemini pool.
+	pools := []reading{{
+		Pool:           "Gemini",
+		Read:           now.Add(-time.Minute).UnixMilli(),
+		Reset:          now.Add(3 * 24 * time.Hour).UnixMilli(),
+		Used:           26.2,
+		ServerFallback: true,
+	}}
+	calls := dirs.mergeAndPersistVerifiedCalls(account, nil, time.UnixMilli(grant.usageFrom()), now)
+	if len(calls) != 6 {
+		t.Fatalf("expected all 6 legacy verified calls loaded, got %d", len(calls))
+	}
+	report, _, err := dirs.collect(member, account, pools, calls, &bookFile{Pools: map[string][]bookWindow{}}, now)
+	if err != nil {
+		t.Fatalf("collect failed: %v", err)
+	}
+	if len(report.Windows) != 1 {
+		t.Fatalf("expected 1 window, got %+v", report.Windows)
+	}
+	line := report.Windows[0]
+
+	// First 5 models must be fully priced:
+	// 2.325 + 4.65 + 2.325 + 2.40 + 6.20 = $17.90
+	const wantUSD = 17.90
+	if math.Abs(line.total()-wantUSD) > 1e-9 {
+		t.Fatalf("recalculated total USD: got %.6f, want %.6f (line=%+v)", line.total(), wantUSD, line)
+	}
+	// Only gemini-future-x remains unpriced.
+	if line.Unpriced != 1 {
+		t.Fatalf("expected only gemini-future-x unpriced (Unpriced=1), got %d (models=%+v)", line.Unpriced, line.Models)
+	}
+	byModel := map[string]modelAmount{}
+	for _, m := range line.Models {
+		byModel[m.Model] = m
+	}
+	for name, wantModelUSD := range map[string]float64{
+		"gemini-4-hydrogen": 4.65, // tiered-high ($2.325) + worker-agy ($2.325)
+		"gemini-4-neon":     4.65,
+		"gemini-3.8-flash":  2.40,
+		"gemini-4-argon":    6.20,
+	} {
+		m, ok := byModel[name]
+		if !ok {
+			t.Fatalf("missing recalculated model %q in models[]: %+v", name, line.Models)
+		}
+		if math.Abs(m.total()-wantModelUSD) > 1e-9 || m.Unpriced != 0 {
+			t.Fatalf("model %q: got usd=%.6f unpriced=%d, want usd=%.6f unpriced=0", name, m.total(), m.Unpriced, wantModelUSD)
+		}
+	}
+	futureKey := familyID("gemini-future-x") // deployment suffix -x strips to "gemini-future"
+	if futureKey != "gemini-future" {
+		t.Fatalf("unexpected normalized key for gemini-future-x: %q", futureKey)
+	}
+	future, ok := byModel[futureKey]
+	if !ok {
+		t.Fatalf("unknown model %q missing from models[]: %+v", futureKey, line.Models)
+	}
+	if future.total() != 0 || future.Unpriced != 1 || future.InputTokens != 500000 || future.OutputTokens != 50000 || future.CacheTokens != 200000 {
+		t.Fatalf("unexpected %q entry: %+v", futureKey, future)
+	}
+	if !snapshotValid(report) || !grant.accepts(report) {
+		t.Fatalf("recalculated snapshot rejected by server validation: %+v", report)
+	}
+}

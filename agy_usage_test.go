@@ -865,3 +865,188 @@ func TestEstimateMetaHeaderAndReportRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestBundledPrices93ModelsNormalizationAndZeroCostProtection(t *testing.T) {
+	var raw map[string]price
+	if err := json.Unmarshal(bundledPrices, &raw); err != nil {
+		t.Fatalf("invalid bundled prices.json: %v", err)
+	}
+	if len(raw) != 94 {
+		t.Fatalf("bundled prices.json entry count: got %d, want 94 (93 models + gemini-helium alias)", len(raw))
+	}
+
+	cache := t.TempDir()
+	// Zero-cost models.json entry must NOT overwrite bundled prices, and partial
+	// entries must preserve bundled cache_read / cache_write / cache_write_1h.
+	modelsJSON := `{
+		"google": {"models": {
+			"gemini-helium": {"cost": {}},
+			"gemini-4-helium": {"cost": {"input": 0, "output": 0}},
+			"gemini-4-neon": {"cost": {"input": 3, "output": 15}}
+		}},
+		"anthropic": {"models": {
+			"claude-opus-5-6": {"cost": {"input": 4, "output": 20}}
+		}}
+	}`
+	if err := os.WriteFile(filepath.Join(cache, "models.json"), []byte(modelsJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	prices := loadPrices(cache)
+
+	// Verify zero-cost did not wipe bundled gemini-helium / gemini-4-helium and
+	// partial overrides preserved bundled cache_read / cache_write.
+	if r := prices.forCall(call{Model: "gemini-helium"}); r.Input != 1.5 || r.Output != 7.5 || r.Read != 0.075 {
+		t.Fatalf("zero-cost models.json corrupted gemini-helium: %+v", r)
+	}
+	if r := prices.forCall(call{Model: "gemini-4-neon"}); r.Input != 3 || r.Output != 15 || r.Read != 0.15 {
+		t.Fatalf("partial models.json wiped gemini-4-neon cache_read: %+v", r)
+	}
+	if r := prices.forCall(call{Model: "claude-opus-5-6"}); r.Input != 4 || r.Output != 20 || r.Read != 0.2 || r.Write != 5 {
+		t.Fatalf("partial models.json wiped claude-opus-5-6 cache rates: %+v", r)
+	}
+
+	// Verify bidirectional gemini-4-helium <-> gemini-helium lookup on minimal catalogs.
+	onlyShort := catalog{"gemini-helium": {rate: rate{Input: 1.5, Output: 7.5, Read: 0.075}}}
+	if r := onlyShort.forCall(call{Model: "gemini-4-helium-tiered-high"}); r.Input != 1.5 || r.Output != 7.5 || r.Read != 0.075 {
+		t.Fatalf("gemini-4-helium -> gemini-helium fallback failed: %+v", r)
+	}
+	onlyLong := catalog{"gemini-4-helium": {rate: rate{Input: 1.5, Output: 7.5, Read: 0.075}}}
+	if r := onlyLong.forCall(call{Model: "gemini-helium-high"}); r.Input != 1.5 || r.Output != 7.5 || r.Read != 0.075 {
+		t.Fatalf("gemini-helium -> gemini-4-helium fallback failed: %+v", r)
+	}
+
+	// Verify updated Gemini flash/pro rates ($1.5 / $7.5 / $0.15).
+	for _, id := range []string{"gemini-2.5-pro", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash", "gemini-flash-latest"} {
+		r := prices.forCall(call{Model: id})
+		if r.Input != 1.5 || r.Output != 7.5 || r.Read != 0.15 {
+			t.Errorf("updated rate mismatch for %s: got %+v, want 1.5/7.5/0.15", id, r)
+		}
+	}
+
+	// Verify claude-mythos-* -> claude-fable-* fallback.
+	if r := prices.forCall(call{Model: "claude-mythos-5-2-high"}); r.Input != 8 || r.Output != 40 || r.Read != 0.2 || r.Write != 10 {
+		t.Fatalf("claude-mythos-5-2 fallback failed: %+v", r)
+	}
+
+	// Verify full normalization & bundled pricing table across all variants.
+	cases := map[string]string{
+		"antigravity/gemini-4-neon-high":               "gemini-4-neon",
+		"agy-cli/gemini-4-hydrogen-tiered-high":        "gemini-4-hydrogen",
+		"agy-cli-plugin/gemini-4-hydrogen-high-tiered": "gemini-4-hydrogen",
+		"google/gemini-3.8-flash-tiered":               "gemini-3.8-flash",
+		"gemini-3.8-flash-n":                           "gemini-3.8-flash",
+		"gemini-4-argon-trial":                         "gemini-4-argon",
+		"gemini-4-argon-trial-xhigh":                   "gemini-4-argon",
+		"gemini-helium-high":                           "gemini-4-helium",
+		"gemini-helium-tiered-high":                    "gemini-4-helium",
+		"gemini-pro-orchestrator":                      "gemini-4-carbon",
+		"gemini-pro-orchestrator-carbon":               "gemini-4-carbon",
+		"gemini-pro-orchestrator-argon":                "gemini-4-argon",
+		"gemini-pro-orchestrator-g1-pro":               "gemini-4-argon",
+		"gemini-pro-orchestrator-neon":                 "gemini-4-neon",
+		"gemini-pro-orchestrator-helium":               "gemini-4-helium",
+		"gemini-flash-worker-agy":                      "gemini-4-hydrogen",
+		"gemini-flash-worker-agy-extra-high":           "gemini-4-hydrogen",
+		"Gemini 4 Neon (XHigh)":                        "gemini-4-neon",
+		"Gemini 4 Hydrogen (High)":                     "gemini-4-hydrogen",
+		"Orchestrator (Neon)":                          "gemini-4-neon",
+		"Orchestrator (Carbon)":                        "gemini-4-carbon",
+		"Orchestrator (Argon)":                         "gemini-4-argon",
+		"Orchestrator (Helium)":                        "gemini-4-helium",
+		"Gemini Flash":                                 "gemini-4-hydrogen",
+		"Claude Opus 5.5 (High)":                       "claude-opus-5-5",
+		"anthropic/claude-opus-5.6-extra-low":          "claude-opus-5-6",
+		"claude-sonnet-5.6-thinking":                   "claude-sonnet-5-6",
+		"openai/gpt-oss-120b-medium":                   "gpt-oss-120b",
+		"GPT-OSS 120B (Medium)":                        "gpt-oss-120b",
+		"gpt-oss-20b":                                  "gpt-oss-20b",
+		"gemini-3.1-pro":                               "gemini-3.1-pro-preview",
+		"gemini-3-pro":                                 "gemini-3.1-pro-preview",
+		"gemini-3-flash":                               "gemini-3-flash-preview",
+		"gemini-3.1-flash-lite-preview":                "gemini-3.1-flash-lite",
+		"gemini-3-flash-agent":                         "gemini-3.5-flash",
+	}
+	for input, want := range cases {
+		if got := familyID(input); got != want {
+			t.Errorf("familyID(%q) = %q, want %q", input, got, want)
+		}
+		var bill amount
+		_, ok := bill.addPart(call{Model: input, tokens: tokens{Input: 1000, Output: 500, Read: 2000}}, prices)
+		if !ok || bill.Unpriced != 0 || bill.total() <= 0 || len(bill.Models) != 1 || bill.Models[0].Model != want {
+			t.Errorf("pricing %q failed: ok=%v bill=%+v", input, ok, bill)
+		}
+	}
+}
+
+func TestAddPartRecordsUnpricedModelNamesAndUnknownFallback(t *testing.T) {
+	prices := loadPrices(t.TempDir())
+	var bill amount
+
+	_, ok1 := bill.addPart(call{Model: "gemini-brand-new-x-high", Overlap: true, tokens: tokens{Input: 1200, Output: 300, Read: 4000, Write: 500}}, prices)
+	_, ok2 := bill.addPart(call{Model: "gemini-brand-new-x-low", tokens: tokens{Input: 800, Output: 200, Read: 1000}}, prices)
+	_, ok3 := bill.addPart(call{Model: "   ", tokens: tokens{Input: 500, Output: 100}}, prices)
+	if ok1 || ok2 || ok3 {
+		t.Fatalf("expected all 3 calls unpriced, got %v %v %v", ok1, ok2, ok3)
+	}
+	if bill.Unpriced != 3 || bill.total() != 0 {
+		t.Fatalf("unexpected bill totals: %+v", bill)
+	}
+	if len(bill.Models) != 2 {
+		t.Fatalf("expected 2 unpriced model entries, got %+v", bill.Models)
+	}
+	m0 := bill.Models[0]
+	if m0.Model != "gemini-brand-new-x" || m0.Unpriced != 2 || m0.InputTokens != 2000 || m0.OutputTokens != 500 || m0.CacheTokens != 5500 || !m0.Overlap || !m0.Incomplete || m0.total() != 0 {
+		t.Fatalf("unexpected aggregated unpriced model entry: %+v", m0)
+	}
+	m1 := bill.Models[1]
+	if m1.Model != "unknown" || m1.Unpriced != 1 || m1.InputTokens != 500 || m1.OutputTokens != 100 || m1.total() != 0 {
+		t.Fatalf("unexpected empty-model fallback entry: %+v", m1)
+	}
+}
+
+func TestParseUsageAndLocalUsageNormalizeOrchestratorAndWorkerModels(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	grant := testPermit(now)
+	reset := now.Add(3 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	raw := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[` +
+		`{"displayName":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini 3.1 Pro, Orchestrator (Neon), Orchestrator (Helium)","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.7,"reset_time":"` + reset + `"}]},` +
+		`{"displayName":"Claude and GPT models","description":"Models within this group: Claude Opus 5.6, GPT-OSS 120B","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.8,"reset_time":"` + reset + `"}]}]}}}`)
+
+	readings, err := parseUsageWithReason(raw, account, grant, now.UnixMilli())
+	if err != nil || len(readings) != 2 {
+		t.Fatalf("parseUsageWithReason failed: err=%v readings=%+v", err, readings)
+	}
+	for _, want := range []string{"gemini-4-neon", "gemini-3.1-pro-preview", "gemini-4-helium", "gemini-4-hydrogen"} {
+		if !containsString(readings[0].Models, want) {
+			t.Errorf("Gemini pool missing normalized model %q: %+v", want, readings[0].Models)
+		}
+	}
+	for _, want := range []string{"claude-opus-5-6", "gpt-oss-120b"} {
+		if !containsString(readings[1].Models, want) {
+			t.Errorf("Claude & GPT pool missing normalized model %q: %+v", want, readings[1].Models)
+		}
+	}
+
+	localReadings := parseLocalUsage(raw, account, grant, now.UnixMilli())
+	if len(localReadings) != 2 {
+		t.Fatalf("parseLocalUsage failed: %+v", localReadings)
+	}
+	for _, lr := range localReadings {
+		if lr.Pool == "Gemini" {
+			for _, want := range []string{"gemini-4-neon", "gemini-3.1-pro-preview", "gemini-4-helium", "gemini-4-hydrogen"} {
+				if !containsString(lr.Models, want) {
+					t.Errorf("parseLocalUsage Gemini missing %q: %+v", want, lr.Models)
+				}
+			}
+		}
+	}
+}
+
+func containsString(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}

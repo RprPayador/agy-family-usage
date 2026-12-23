@@ -717,4 +717,79 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
       assert.doesNotMatch(text, /C:\\|@/, `state ${state} contains zero PII`);
     }
   });
+
+  test(`${engine} surfaces unpriced model names and counts clearly in member cards and model breakdown`, async context => {
+    const unpricedReport = {
+      group: "Ultra-Unpriced",
+      now,
+      uploadAllowed: true,
+      pools: [{
+        name: "Gemini",
+        start,
+        reset,
+        read: now - 2 * minute,
+        used: 24.5,
+        capacityX: 20,
+        estimate: 1200,
+        quotaSource: "agy-cli"
+      }],
+      members: [
+        {
+          name: "林尘",
+          you: true,
+          usage: [{
+            pool: "Gemini",
+            at: now - 2 * minute,
+            input: 12.0,
+            output: 18.0,
+            cache: 2.0,
+            inputTokens: 2_500_000,
+            outputTokens: 600_000,
+            cacheTokens: 10_000_000,
+            totalTokens: 13_100_000,
+            unpriced: 3,
+            incomplete: false,
+            models: [
+              { model: "gemini-4-neon", input: 12.0, output: 18.0, cache: 2.0, inputTokens: 2_000_000, outputTokens: 500_000, cacheTokens: 10_000_000, unpriced: 0 },
+              { model: "gemini-future-x", input: 0, output: 0, cache: 0, inputTokens: 500_000, outputTokens: 100_000, cacheTokens: 0, unpriced: 3 }
+            ]
+          }]
+        },
+        {
+          name: "旧版成员",
+          usage: [{
+            pool: "Gemini",
+            at: now - 3 * minute,
+            input: 2.0,
+            output: 3.0,
+            cache: 0.5,
+            unpriced: 7,
+            incomplete: false,
+            models: [
+              { model: "gemini-4-neon", input: 2.0, output: 3.0, cache: 0.5, unpriced: 0 }
+            ]
+          }]
+        }
+      ]
+    };
+    const {find, capture} = await openPanel(context, engine, {
+      local: { ...local, state: "view-only", scope: {}, version: "0.4.13" },
+      report: unpricedReport,
+      personal: []
+    });
+    const m0 = find("#members > li").nth(0);
+    const m1 = find("#members > li").nth(1);
+    assert.match(await m0.innerText(), /未定价 ×3/);
+    assert.match(await m0.innerText(), /gemini-future-x ×3/);
+    assert.equal(await m0.locator(".tag.warning").getAttribute("title"), "未定价：gemini-future-x ×3");
+    assert.match(await m1.innerText(), /未定价 ×7/);
+    assert.match(await m1.innerText(), /未上报模型名/);
+    assert.equal(await m1.locator(".tag.warning").getAttribute("title"), "未定价 7 笔（未上报模型名）");
+    const modelsText = await find("#models").innerText();
+    assert.match(modelsText, /gemini-4-neon/);
+    assert.match(modelsText, /gemini-future-x/);
+    assert.match(modelsText, /未定价 ×3/);
+    assert.doesNotMatch(await find("main").innerText(), /\$0\.00|NaN/);
+    await capture("unpriced-models", 420, "light");
+  });
 }
