@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -10,10 +11,86 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+const (
+	ioRetryTries = 50
+	ioRetryPause = 10 * time.Millisecond
+	ioGoneTries  = 15
+	ioGonePause  = time.Millisecond
+	staleTempAge = 10 * time.Minute
+
+	desktopLockTimeout = 3 * time.Second
+	stateLockTimeout   = 10 * time.Second
+	lockPollInterval   = 5 * time.Millisecond
+
+	// Global lock order: sync.lock -> desktop-evidence.lock -> verified-calls.lock -> quota.lock -> personal-view.lock.
+	syncLockFile            = "sync.lock"
+	desktopEvidenceLockFile = "desktop-evidence.lock"
+	verifiedCallsLockFile   = "verified-calls.lock"
+	quotaLockFile           = "quota.lock"
+	personalViewLockFile    = "personal-view.lock"
+	watchLockFile           = "watch.lock"
+)
+
+var (
+	errLockTimeout = errors.New("busy")
+
+	renameFile = os.Rename
+	lstatFile  = os.Lstat
+	openFile   = os.Open
+	sleepRetry = time.Sleep
+	ioNow      = time.Now
+)
+
+func isTransientIOConflict(err error) bool {
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+		errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION) ||
+		errors.Is(err, os.ErrPermission)
+}
+
+func retryIOConflict(fn func() error) error {
+	err := fn()
+	for i := 0; err != nil && isTransientIOConflict(err) && i < ioRetryTries; i++ {
+		sleepRetry(ioRetryPause)
+		err = fn()
+	}
+	return err
+}
+
+func retryIOGone(fn func() error) error {
+	err := retryIOConflict(fn)
+	for i := 0; err != nil && errors.Is(err, os.ErrNotExist) && !errors.Is(err, windows.ERROR_PATH_NOT_FOUND) && i < ioGoneTries; i++ {
+		sleepRetry(ioGonePause)
+		err = retryIOConflict(fn)
+	}
+	return err
+}
+
+func removeStaleTemps(dir, prefix string, maxAge time.Duration) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	now := ioNow()
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err == nil && info.Mode().IsRegular() && now.Sub(info.ModTime()) > maxAge {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
+}
 
 type paths struct {
 	home, roaming, local, data, cache, config string
@@ -46,20 +123,30 @@ func layout() (paths, error) {
 }
 
 func readFile(path string, limit int64) ([]byte, error) {
-	info, err := os.Lstat(path)
+	var info os.FileInfo
+	err := retryIOConflict(func() error {
+		var statErr error
+		info, statErr = lstatFile(path)
+		return statErr
+	})
 	if err != nil {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() || info.Size() > limit {
 		return nil, invalidStorage
 	}
-	file, err := os.Open(path)
+	var file *os.File
+	err = retryIOGone(func() error {
+		var openErr error
+		file, openErr = openFile(path)
+		return openErr
+	})
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil || int64(len(data)) != info.Size() {
+	if err != nil || int64(len(data)) > limit {
 		return nil, invalidStorage
 	}
 	return data, nil
@@ -71,18 +158,33 @@ func readJSON(path string, limit int64, value any) bool {
 }
 
 func writeAtomic(path string, data []byte) error {
-	temp, err := os.CreateTemp(filepath.Dir(path), ".agy-usage-*")
+	dir := filepath.Dir(path)
+	temp, err := os.CreateTemp(dir, ".agy-usage-*")
 	if err != nil {
 		return invalidStorage
 	}
-	defer os.Remove(temp.Name())
+	tempPath := temp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tempPath)
+		}
+	}()
 	_, err = temp.Write(data)
 	if err == nil {
 		err = temp.Sync()
 	}
-	if temp.Close() != nil || err != nil || os.Rename(temp.Name(), path) != nil {
+	if closeErr := temp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		return invalidStorage
 	}
+	if err := retryIOConflict(func() error { return renameFile(tempPath, path) }); err != nil {
+		return invalidStorage
+	}
+	renamed = true
+	removeStaleTemps(dir, ".agy-usage-", staleTempAge)
 	return nil
 }
 
@@ -186,26 +288,121 @@ func (dirs paths) login() string {
 	return identitySource()
 }
 
-// lock takes an exclusive per-user lock so only one sync runs at a time.
-func (dirs paths) lock() (windows.Handle, error) {
-	return dirs.lockNamed("sync.lock")
+// lock takes a non-blocking exclusive per-user lock so only one sync runs at a time.
+func (dirs paths) lock() (func(), error) {
+	return dirs.tryLockNamed(syncLockFile)
 }
 
-func closeLock(handle windows.Handle) {
-	_ = windows.CloseHandle(handle)
-}
-
-func (dirs paths) lockNamed(file string) (windows.Handle, error) {
-	if os.MkdirAll(dirs.data, 0700) != nil {
-		return 0, invalidStorage
-	}
-	name, err := windows.UTF16PtrFromString(filepath.Join(dirs.data, file))
+func (dirs paths) openLockHandle(file string) (windows.Handle, error) {
+	fullPath := filepath.Join(dirs.data, file)
+	name, err := windows.UTF16PtrFromString(fullPath)
 	if err != nil {
 		return 0, invalidStorage
 	}
-	handle, err := windows.CreateFile(name, windows.GENERIC_WRITE, 0, nil, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	open := func() (windows.Handle, error) {
+		return windows.CreateFile(
+			name,
+			windows.GENERIC_READ|windows.GENERIC_WRITE,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+			nil,
+			windows.OPEN_ALWAYS,
+			windows.FILE_ATTRIBUTE_NORMAL,
+			0,
+		)
+	}
+	handle, err := open()
+	if errors.Is(err, windows.ERROR_PATH_NOT_FOUND) || errors.Is(err, os.ErrNotExist) {
+		if os.MkdirAll(dirs.data, 0700) != nil {
+			return 0, invalidStorage
+		}
+		handle, err = open()
+	}
 	if err != nil {
 		return 0, err
 	}
 	return handle, nil
+}
+
+func unlockHandle(handle windows.Handle) {
+	_ = windows.UnlockFileEx(handle, 0, 1, 0, new(windows.Overlapped))
+	_ = windows.CloseHandle(handle)
+}
+
+func tryLockFileEx(handle windows.Handle, exclusive bool) (bool, error) {
+	flags := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
+	if exclusive {
+		flags |= windows.LOCKFILE_EXCLUSIVE_LOCK
+	}
+	err := windows.LockFileEx(handle, flags, 0, 1, 0, new(windows.Overlapped))
+	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// tryLockNamed acquires a non-blocking exclusive file lock immediately.
+// Used by watch.lock singleton detection and syncRun deduplication.
+func (dirs paths) tryLockNamed(file string) (func(), error) {
+	handle, err := dirs.openLockHandle(file)
+	if err != nil {
+		return nil, err
+	}
+	acquired, err := tryLockFileEx(handle, true)
+	if err != nil {
+		_ = windows.CloseHandle(handle)
+		return nil, err
+	}
+	if !acquired {
+		_ = windows.CloseHandle(handle)
+		return nil, errLockTimeout
+	}
+	return func() { unlockHandle(handle) }, nil
+}
+
+// lockFile acquires a blocking exclusive or shared lock using windows.LockFileEx
+// with bounded polling timeout and context cancellation.
+func (dirs paths) lockFile(ctx context.Context, file string, exclusive bool, timeout time.Duration) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	handle, err := dirs.openLockHandle(file)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		acquired, err := tryLockFileEx(handle, exclusive)
+		if err != nil {
+			_ = windows.CloseHandle(handle)
+			return nil, err
+		}
+		if acquired {
+			return func() { unlockHandle(handle) }, nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			_ = windows.CloseHandle(handle)
+			return nil, errLockTimeout
+		}
+		wait := min(lockPollInterval, remaining)
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = windows.CloseHandle(handle)
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (dirs paths) lockExclusive(ctx context.Context, file string, timeout time.Duration) (func(), error) {
+	return dirs.lockFile(ctx, file, true, timeout)
+}
+
+func (dirs paths) lockShared(ctx context.Context, file string, timeout time.Duration) (func(), error) {
+	return dirs.lockFile(ctx, file, false, timeout)
 }

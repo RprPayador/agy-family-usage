@@ -10,13 +10,33 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
 
-const Limit = 64 << 20
+const (
+	Limit = 64 << 20
 
-var errRelease = errors.New("invalid family plugin release")
+	renameRetryTries = 50
+	renameRetryPause = 10 * time.Millisecond
+	staleTempAge     = 10 * time.Minute
+
+	errWinAccessDenied     = syscall.Errno(5)
+	errWinSharingViolation = syscall.Errno(32)
+	errWinLockViolation    = syscall.Errno(33)
+)
+
+var (
+	errRelease = errors.New("invalid family plugin release")
+
+	isWindowsPlatform = runtime.GOOS == "windows"
+	renameReleaseFile = os.Rename
+	sleepReleaseRetry = time.Sleep
+	releaseNow        = time.Now
+)
 
 type Release struct {
 	Client    string `json:"client"`
@@ -98,12 +118,54 @@ func Describe(client, version string, binary io.Reader, key ed25519.PrivateKey) 
 	return release, nil
 }
 
+func isWindowsSharingConflict(err error) bool {
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	return errors.Is(err, errWinAccessDenied) ||
+		errors.Is(err, errWinSharingViolation) ||
+		errors.Is(err, errWinLockViolation) ||
+		errors.Is(err, os.ErrPermission)
+}
+
+func renameWithRetry(oldpath, newpath string) error {
+	err := renameReleaseFile(oldpath, newpath)
+	for i := 0; err != nil && isWindowsPlatform && isWindowsSharingConflict(err) && i < renameRetryTries; i++ {
+		sleepReleaseRetry(renameRetryPause)
+		err = renameReleaseFile(oldpath, newpath)
+	}
+	return err
+}
+
+func removeStaleReleaseTemps(folder string) {
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return
+	}
+	now := releaseNow()
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), ".plugin-release-") {
+			continue
+		}
+		info, err := entry.Info()
+		if err == nil && info.Mode().IsRegular() && now.Sub(info.ModTime()) > staleTempAge {
+			_ = os.Remove(filepath.Join(folder, entry.Name()))
+		}
+	}
+}
+
 func writeBeside(folder, name string, data []byte) error {
 	file, err := os.CreateTemp(folder, ".plugin-release-*")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	tempPath := file.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tempPath)
+		}
+	}()
 	_, err = file.Write(data)
 	if err == nil {
 		err = file.Sync()
@@ -111,5 +173,10 @@ func writeBeside(folder, name string, data []byte) error {
 	if closeErr := file.Close(); err != nil || closeErr != nil {
 		return errors.Join(err, closeErr)
 	}
-	return os.Rename(file.Name(), filepath.Join(folder, name))
+	if err := renameWithRetry(tempPath, filepath.Join(folder, name)); err != nil {
+		return err
+	}
+	renamed = true
+	removeStaleReleaseTemps(folder)
+	return nil
 }

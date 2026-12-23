@@ -1101,3 +1101,73 @@ func containsString(items []string, target string) bool {
 	}
 	return false
 }
+
+func TestLogIDsTrailingPartialLineAndOverlongAuth(t *testing.T) {
+	dir := t.TempDir()
+	authLine := "I1222 09:05:20.275008       1 server_oauth.go:215] applyAuthResult: email=" + account + ", authMethod=consumer, quotaProject=\r\n"
+	resp1 := "I1222 09:05:22.330498    1855 http_helpers.go:92] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: t1 ResponseID: resp-partial-ok-00001\r\n"
+
+	// 1. Trailing partial normal line, truncated ResponseID, or truncated applyAuthResult after valid auth
+	// must be ignored rather than invalidating previously authenticated ResponseIDs.
+	partials := []struct {
+		name string
+		tail string
+	}{
+		{"normal-tail", "I1222 09:06:00.000000 1 worker.go:10] still writing"},
+		{"partial-response", "I1222 09:06:00.000000 1 http_helpers.go:92] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: t2 ResponseID: resp-incomp"},
+		{"partial-auth", "I1222 09:06:00.000000 1 server_oauth.go:215] applyAuthResult: email=other@exam"},
+	}
+	for _, tc := range partials {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".log")
+			if err := os.WriteFile(p, []byte(authLine+resp1+tc.tail), 0600); err != nil {
+				t.Fatal(err)
+			}
+			ids, ok := logIDs(p, account)
+			if !ok || len(ids) != 1 || ids[0] != "resp-partial-ok-00001" {
+				t.Fatalf("case %s: expected ok=true with 1 id, got ok=%v ids=%v", tc.name, ok, ids)
+			}
+		})
+	}
+
+	// 2. A log with ONLY a trailing partial applyAuthResult and no prior complete auth must stay invalid.
+	onlyPartialAuth := filepath.Join(dir, "only-partial-auth.log")
+	if err := os.WriteFile(onlyPartialAuth, []byte("I1222 09:05:20.275008 1 server_oauth.go:215] applyAuthResult: email="+account+", authMethod=consumer, quotaProject="), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := logIDs(onlyPartialAuth, account); ok {
+		t.Fatal("expected log with only trailing partial auth line to be invalid")
+	}
+
+	// 3. Overlong (>128 KiB) line whose first chunk contains applyAuthResult: must fail closed.
+	overlongAuth := filepath.Join(dir, "overlong-auth.log")
+	badLong := "I1222 09:06:00.000000 1 server_oauth.go:215] applyAuthResult: " + strings.Repeat("x", 200<<10) + "\r\n"
+	if err := os.WriteFile(overlongAuth, []byte(authLine+resp1+badLong), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := logIDs(overlongAuth, account); ok {
+		t.Fatal("expected overlong applyAuthResult line to fail closed")
+	}
+
+	// 4. End-to-end evidence() with active CLI log ending in a partial line must NOT mark calls as foreign-owner.
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	logDir := filepath.Join(cli, "log")
+	if err := os.MkdirAll(logDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	activeLog := filepath.Join(logDir, "acp-server-20261222_090522-7340.log")
+	if err := os.WriteFile(activeLog, []byte(authLine+resp1+"I1222 09:06:00.000000 1 partial line without newline"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeStep(t, cli, "conv-active", "resp-partial-ok-00001", "gemini-4-neon-d", now.Add(-5*time.Minute), tokens{Input: 10000, Output: 2000})
+	calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	if _, ok := calls["resp-partial-ok-00001"]; !ok {
+		t.Fatalf("active CLI log with trailing partial line dropped valid call: calls=%+v skips=%v", calls, skips)
+	}
+	if skips["foreign-owner"] != 0 {
+		t.Fatalf("unexpected foreign-owner skips: %v", skips)
+	}
+}

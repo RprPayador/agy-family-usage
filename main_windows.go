@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -112,7 +113,8 @@ func runHook(dirs paths) {
 			login := dirs.login()
 			if dirs.load(authorizationFile, &member) == nil && member.Scope.Desktop &&
 				member.Permit.matches(login, now.UnixMilli()) && dirs.currentStatus().State != readOnly.Error() {
-				_ = dirs.recordDesktopAt(desktopRoot, login, payload.ConversationID, *payload.Invocation, *payload.Steps, payload.Event, now)
+				guard := func() error { return dirs.guard(member, login, time.Now()) }
+				_ = dirs.recordDesktopAtGuarded(context.Background(), desktopRoot, guard, login, payload.ConversationID, *payload.Invocation, *payload.Steps, payload.Event, now)
 			}
 		}
 	}

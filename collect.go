@@ -456,11 +456,11 @@ func (dirs paths) loadBook(member membership) *bookFile {
 	return book
 }
 
-func (dirs paths) saveBook(book *bookFile) {
+func (dirs paths) saveBook(book *bookFile) error {
 	if os.MkdirAll(dirs.data, 0700) != nil {
-		return
+		return invalidStorage
 	}
-	_ = writeJSON(filepath.Join(dirs.data, historyFile), book)
+	return writeJSON(filepath.Join(dirs.data, historyFile), book)
 }
 
 func (book *bookFile) update(report snapshot) {

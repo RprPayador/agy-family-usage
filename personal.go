@@ -252,30 +252,34 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	}
 	binding := member.localBinding(login)
 	var cached personalCache
-	if dirs.load(personalViewFile, &cached) == nil && cached.Binding == binding &&
-		cached.At >= member.Permit.From && now-cached.At >= 0 && now-cached.At <= personalViewTTL {
-		matched := []personalWindow{}
-		for _, ap := range active {
-			for _, sample := range cached.Samples {
-				w := sample.personalWindow
-				if w.Pool == ap.name && w.Reset == ap.reset && w.Start == ap.start && len(w.Buckets) > 0 {
-					matched = append(matched, w)
-					break
+	if unlock, lockErr := dirs.lockShared(ctx, personalViewLockFile, stateLockTimeout); lockErr == nil {
+		loadErr := dirs.load(personalViewFile, &cached)
+		unlock()
+		if loadErr == nil && cached.Binding == binding &&
+			cached.At >= member.Permit.From && now-cached.At >= 0 && now-cached.At <= personalViewTTL {
+			matched := []personalWindow{}
+			for _, ap := range active {
+				for _, sample := range cached.Samples {
+					w := sample.personalWindow
+					if w.Pool == ap.name && w.Reset == ap.reset && w.Start == ap.start && len(w.Buckets) > 0 {
+						matched = append(matched, w)
+						break
+					}
 				}
 			}
-		}
-		if len(matched) > 0 {
-			return matched
+			if len(matched) > 0 {
+				return matched
+			}
 		}
 	}
 	since := earliest
 	scanCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	calls, skips := dirs.evidence(scanCtx, scope{CLI: true, Desktop: true}, login, dirs.loadAnchors(), time.UnixMilli(since), time.UnixMilli(now))
+	calls, skips := dirs.evidence(scanCtx, scope{CLI: true, Desktop: true}, login, dirs.loadAnchorsContext(scanCtx), time.UnixMilli(since), time.UnixMilli(now))
 	if scanCtx.Err() != nil || dirs.guard(member, login, time.Now()) != nil {
 		return visible
 	}
-	calls = dirs.mergeVerifiedCallsReadOnly(login, calls, time.UnixMilli(since), time.UnixMilli(now))
+	calls = dirs.mergeVerifiedCallsReadOnlyContext(scanCtx, login, calls, time.UnixMilli(since), time.UnixMilli(now))
 	prices := loadPrices(dirs.cache)
 	remaining := maxPersonalBuckets
 	resultCache := personalCache{Binding: binding, At: now}
@@ -327,7 +331,12 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 		visible = append(visible, win)
 	}
 	if len(resultCache.Samples) > 0 {
-		_ = dirs.save(personalViewFile, resultCache)
+		if unlock, lockErr := dirs.lockExclusive(ctx, personalViewLockFile, stateLockTimeout); lockErr == nil {
+			if dirs.guard(member, login, time.Now()) == nil {
+				_ = dirs.save(personalViewFile, resultCache)
+			}
+			unlock()
+		}
 	}
 	return visible
 }

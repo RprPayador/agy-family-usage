@@ -649,3 +649,64 @@ func TestUpgrade0414RecalculatesLDDGemini4NeonControl182Calls(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeAndPersistVerifiedCallsWaitsForLockAndErrorsOnTimeout(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+
+	persisted := map[string]call{
+		"resp-persisted-000001": {
+			ID:     "resp-persisted-000001",
+			Model:  "gemini-4-carbon",
+			At:     now.Add(-20 * time.Minute),
+			tokens: tokens{Input: 100000, Output: 20000},
+		},
+	}
+	if _, err := dirs.mergeAndPersistVerifiedCallsWithErr(t.Context(), account, persisted, now.Add(-time.Hour), now); err != nil {
+		t.Fatalf("initial persist failed: %v", err)
+	}
+
+	live := map[string]call{
+		"resp-live-00000000002": {
+			ID:     "resp-live-00000000002",
+			Model:  "gemini-4-carbon",
+			At:     now.Add(-5 * time.Minute),
+			tokens: tokens{Input: 50000, Output: 10000},
+		},
+	}
+
+	// 1. Brief lock contention waits and merges both persisted and live calls.
+	unlock, err := dirs.lockExclusive(t.Context(), verifiedCallsLockFile, time.Second)
+	if err != nil {
+		t.Fatalf("lockExclusive failed: %v", err)
+	}
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		unlock()
+	}()
+	merged, err := dirs.mergeAndPersistVerifiedCallsWithErr(t.Context(), account, live, now.Add(-time.Hour), now)
+	if err != nil {
+		t.Fatalf("mergeAndPersistVerifiedCallsWithErr failed after brief contention: %v", err)
+	}
+	if len(merged) != 2 {
+		t.Fatalf("expected 2 merged calls (persisted+live), got %d (%+v)", len(merged), merged)
+	}
+
+	// 2. When lock is held past context deadline, must return error and NOT unmerged live calls.
+	unlockHeld, err := dirs.lockExclusive(t.Context(), verifiedCallsLockFile, time.Second)
+	if err != nil {
+		t.Fatalf("lockExclusive failed: %v", err)
+	}
+	defer unlockHeld()
+
+	shortCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	got, err := dirs.mergeAndPersistVerifiedCallsWithErr(shortCtx, account, live, now.Add(-time.Hour), now)
+	if err == nil {
+		t.Fatalf("expected lock wait error, got nil with calls=%+v", got)
+	}
+	if got != nil {
+		t.Fatalf("must not return unmerged live calls on lock error, got %+v", got)
+	}
+}

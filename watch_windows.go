@@ -38,21 +38,21 @@ func (dirs paths) startWatch() {
 	if dirs.load(authorizationFile, &member) != nil || !dirs.enabled() {
 		return
 	}
-	handle, err := dirs.lockNamed("watch.lock")
+	unlock, err := dirs.tryLockNamed(watchLockFile)
 	if err == nil {
-		closeLock(handle)
+		unlock()
 		spawnWatch()
 	}
 }
 
 func (dirs paths) watch() {
-	handle, err := dirs.lockNamed("watch.lock")
+	unlock, err := dirs.tryLockNamed(watchLockFile)
 	if err != nil {
 		return
 	}
 	restart := false
 	defer func() {
-		closeLock(handle)
+		unlock()
 		if restart {
 			spawnWatch()
 		}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -714,5 +715,145 @@ func TestDesktopInsidersDiscoveryAndPreLogRecovery(t *testing.T) {
 	book := dirs.loadAnchors()
 	if len(book.Proofs) != 2 {
 		t.Fatalf("expected 2 Insiders proofs persisted, got %d", len(book.Proofs))
+	}
+}
+
+func TestDesktopLogOwnershipTrailingPartialLineAndOverlongLines(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	t1 := now.Add(-10 * time.Minute)
+	rootFor := func(t *testing.T) (paths, string) {
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+		return dirs, filepath.Join(dirs.roaming, "Antigravity")
+	}
+
+	// 1. Trailing partial applyAuthResult: or [auth-status] without '\n' must NOT wipe seen or cleanPreLog.
+	for _, tc := range []struct {
+		name string
+		tail string
+	}{
+		{"partial-applyAuthResult", fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server_oauth.go:215] applyAuthResult: email=other", desktopStamp(now.Add(-time.Minute)))},
+		{"partial-auth-status", fmt.Sprintf("ERROR: logging before google.Init: I%s 1 auth_status_telemetry.go:59] [auth-status] rpc=has_auth_token", desktopStamp(now.Add(-time.Minute)))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs, root := rootFor(t)
+			logText := desktopResponseLine(t1.Add(100*time.Millisecond), "resp-desk-partial-001") + tc.tail
+			writeDesktopLog(t, dirs, logText)
+			res := desktopLogOwnership(root, account, now.Add(-time.Hour), now)
+			if _, ok := res.verified["resp-desk-partial-001"]; !ok {
+				t.Fatalf("trailing partial %s wiped verified response: %+v", tc.name, res)
+			}
+			if !res.cleanPreLog {
+				t.Fatalf("trailing partial %s cleared cleanPreLog: %+v", tc.name, res)
+			}
+		})
+	}
+
+	// 2. Overlong (>128 KiB) non-auth line does not wipe seen or cleanPreLog.
+	t.Run("overlong-non-auth-line", func(t *testing.T) {
+		dirs, root := rootFor(t)
+		longNonAuth := fmt.Sprintf("ERROR: logging before google.Init: I%s 1 dump.go:1] %s\r\n", desktopStamp(t1.Add(time.Minute)), strings.Repeat("a", 200<<10))
+		writeDesktopLog(t, dirs, desktopResponseLine(t1.Add(100*time.Millisecond), "resp-desk-long-ok-001")+longNonAuth)
+		res := desktopLogOwnership(root, account, now.Add(-time.Hour), now)
+		if _, ok := res.verified["resp-desk-long-ok-001"]; !ok || !res.cleanPreLog {
+			t.Fatalf("overlong non-auth line wrongly affected ownership: %+v", res)
+		}
+	})
+
+	// 3. Overlong (>128 KiB) auth-sensitive line conservatively clears seen and cleanPreLog.
+	t.Run("overlong-auth-line-fail-closed", func(t *testing.T) {
+		dirs, root := rootFor(t)
+		longAuth := fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server_oauth.go:215] applyAuthResult: %s\r\n", desktopStamp(t1.Add(time.Minute)), strings.Repeat("x", 200<<10))
+		writeDesktopLog(t, dirs, desktopResponseLine(t1.Add(100*time.Millisecond), "resp-desk-long-bad001")+longAuth)
+		res := desktopLogOwnership(root, account, now.Add(-time.Hour), now)
+		if len(res.verified) != 0 || res.cleanPreLog {
+			t.Fatalf("overlong auth line must fail closed: %+v", res)
+		}
+	})
+}
+
+func TestRecordDesktopAtTrailingPartialLineRotationAndConcurrency(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	writeDesktopProfile(t, dirs, account)
+	root := filepath.Join(dirs.roaming, "Antigravity")
+	logPath := filepath.Join(root, "logs", "language_server.log")
+
+	// 1. PreInvocation on active log ending with trailing partial line, followed by append + new partial tail.
+	preTime := now.Add(-2 * time.Minute)
+	respTime := now.Add(-time.Minute)
+	postTime := now
+	writeDesktopLog(t, dirs, fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server.go:1] booted\r\npartial-prefix", desktopStamp(preTime.Add(-time.Minute))))
+	if err := dirs.recordDesktopAt(root, account, "conv-stream", 1, 0, "PreInvocation", preTime); err != nil {
+		t.Fatalf("PreInvocation on partial-tail log failed: %v", err)
+	}
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("-completed\r\n" + desktopResponseLine(respTime, "resp-hook-stream-0001") + "trailing-half-line")
+	_ = f.Close()
+
+	if err := dirs.recordDesktopAt(root, account, "conv-stream", 1, 0, "PostInvocation", postTime); err != nil {
+		t.Fatalf("PostInvocation on partial-tail log failed: %v", err)
+	}
+	book := dirs.loadAnchors()
+	if _, ok := book.Proofs[digest("resp-hook-stream-0001")]; !ok {
+		t.Fatalf("expected proof for resp-hook-stream-0001, got proofs=%+v", book.Proofs)
+	}
+
+	// 2. Log rotation/truncation between PreInvocation and PostInvocation must not record false proof.
+	if err := dirs.recordDesktopAt(root, account, "conv-rot", 2, 0, "PreInvocation", preTime); err != nil {
+		t.Fatalf("PreInvocation before rotation failed: %v", err)
+	}
+	writeDesktopLog(t, dirs, desktopResponseLine(respTime, "resp-after-rotate-001"))
+	if err := dirs.recordDesktopAt(root, account, "conv-rot", 2, 0, "PostInvocation", postTime); err != nil {
+		t.Fatalf("PostInvocation after rotation failed: %v", err)
+	}
+	if _, leaked := dirs.loadAnchors().Proofs[digest("resp-after-rotate-001")]; leaked {
+		t.Fatal("rotated log produced false desktop proof")
+	}
+
+	// 3. Concurrent recordDesktopAt and persistDesktopProofs under desktop-evidence.lock lose zero proofs.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := range 4 {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id := fmt.Sprintf("resp-conc-proof-%06d", i)
+			row := call{
+				ID:          id,
+				Model:       "gemini-4-neon-d",
+				Began:       now.Add(-30 * time.Second),
+				At:          now.Add(-20 * time.Second),
+				End:         now.Add(-10 * time.Second),
+				DesktopRoot: root,
+				tokens:      tokens{Input: 1000, Output: 200},
+			}
+			errs <- dirs.persistDesktopProofs(account, map[string]call{id: row}, now)
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- dirs.recordDesktopAt(root, account, fmt.Sprintf("conv-conc-%d", i), i, 0, "PreInvocation", now)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent desktop evidence op failed: %v", err)
+		}
+	}
+	finalBook := dirs.loadAnchors()
+	for i := range 4 {
+		id := fmt.Sprintf("resp-conc-proof-%06d", i)
+		if _, ok := finalBook.Proofs[digest(id)]; !ok {
+			t.Fatalf("lost concurrent proof %s", id)
+		}
 	}
 }
