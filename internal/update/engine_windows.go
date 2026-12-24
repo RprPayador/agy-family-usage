@@ -27,7 +27,7 @@ func (engine Engine) folder() string {
 }
 
 func (release Release) binary() string {
-	return release.Client + "-" + release.Version + "-" + release.SHA256[:16] + ".exe"
+	return release.Client + "-" + release.Version + "-" + release.SHA256[:16] + ReleaseExtForPlatform(release.effectivePlatform())
 }
 
 func (engine Engine) startFile() string {
