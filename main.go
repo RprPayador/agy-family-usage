@@ -14,7 +14,7 @@ import (
 
 const clientKind = "agy"
 
-var version = "0.4.14"
+var version = "0.4.15"
 var releasePublicKey string
 
 func (dirs paths) engine() familyupdate.Engine {
@@ -102,7 +102,7 @@ func runHook(dirs paths) {
 		appDir := appDataDir(payload.TranscriptPath, dirs.home)
 		var desktopRoot string
 		for _, src := range dirs.desktopSources() {
-			if strings.EqualFold(appDir, src.dir) {
+			if pathEqual(appDir, src.dir) {
 				desktopRoot = src.root
 				break
 			}

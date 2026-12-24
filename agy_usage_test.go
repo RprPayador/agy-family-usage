@@ -1093,6 +1093,109 @@ func TestParseUsageAndLocalUsageNormalizeOrchestratorAndWorkerModels(t *testing.
 	}
 }
 
+func TestGemini4CarbonNewRatesAndSuffixVariants(t *testing.T) {
+	// Verify raw bundled prices.json fields (including input_audio) for gemini-4-carbon
+	// and verify gemini-4-argon remains untouched.
+	var raw map[string]struct {
+		Input      float64 `json:"input"`
+		InputAudio float64 `json:"input_audio"`
+		Output     float64 `json:"output"`
+		CacheRead  float64 `json:"cache_read"`
+	}
+	if err := json.Unmarshal(bundledPrices, &raw); err != nil {
+		t.Fatalf("failed to unmarshal bundledPrices: %v", err)
+	}
+	carbonRaw, ok := raw["gemini-4-carbon"]
+	if !ok || carbonRaw.Input != 12 || carbonRaw.InputAudio != 12 || carbonRaw.Output != 60 || carbonRaw.CacheRead != 0.6 {
+		t.Fatalf("bundled gemini-4-carbon mismatch: ok=%v got=%+v want={12 12 60 0.6}", ok, carbonRaw)
+	}
+	argonRaw, ok := raw["gemini-4-argon"]
+	if !ok || argonRaw.Input != 4 || argonRaw.InputAudio != 4 || argonRaw.Output != 20 || argonRaw.CacheRead != 0.2 {
+		t.Fatalf("bundled gemini-4-argon changed unexpectedly: ok=%v got=%+v want={4 4 20 0.2}", ok, argonRaw)
+	}
+
+	// Simulate stale Magpie models.json carrying old gemini-4-carbon rates (4/20/0.2):
+	// new carbon floor/pricing (12/60/0.6) must still apply, while argon stays 4/20/0.2.
+	cache := t.TempDir()
+	staleModels := `{
+		"google": {
+			"models": {
+				"gemini-4-carbon": {"cost": {"input": 4, "input_audio": 4, "output": 20, "cache_read": 0.2}},
+				"gemini-4-argon": {"cost": {"input": 4, "input_audio": 4, "output": 20, "cache_read": 0.2}}
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(cache, "models.json"), []byte(staleModels), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		prices catalog
+	}{
+		{name: "bundled", prices: loadPrices(t.TempDir())},
+		{name: "stale-models-json", prices: loadPrices(cache)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			variants := []string{
+				"gemini-4-carbon",
+				"gemini-4-carbon-d",
+				"gemini-4-carbon-low",
+				"gemini-4-carbon-medium",
+				"gemini-4-carbon-high",
+				"gemini-4-carbon-xhigh",
+				"gemini-4-carbon-extra-high",
+				"gemini-4-carbon-tiered",
+				"gemini-4-carbon-tiered-high",
+				"gemini-4-carbon-high-tiered",
+				"gemini-4-carbon-trial",
+				"gemini-4-carbon-trial-xhigh",
+				"gemini-4-carbon-control",
+				"gemini-4-carbon-control-high",
+				"gemini-4-carbon-control-v2",
+				"gemini-4-carbon-treatment",
+				"gemini-4-carbon-treatment-a-high",
+				"gemini-4-carbon-baseline",
+				"gemini-4-carbon-canary",
+				"gemini-4-carbon-shadow",
+				"gemini-4-carbon-experiment",
+				"gemini-4-carbon-variant-1",
+				"antigravity/gemini-4-carbon-high",
+				"google/gemini-4-carbon-tiered",
+				"gemini-carbon",
+				"gemini-pro-orchestrator",
+				"gemini-pro-orchestrator-carbon",
+				"Orchestrator (Carbon)",
+			}
+			for _, model := range variants {
+				if got := familyID(model); got != "gemini-4-carbon" {
+					t.Errorf("familyID(%q) = %q, want gemini-4-carbon", model, got)
+				}
+				r := tc.prices.forCall(call{Model: model})
+				if r.Input != 12 || r.Output != 60 || r.Read != 0.6 {
+					t.Errorf("forCall(%q) = %+v, want {Input:12 Output:60 Read:0.6}", model, r)
+				}
+				var bill amount
+				part, priced := bill.addPart(call{
+					Model:  model,
+					tokens: tokens{Input: 1_000_000, Output: 100_000, Read: 1_000_000},
+				}, tc.prices)
+				// 1M*12/1e6 + 100k*60/1e6 + 1M*0.6/1e6 = 12 + 6 + 0.6 = $18.60
+				if !priced || bill.Unpriced != 0 || math.Abs(part.total()-18.60) > 1e-9 {
+					t.Errorf("addPart(%q) = (%+v, %v), want total=18.60", model, part, priced)
+				}
+			}
+
+			for _, argonModel := range []string{"gemini-4-argon", "gemini-4-argon-trial", "gemini-4-argon-high"} {
+				r := tc.prices.forCall(call{Model: argonModel})
+				if r.Input != 4 || r.Output != 20 || r.Read != 0.2 {
+					t.Errorf("argon rate changed for %q: got %+v, want {Input:4 Output:20 Read:0.2}", argonModel, r)
+				}
+			}
+		})
+	}
+}
+
 func containsString(items []string, target string) bool {
 	for _, item := range items {
 		if item == target {

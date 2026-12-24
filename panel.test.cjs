@@ -773,7 +773,7 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
       ]
     };
     const {find, capture} = await openPanel(context, engine, {
-      local: { ...local, state: "view-only", scope: {}, version: "0.4.14" },
+      local: { ...local, state: "view-only", scope: {}, version: "0.4.15" },
       report: unpricedReport,
       personal: []
     });

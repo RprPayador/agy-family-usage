@@ -209,7 +209,7 @@ func (dirs paths) cliDirs() []string {
 	gemini := filepath.Join(dirs.home, ".gemini")
 	all := []string{filepath.Join(gemini, "antigravity-cli"), filepath.Join(gemini, "antigravity-acp")}
 	addUnique := func(slot string) {
-		if !slices.ContainsFunc(all, func(other string) bool { return strings.EqualFold(slot, other) }) {
+		if !slices.ContainsFunc(all, func(other string) bool { return pathEqual(slot, other) }) {
 			all = append(all, slot)
 		}
 	}
@@ -219,6 +219,7 @@ func (dirs paths) cliDirs() []string {
 		filepath.Join(dirs.roaming, "orca"),
 		filepath.Join(dirs.roaming, "orca-dev"),
 		filepath.Join(dirs.home, ".orca"),
+		filepath.Join(dirs.home, ".orca-dev"),
 		os.Getenv("ORCA_USER_DATA_PATH"),
 		os.Getenv("ORCA_DEV_USER_DATA_PATH"),
 	} {
@@ -226,7 +227,7 @@ func (dirs paths) cliDirs() []string {
 			continue
 		}
 		base := filepath.Clean(raw)
-		if !slices.ContainsFunc(orcaBases, func(other string) bool { return strings.EqualFold(base, other) }) {
+		if !slices.ContainsFunc(orcaBases, func(other string) bool { return pathEqual(base, other) }) {
 			orcaBases = append(orcaBases, base)
 		}
 	}
@@ -235,7 +236,9 @@ func (dirs paths) cliDirs() []string {
 			continue
 		}
 		if sessionsRoot := filepath.Join(base, "agy-sessions"); isRegularDir(sessionsRoot) {
-			roots = append(roots, sessionsRoot)
+			if !slices.ContainsFunc(roots, func(other string) bool { return pathEqual(sessionsRoot, other) }) {
+				roots = append(roots, sessionsRoot)
+			}
 		}
 		for _, parent := range []string{"antigravity-agy-chat", "antigravity-chat"} {
 			parentDir := filepath.Join(base, parent)
