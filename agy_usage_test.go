@@ -1106,8 +1106,8 @@ func TestGemini4CarbonNewRatesAndSuffixVariants(t *testing.T) {
 		t.Fatalf("failed to unmarshal bundledPrices: %v", err)
 	}
 	carbonRaw, ok := raw["gemini-4-carbon"]
-	if !ok || carbonRaw.Input != 12 || carbonRaw.InputAudio != 12 || carbonRaw.Output != 60 || carbonRaw.CacheRead != 0.6 {
-		t.Fatalf("bundled gemini-4-carbon mismatch: ok=%v got=%+v want={12 12 60 0.6}", ok, carbonRaw)
+	if !ok || carbonRaw.Input != 10 || carbonRaw.InputAudio != 10 || carbonRaw.Output != 50 || carbonRaw.CacheRead != 0.5 {
+		t.Fatalf("bundled gemini-4-carbon mismatch: ok=%v got=%+v want={10 10 50 0.5}", ok, carbonRaw)
 	}
 	argonRaw, ok := raw["gemini-4-argon"]
 	if !ok || argonRaw.Input != 4 || argonRaw.InputAudio != 4 || argonRaw.Output != 20 || argonRaw.CacheRead != 0.2 {
@@ -1172,17 +1172,17 @@ func TestGemini4CarbonNewRatesAndSuffixVariants(t *testing.T) {
 					t.Errorf("familyID(%q) = %q, want gemini-4-carbon", model, got)
 				}
 				r := tc.prices.forCall(call{Model: model})
-				if r.Input != 12 || r.Output != 60 || r.Read != 0.6 {
-					t.Errorf("forCall(%q) = %+v, want {Input:12 Output:60 Read:0.6}", model, r)
+				if r.Input != 10 || r.Output != 50 || r.Read != 0.5 {
+					t.Errorf("forCall(%q) = %+v, want {Input:10 Output:50 Read:0.5}", model, r)
 				}
 				var bill amount
 				part, priced := bill.addPart(call{
 					Model:  model,
 					tokens: tokens{Input: 1_000_000, Output: 100_000, Read: 1_000_000},
 				}, tc.prices)
-				// 1M*12/1e6 + 100k*60/1e6 + 1M*0.6/1e6 = 12 + 6 + 0.6 = $18.60
-				if !priced || bill.Unpriced != 0 || math.Abs(part.total()-18.60) > 1e-9 {
-					t.Errorf("addPart(%q) = (%+v, %v), want total=18.60", model, part, priced)
+				// 1M*10/1e6 + 100k*50/1e6 + 1M*0.5/1e6 = 10 + 5 + 0.5 = $15.50
+				if !priced || bill.Unpriced != 0 || math.Abs(part.total()-15.50) > 1e-9 {
+					t.Errorf("addPart(%q) = (%+v, %v), want total=15.50", model, part, priced)
 				}
 			}
 
@@ -1203,4 +1203,41 @@ func containsString(items []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func TestGemini4HeliumAndHydrogenStayAtListPriceBesideCarbon25x(t *testing.T) {
+	// v0.4.16 recalibrated only gemini-4-carbon (2.5x its $4/$20 original);
+	// Helium and Hydrogen stay one price class at $1.50/$7.50/$0.075.
+	var raw map[string]struct {
+		Input      float64 `json:"input"`
+		InputAudio float64 `json:"input_audio"`
+		Output     float64 `json:"output"`
+		CacheRead  float64 `json:"cache_read"`
+	}
+	if err := json.Unmarshal(bundledPrices, &raw); err != nil {
+		t.Fatalf("failed to unmarshal bundledPrices: %v", err)
+	}
+	for _, id := range []string{"gemini-4-helium", "gemini-helium", "gemini-4-hydrogen"} {
+		got, ok := raw[id]
+		if !ok || got.Input != 1.5 || got.InputAudio != 1.5 || got.Output != 7.5 || got.CacheRead != 0.075 {
+			t.Fatalf("bundled %s changed: ok=%v got=%+v want={1.5 1.5 7.5 0.075}", id, ok, got)
+		}
+	}
+	prices := loadPrices(t.TempDir())
+	for _, model := range []string{
+		"gemini-4-helium", "gemini-helium", "gemini-4-helium-high", "gemini-helium-tiered-high",
+		"gemini-4-helium-control", "gemini-pro-orchestrator-helium", "Orchestrator (Helium)",
+		"gemini-4-hydrogen", "gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen-baseline",
+		"gemini-flash-worker-agy", "Gemini Flash",
+	} {
+		r := prices.forCall(call{Model: model})
+		if r.Input != 1.5 || r.Output != 7.5 || r.Read != 0.075 {
+			t.Errorf("forCall(%q) = %+v, want {Input:1.5 Output:7.5 Read:0.075}", model, r)
+		}
+	}
+	carbon := prices.forCall(call{Model: "gemini-4-carbon-high"})
+	neon := prices.forCall(call{Model: "gemini-4-neon"})
+	if carbon.Input/neon.Input != 10.0/3 || carbon.Output/neon.Output != 50.0/15 {
+		t.Errorf("carbon:neon = %+v : %+v, want 10/3 on input and output", carbon, neon)
+	}
 }

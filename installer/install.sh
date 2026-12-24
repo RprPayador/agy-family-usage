@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-INSTALLER_VERSION="0.4.15"
-DEFAULT_VERSION="0.4.15"
+INSTALLER_VERSION="0.4.16"
+DEFAULT_VERSION="0.4.16"
 GITHUB_RELEASE_BASE="https://github.com/RprPayador/agy-family-usage/releases/download"
 
 INVITE="${AGY_USAGE_INVITE:-}"
