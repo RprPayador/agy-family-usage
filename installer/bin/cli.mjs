@@ -19,8 +19,8 @@ import { createInterface } from 'node:readline/promises';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-const INSTALLER_VERSION = '0.4.15';
-const DEFAULT_VERSION = '0.4.15';
+const INSTALLER_VERSION = '0.4.16';
+const DEFAULT_VERSION = '0.4.16';
 const DEFAULT_MIRROR_URL = (process.env.AGY_USAGE_MIRROR_URL || '').trim();
 const GITHUB_RELEASE_BASE =
   'https://github.com/RprPayador/agy-family-usage/releases/download';
@@ -30,6 +30,10 @@ const GITHUB_RELEASE_BASE =
 // nest per-platform digests under keys such as "windows-amd64", "darwin-arm64",
 // and "darwin-amd64".
 const KNOWN_RELEASES = Object.freeze({
+  '0.4.16': {
+    sha256: '3091ef53f4e2386f5189844b1e59eeef3d48b1960ad0c2f78e9b485622c15c59',
+    size: 4856832,
+  },
   '0.4.15': {
     sha256: '4cb8bbe4daf4dd319f19f5d36768fe487d302f4eca8be2391ce345f2910c6841',
     size: 4851941,
@@ -244,7 +248,7 @@ function parseArgs(argv) {
     throw new Error(`无效的 --source 值: ${opts.source}（仅支持 auto | github | mirror）`);
   }
   if (!/^\d+\.\d+\.\d+$/.test(opts.version)) {
-    throw new Error(`无效的版本号格式: ${opts.version}（应为如 0.4.15）`);
+    throw new Error(`无效的版本号格式: ${opts.version}（应为如 0.4.16）`);
   }
   opts.mirror = opts.mirror.trim().replace(/\/+$/, '');
   if (opts.source === 'mirror' && !opts.mirror) {

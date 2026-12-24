@@ -79,7 +79,7 @@ func TestDeleteSessionPreservesSpendExact680(t *testing.T) {
 	}
 	cacheQuota(t, dirs, now)
 
-	// Session A: exact $9.69 (gemini-4-carbon: 300k*12 + 100k*60 + 150k*0.6 / 1e6 = 3.60 + 6.00 + 0.09)
+	// Session A: exact $8.075 (gemini-4-carbon: 300k*10 + 100k*50 + 150k*0.5 / 1e6 = 3.00 + 5.00 + 0.075)
 	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
 	writeLog(t, cli, account, "resp-session-a-000001")
 	writeStep(t, cli, "session-a", "resp-session-a-000001", "gemini-4-carbon", now.Add(-15*time.Minute), tokens{Input: 300000, Output: 100000, Read: 150000})
@@ -89,8 +89,8 @@ func TestDeleteSessionPreservesSpendExact680(t *testing.T) {
 		t.Fatalf("first sync failed: %+v uploads=%d", st1, len(family.uploads))
 	}
 	usd1 := family.uploads[0].Windows[0].total()
-	if math.Abs(usd1-9.69) > 1e-9 {
-		t.Fatalf("first upload spend: got %.6f, want 9.690000", usd1)
+	if math.Abs(usd1-8.075) > 1e-9 {
+		t.Fatalf("first upload spend: got %.6f, want 8.075000", usd1)
 	}
 
 	// Delete Session A .db and .log completely from disk.
@@ -101,7 +101,7 @@ func TestDeleteSessionPreservesSpendExact680(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Add Session B: exact $10.71 (gemini-4-carbon: 380k*12 + 100k*60 + 250k*0.6 / 1e6 = 4.56 + 6.00 + 0.15)
+	// Add Session B: exact $8.925 (gemini-4-carbon: 380k*10 + 100k*50 + 250k*0.5 / 1e6 = 3.80 + 5.00 + 0.125)
 	writeLog(t, cli, account, "resp-session-b-000001")
 	writeStep(t, cli, "session-b", "resp-session-b-000001", "gemini-4-carbon", now.Add(-5*time.Minute), tokens{Input: 380000, Output: 100000, Read: 250000})
 
@@ -110,8 +110,8 @@ func TestDeleteSessionPreservesSpendExact680(t *testing.T) {
 		t.Fatalf("second sync after deleting session A failed: %+v uploads=%d", st2, len(family.uploads))
 	}
 	usd2 := family.uploads[1].Windows[0].total()
-	if math.Abs(usd2-20.40) > 1e-9 {
-		t.Fatalf("second upload spend after deleting Session A: got %.6f, want 20.400000 (lost %.6f)", usd2, 20.40-usd2)
+	if math.Abs(usd2-17.00) > 1e-9 {
+		t.Fatalf("second upload spend after deleting Session A: got %.6f, want 17.000000 (lost %.6f)", usd2, 17.00-usd2)
 	}
 
 	// Third sync must not double count either Session A (persisted) or Session B (live + persisted).
@@ -120,8 +120,8 @@ func TestDeleteSessionPreservesSpendExact680(t *testing.T) {
 		t.Fatalf("third sync failed: %+v uploads=%d", st3, len(family.uploads))
 	}
 	usd3 := family.uploads[2].Windows[0].total()
-	if math.Abs(usd3-20.40) > 1e-9 {
-		t.Fatalf("third upload double counted: got %.6f, want 20.400000", usd3)
+	if math.Abs(usd3-17.00) > 1e-9 {
+		t.Fatalf("third upload double counted: got %.6f, want 17.000000", usd3)
 	}
 
 	// Multi-step update on the same ResponseID overwrites cleanly with zero double counting.
@@ -130,10 +130,10 @@ func TestDeleteSessionPreservesSpendExact680(t *testing.T) {
 	if st4.State != "sent" || len(family.uploads) != 4 {
 		t.Fatalf("fourth sync failed: %+v uploads=%d", st4, len(family.uploads))
 	}
-	// +25,000 input tokens on gemini-4-carbon = +$0.30 => $20.70 total
+	// +25,000 input tokens on gemini-4-carbon = +$0.25 => $17.25 total
 	usd4 := family.uploads[3].Windows[0].total()
-	if math.Abs(usd4-20.70) > 1e-9 {
-		t.Fatalf("same ResponseID update double counted or missed update: got %.6f, want 20.700000", usd4)
+	if math.Abs(usd4-17.25) > 1e-9 {
+		t.Fatalf("same ResponseID update double counted or missed update: got %.6f, want 17.250000", usd4)
 	}
 
 	// Personal panel view also retains both deleted Session A and live Session B.
@@ -145,8 +145,8 @@ func TestDeleteSessionPreservesSpendExact680(t *testing.T) {
 	for _, b := range panel.Personal[0].Buckets {
 		personalUSD += b.USD
 	}
-	if math.Abs(personalUSD-20.70) > 1e-9 {
-		t.Fatalf("personal panel lost deleted session spend: got %.6f, want 20.700000", personalUSD)
+	if math.Abs(personalUSD-17.25) > 1e-9 {
+		t.Fatalf("personal panel lost deleted session spend: got %.6f, want 17.250000", personalUSD)
 	}
 }
 
@@ -200,8 +200,8 @@ func TestVerifiedCallsPersistedEvenWhenUploadOffline(t *testing.T) {
 	if st2.State != "sent" || len(family.uploads) != 1 {
 		t.Fatalf("recovery sync failed: %+v uploads=%d", st2, len(family.uploads))
 	}
-	if got := family.uploads[0].Windows[0].total(); math.Abs(got-20.40) > 1e-9 {
-		t.Fatalf("expected $20.40 after offline persist + delete: got %.6f", got)
+	if got := family.uploads[0].Windows[0].total(); math.Abs(got-17.00) > 1e-9 {
+		t.Fatalf("expected $17.00 after offline persist + delete: got %.6f", got)
 	}
 }
 
@@ -388,7 +388,7 @@ func TestViewOnlyReadOnlyPersonalScanPreservesDeletedSessionFromLedger(t *testin
 	if got.Local.State != "view-only" || len(family.uploads) != 0 {
 		t.Fatalf("unexpected view-only state/uploads: %+v uploads=%d", got.Local, len(family.uploads))
 	}
-	if len(got.Personal) != 1 || len(got.Personal[0].Buckets) != 1 || math.Abs(got.Personal[0].Buckets[0].USD-9.69) > 1e-9 {
+	if len(got.Personal) != 1 || len(got.Personal[0].Buckets) != 1 || math.Abs(got.Personal[0].Buckets[0].USD-8.075) > 1e-9 {
 		t.Fatalf("view-only personal scan lost deleted session from ledger: %+v", got.Personal)
 	}
 }
@@ -711,7 +711,7 @@ func TestMergeAndPersistVerifiedCallsWaitsForLockAndErrorsOnTimeout(t *testing.T
 	}
 }
 
-func TestUpgrade0415RecalculatesLegacyVerifiedCallsWithNewCarbonRates(t *testing.T) {
+func TestUpgrade0416RecalculatesLegacyVerifiedCallsWithNewCarbonRates(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	dirs := testPaths(t)
 	stubIdentity(t, account)
@@ -725,11 +725,12 @@ func TestUpgrade0415RecalculatesLegacyVerifiedCallsWithNewCarbonRates(t *testing
 		},
 	}
 
-	// Pre-seed a legacy verified-calls.json recorded before v0.4.15 containing
+	// Pre-seed a legacy verified-calls.json recorded before v0.4.16 (when
+	// gemini-4-carbon was $12/$60/$0.60) containing
 	// gemini-4-carbon, suffix variants, and an unchanged gemini-4-argon call.
-	// Carbon totals: input=1,000,000 ($12), output=200,000 ($12), cache_read=2,000,000 ($1.20) => $25.20
+	// Carbon totals: input=1,000,000 ($10), output=200,000 ($10), cache_read=2,000,000 ($1.00) => $21.00
 	// Argon totals:  input=500,000 ($2),   output=100,000 ($2),   cache_read=1,000,000 ($0.20) => $4.20
-	// Combined weekly total => $29.40
+	// Combined weekly total => $25.20 (was $29.40 at the v0.4.15 carbon price)
 	legacyCalls := map[string]call{
 		"resp-legacy-carbon-base": {
 			ID:     "resp-legacy-carbon-base",
@@ -802,11 +803,11 @@ func TestUpgrade0415RecalculatesLegacyVerifiedCallsWithNewCarbonRates(t *testing
 	}
 
 	const (
-		wantInput     = 14.00 // 12.00 carbon + 2.00 argon
-		wantOutput    = 14.00 // 12.00 carbon + 2.00 argon
-		wantCache     = 1.40  // 1.20 carbon + 0.20 argon
-		wantTotal     = 29.40
-		wantCarbonUSD = 25.20
+		wantInput     = 12.00 // 10.00 carbon + 2.00 argon
+		wantOutput    = 12.00 // 10.00 carbon + 2.00 argon
+		wantCache     = 1.20  // 1.00 carbon + 0.20 argon
+		wantTotal     = 25.20
+		wantCarbonUSD = 21.00
 		wantArgonUSD  = 4.20
 	)
 	for _, tc := range poolCases {
