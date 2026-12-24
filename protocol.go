@@ -540,7 +540,8 @@ func (member membership) installUpdate(ctx context.Context, engine familyupdate.
 	if !release.Trusted(engine.Client, engine.Version, engine.Key) {
 		return invalidStorage
 	}
-	response, err := member.raw(ctx, http.MethodGet, "/v1/update", member.Upload, nil, nil)
+	headers := map[string]string{hdrClientPlatform: familyupdate.PlatformID()}
+	response, err := member.raw(ctx, http.MethodGet, "/v1/update", member.Upload, nil, headers)
 	if err != nil {
 		return err
 	}
