@@ -12,6 +12,7 @@ import (
 
 const (
 	hdrClientVersion      = "X-Magpie-Client-Version"
+	hdrClientPlatform     = "X-Magpie-Client-Platform"
 	hdrClientHash         = "X-Magpie-Client-Hash"
 	hdrClientManifestHash = "X-Magpie-Client-Manifest-Hash"
 	hdrClientManifestSig  = "X-Magpie-Client-Manifest-Sig"
@@ -20,6 +21,7 @@ const (
 
 type integrityReport struct {
 	Version        string
+	Platform       string
 	BinaryHash     string
 	ManifestHash   string
 	ManifestSig    string
@@ -35,7 +37,7 @@ func currentIntegrity(dirs paths) integrityReport {
 	}
 	exePath, err := os.Executable()
 	if err != nil {
-		return integrityReport{Version: version, ManifestOK: false, ManifestIssues: []string{"executable"}}
+		return integrityReport{Version: version, Platform: familyupdate.PlatformID(), ManifestOK: false, ManifestIssues: []string{"executable"}}
 	}
 	return assessIntegrityAt(exePath, pluginRootDir(exePath), dirs.data, version, releasePublicKey)
 }
@@ -48,11 +50,16 @@ func pluginRootDir(exePath string) string {
 }
 
 func assessIntegrityAt(exePath, pluginRoot, dataDir, ver, pubKey string) integrityReport {
-	rep := integrityReport{Version: ver}
+	return assessIntegrityAtFor(exePath, pluginRoot, dataDir, ver, pubKey, familyupdate.PlatformID())
+}
+
+func assessIntegrityAtFor(exePath, pluginRoot, dataDir, ver, pubKey, platform string) integrityReport {
+	exeName := familyupdate.BinaryNameForPlatform(platform)
+	rep := integrityReport{Version: ver, Platform: platform}
 	selfHash, selfSize, err := familyupdate.FileDigest(exePath)
 	if err != nil {
 		rep.ManifestOK = false
-		rep.ManifestIssues = []string{"agy-usage.exe"}
+		rep.ManifestIssues = []string{exeName}
 		return rep
 	}
 	rep.BinaryHash = selfHash
@@ -72,7 +79,7 @@ func assessIntegrityAt(exePath, pluginRoot, dataDir, ver, pubKey string) integri
 	if dataDir != "" {
 		updatesDir := filepath.Clean(filepath.Join(dataDir, "plugin-updates"))
 		exeDir := filepath.Clean(filepath.Dir(exePath))
-		if strings.EqualFold(exeDir, updatesDir) {
+		if pathEqual(exeDir, updatesDir) {
 			raw, err := os.ReadFile(filepath.Join(updatesDir, clientKind+".json"))
 			if err == nil && len(raw) <= 4096 {
 				var rel familyupdate.Release
@@ -81,11 +88,11 @@ func assessIntegrityAt(exePath, pluginRoot, dataDir, ver, pubKey string) integri
 					rel.Version == ver &&
 					rel.Size == selfSize &&
 					strings.EqualFold(rel.SHA256, selfHash) &&
-					rel.Trusted(clientKind, "0.0.0", pubKey) {
+					rel.TrustedFor(platform, clientKind, "0.0.0", pubKey) {
 					// If pluginRoot was explicitly provided (0.4.6+ launcher), also verify
 					// the root manifest so tampered hooks.json/plugin.json are still caught.
-					if !strings.EqualFold(filepath.Clean(pluginRoot), updatesDir) {
-						if _, rootIssues := familyupdate.VerifyManifest(pluginRoot, clientKind, pubKey); len(rootIssues) > 0 {
+					if !pathEqual(filepath.Clean(pluginRoot), updatesDir) {
+						if _, rootIssues := familyupdate.VerifyManifestFor(pluginRoot, clientKind, platform, pubKey); len(rootIssues) > 0 {
 							rep.ManifestOK = false
 							rep.ManifestIssues = rootIssues
 							return rep
@@ -100,14 +107,14 @@ func assessIntegrityAt(exePath, pluginRoot, dataDir, ver, pubKey string) integri
 		}
 	}
 
-	// Case 2: Standard install where the running exe IS pluginRoot/agy-usage.exe.
-	manifest, issues := familyupdate.VerifyManifest(pluginRoot, clientKind, pubKey)
+	// Case 2: Standard install where the running exe IS pluginRoot/<exeName>.
+	manifest, issues := familyupdate.VerifyManifestFor(pluginRoot, clientKind, platform, pubKey)
 	if len(issues) > 0 {
 		rep.ManifestOK = false
 		rep.ManifestIssues = issues
 		return rep
 	}
-	if exeEntry, ok := manifest.Files["agy-usage.exe"]; ok &&
+	if exeEntry, ok := manifest.Files[exeName]; ok &&
 		strings.EqualFold(exeEntry.SHA256, selfHash) && exeEntry.Size == selfSize && manifest.Version == ver {
 		rep.ManifestHash = manifest.ManifestHash
 		rep.ManifestSig = manifest.Signature
@@ -116,7 +123,7 @@ func assessIntegrityAt(exePath, pluginRoot, dataDir, ver, pubKey string) integri
 	}
 
 	rep.ManifestOK = false
-	rep.ManifestIssues = []string{"agy-usage.exe"}
+	rep.ManifestIssues = []string{exeName}
 	return rep
 }
 
@@ -124,6 +131,9 @@ func (rep integrityReport) headers() map[string]string {
 	out := map[string]string{}
 	if rep.Version != "" {
 		out[hdrClientVersion] = rep.Version
+	}
+	if rep.Platform != "" {
+		out[hdrClientPlatform] = rep.Platform
 	}
 	if rep.BinaryHash != "" {
 		out[hdrClientHash] = rep.BinaryHash

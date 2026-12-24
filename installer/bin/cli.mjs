@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
 import {
   access,
+  chmod,
   cp,
   mkdir,
   mkdtemp,
@@ -25,6 +26,9 @@ const GITHUB_RELEASE_BASE =
   'https://github.com/RprPayador/agy-family-usage/releases/download';
 
 // Built-in pinned release digests for offline-safe SHA-256 verification.
+// Legacy versions (<= 0.4.15) are flat Windows x64 entries; newer releases may
+// nest per-platform digests under keys such as "windows-amd64", "darwin-arm64",
+// and "darwin-amd64".
 const KNOWN_RELEASES = Object.freeze({
   '0.4.15': {
     sha256: '4cb8bbe4daf4dd319f19f5d36768fe487d302f4eca8be2391ce345f2910c6841',
@@ -68,22 +72,75 @@ const KNOWN_RELEASES = Object.freeze({
   },
 });
 
+const SUPPORTED_TARGETS = Object.freeze({
+  'windows-amd64': {
+    id: 'windows-amd64',
+    nodePlatform: 'win32',
+    nodeArch: 'x64',
+    label: 'Windows x64',
+    binaryName: 'agy-usage.exe',
+    isWindows: true,
+    archiveName: (version) => `agy-usage-${version}.zip`,
+  },
+  'darwin-arm64': {
+    id: 'darwin-arm64',
+    nodePlatform: 'darwin',
+    nodeArch: 'arm64',
+    label: 'macOS Apple Silicon (arm64)',
+    binaryName: 'agy-usage',
+    isWindows: false,
+    archiveName: (version) => `agy-usage-${version}-darwin-arm64.zip`,
+  },
+  'darwin-amd64': {
+    id: 'darwin-amd64',
+    nodePlatform: 'darwin',
+    nodeArch: 'x64',
+    label: 'macOS Intel (amd64)',
+    binaryName: 'agy-usage',
+    isWindows: false,
+    archiveName: (version) => `agy-usage-${version}-darwin-amd64.zip`,
+  },
+});
+
+function resolveTarget(platformOverride = '', hostPlatform = process.platform, hostArch = process.arch) {
+  if (platformOverride) {
+    const normalized = platformOverride
+      .trim()
+      .toLowerCase()
+      .replace(/^win32-x64$/, 'windows-amd64')
+      .replace(/^darwin-x64$/, 'darwin-amd64')
+      .replace(/^darwin-x86_64$/, 'darwin-amd64');
+    return SUPPORTED_TARGETS[normalized] || null;
+  }
+  if (hostPlatform === 'win32' && hostArch === 'x64') {
+    return SUPPORTED_TARGETS['windows-amd64'];
+  }
+  if (hostPlatform === 'darwin' && hostArch === 'arm64') {
+    return SUPPORTED_TARGETS['darwin-arm64'];
+  }
+  if (hostPlatform === 'darwin' && hostArch === 'x64') {
+    return SUPPORTED_TARGETS['darwin-amd64'];
+  }
+  return null;
+}
+
 function printHelp() {
   console.log(`agy-usage-installer v${INSTALLER_VERSION}
-Windows x64 一键安装 Antigravity 家庭组用量插件 (agy-usage)
+Windows x64 / macOS (Apple Silicon & Intel) 一键安装 Antigravity 家庭组用量插件 (agy-usage)
 
 用法:
   npx agy-usage-installer [选项]
   node install.mjs [选项]
 
 选项:
-  --invite "<邀请串>"     安装完成后自动调用 agy-usage.exe join 加入家庭组
+  --invite "<邀请串>"     安装完成后自动调用 agy-usage join 加入家庭组
   --source <auto|github|mirror>
                           下载源策略，默认 auto（默认 GitHub Release；若配置了 --mirror 则优先镜像并自动回退 GitHub）
   --version <版本号>      指定插件版本，默认 ${DEFAULT_VERSION}
   --mirror <URL>          可选自定义镜像基地址（也可通过环境变量 AGY_USAGE_MIRROR_URL 指定）
-  --dir <目标目录>        解压目录，默认 %LOCALAPPDATA%\\agy-usage-plugin\\agy-usage
+  --dir <目标目录>        解压目录（Windows 默认 %LOCALAPPDATA%\\agy-usage-plugin\\agy-usage；macOS 默认 ~/Library/Application Support/agy-usage-plugin/agy-usage）
   --scope <范围>          加入时上报范围，默认 cli,desktop
+  --platform <目标平台>   仅用于 --dry-run 模拟测试：windows-amd64 | darwin-arm64 | darwin-amd64
   --no-history            加入时不回填最近 7 天历史记录（默认开启 7 天历史回填）
   --no-join               仅安装插件，不执行 join（也不交互询问邀请串）
   --dry-run               仅实测下载、SHA-256 校验与环境检测，不改动本机插件与授权
@@ -104,6 +161,7 @@ function parseArgs(argv) {
     mirror: DEFAULT_MIRROR_URL,
     dir: process.env.AGY_USAGE_DIR || '',
     scope: 'cli,desktop',
+    platform: process.env.AGY_USAGE_PLATFORM || '',
     history: true,
     noJoin: process.env.AGY_USAGE_NO_JOIN === '1',
     dryRun: process.env.AGY_USAGE_DRY_RUN === '1',
@@ -171,6 +229,9 @@ function parseArgs(argv) {
       case '--scope':
         opts.scope = takeVal().trim();
         break;
+      case '--platform':
+        opts.platform = takeVal().trim();
+        break;
       default:
         throw new Error(`未知参数: ${raw}（使用 --help 查看用法）`);
     }
@@ -189,17 +250,29 @@ function parseArgs(argv) {
   if (opts.source === 'mirror' && !opts.mirror) {
     throw new Error('使用 --source mirror 时必须同时指定 --mirror <URL> 或环境变量 AGY_USAGE_MIRROR_URL');
   }
+  if (opts.platform && !opts.dryRun) {
+    throw new Error('参数 --platform 仅允许在 --dry-run 预演模式下使用');
+  }
   return opts;
 }
 
-function defaultTargetDir() {
-  const localAppData =
-    process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-  return path.join(localAppData, 'agy-usage-plugin', 'agy-usage');
+function defaultTargetDir(target) {
+  if (target.isWindows) {
+    const localAppData =
+      process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    return path.win32.join(localAppData, 'agy-usage-plugin', 'agy-usage');
+  }
+  return path.posix.join(
+    os.homedir().replace(/\\/g, '/'),
+    'Library',
+    'Application Support',
+    'agy-usage-plugin',
+    'agy-usage'
+  );
 }
 
-function buildCandidates(version, source, mirrorBase) {
-  const filename = `agy-usage-${version}.zip`;
+function buildCandidates(version, source, mirrorBase, target) {
+  const filename = target.archiveName(version);
   const githubItem = {
     id: 'github',
     label: 'GitHub Release',
@@ -244,16 +317,28 @@ function parseChecksumText(content, filename) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
     const match = trimmed.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
-    if (match && path.basename(match[2].trim()) === filename) {
+    if (match && path.posix.basename(match[2].trim().replace(/\\/g, '/')) === filename) {
       return match[1].toLowerCase();
     }
   }
   return '';
 }
 
-async function resolveExpectedSha256(version, filename, candidate) {
-  const pinned = KNOWN_RELEASES[version];
-  if (pinned && /^[a-fA-F0-9]{64}$/.test(pinned.sha256)) {
+function lookupPinnedRelease(version, target) {
+  const entry = KNOWN_RELEASES[version];
+  if (!entry) return null;
+  if (entry[target.id] && /^[a-fA-F0-9]{64}$/.test(entry[target.id].sha256)) {
+    return entry[target.id];
+  }
+  if (target.id === 'windows-amd64' && /^[a-fA-F0-9]{64}$/.test(entry.sha256 || '')) {
+    return { sha256: entry.sha256.toLowerCase(), size: entry.size || null };
+  }
+  return null;
+}
+
+async function resolveExpectedSha256(version, filename, candidate, target) {
+  const pinned = lookupPinnedRelease(version, target);
+  if (pinned) {
     return { sha256: pinned.sha256, size: pinned.size || null, from: 'built-in' };
   }
   try {
@@ -266,7 +351,7 @@ async function resolveExpectedSha256(version, filename, candidate) {
     // Fall through to strict refusal below.
   }
   throw new Error(
-    `未找到版本 ${version} 的受信任 SHA-256 校验值（已拒绝安装未校验包）`
+    `未找到版本 ${version} (${target.id}) 的受信任 SHA-256 校验值（已拒绝安装未校验包）`
   );
 }
 
@@ -319,61 +404,112 @@ async function fileExists(filePath) {
   }
 }
 
-async function findAgyExe() {
-  const localAppData =
-    process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-  const candidates = [
-    path.join(localAppData, 'agy', 'bin', 'agy.exe'),
-    path.join(os.homedir(), '.local', 'bin', 'agy.exe'),
+function getAgyCandidates(target) {
+  const home = os.homedir();
+  if (target.isWindows) {
+    const localAppData =
+      process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    return [
+      path.join(localAppData, 'agy', 'bin', 'agy.exe'),
+      path.join(home, '.local', 'bin', 'agy.exe'),
+    ];
+  }
+  return [
+    path.join(home, '.local', 'bin', 'agy'),
+    '/opt/homebrew/bin/agy',
+    '/usr/local/bin/agy',
+    '/Applications/Antigravity.app/Contents/MacOS/agy',
+    '/Applications/Antigravity.app/Contents/Resources/app/bin/agy',
+    '/Applications/Antigravity - Insiders.app/Contents/MacOS/agy',
+    '/Applications/Antigravity - Insiders.app/Contents/Resources/app/bin/agy',
+    path.join(home, 'Applications', 'Antigravity.app', 'Contents', 'MacOS', 'agy'),
+    path.join(home, 'Applications', 'Antigravity.app', 'Contents', 'Resources', 'app', 'bin', 'agy'),
   ];
+}
 
-  for (const candidate of candidates) {
+async function findAgyExe(target) {
+  for (const candidate of getAgyCandidates(target)) {
     if (await fileExists(candidate)) {
       return candidate;
     }
   }
 
-  const where = spawnSync('where.exe', ['agy'], {
-    encoding: 'utf8',
-    windowsHide: true,
-  });
-  if (where.status === 0 && where.stdout) {
-    const first = where.stdout
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .find(Boolean);
-    if (first && (await fileExists(first))) {
-      return first;
+  if (target.isWindows && process.platform === 'win32') {
+    const where = spawnSync('where.exe', ['agy'], {
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    if (where.status === 0 && where.stdout) {
+      const first = where.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .find(Boolean);
+      if (first && (await fileExists(first))) {
+        return first;
+      }
+    }
+  } else if (!target.isWindows && process.platform !== 'win32') {
+    const which = spawnSync('which', ['agy'], { encoding: 'utf8' });
+    if (which.status === 0 && which.stdout) {
+      const first = which.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .find(Boolean);
+      if (first && (await fileExists(first))) {
+        return first;
+      }
     }
   }
   return null;
 }
 
-async function extractZipToDir(zipPath, targetDir) {
+function clearMacQuarantine(dirPath) {
+  if (process.platform !== 'darwin') return;
+  spawnSync('xattr', ['-dr', 'com.apple.quarantine', dirPath], {
+    encoding: 'utf8',
+  });
+}
+
+async function extractZipToDir(zipPath, targetDir, target) {
   const stagingRoot = await mkdtemp(path.join(os.tmpdir(), 'agy-usage-stage-'));
   try {
-    const psScript = [
-      '$ErrorActionPreference = "Stop"',
-      'Add-Type -AssemblyName System.IO.Compression.FileSystem',
-      '[System.IO.Compression.ZipFile]::ExtractToDirectory($env:AGY_ZIP_SRC, $env:AGY_ZIP_DST)',
-    ].join('; ');
+    if (process.platform === 'win32') {
+      const psScript = [
+        '$ErrorActionPreference = "Stop"',
+        'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+        '[System.IO.Compression.ZipFile]::ExtractToDirectory($env:AGY_ZIP_SRC, $env:AGY_ZIP_DST)',
+      ].join('; ');
 
-    const res = spawnSync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', psScript],
-      {
-        encoding: 'utf8',
-        windowsHide: true,
-        env: {
-          ...process.env,
-          AGY_ZIP_SRC: zipPath,
-          AGY_ZIP_DST: stagingRoot,
-        },
+      const res = spawnSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        {
+          encoding: 'utf8',
+          windowsHide: true,
+          env: {
+            ...process.env,
+            AGY_ZIP_SRC: zipPath,
+            AGY_ZIP_DST: stagingRoot,
+          },
+        }
+      );
+      if (res.status !== 0) {
+        const detail = (res.stderr || res.stdout || '').trim();
+        throw new Error(`解压 zip 失败: ${detail || `exit ${res.status}`}`);
       }
-    );
-    if (res.status !== 0) {
-      const detail = (res.stderr || res.stdout || '').trim();
-      throw new Error(`解压 zip 失败: ${detail || `exit ${res.status}`}`);
+    } else {
+      let res = spawnSync('unzip', ['-q', '-o', zipPath, '-d', stagingRoot], {
+        encoding: 'utf8',
+      });
+      if (res.error || res.status !== 0) {
+        res = spawnSync('ditto', ['-x', '-k', zipPath, stagingRoot], {
+          encoding: 'utf8',
+        });
+      }
+      if (res.status !== 0) {
+        const detail = (res.stderr || res.stdout || res.error?.message || '').trim();
+        throw new Error(`解压 zip 失败: ${detail || `exit ${res.status}`}`);
+      }
     }
 
     let payloadDir = stagingRoot;
@@ -392,15 +528,20 @@ async function extractZipToDir(zipPath, targetDir) {
     if (
       !(await fileExists(path.join(payloadDir, 'plugin.json'))) ||
       !(await fileExists(path.join(payloadDir, 'manifest.json'))) ||
-      !(await fileExists(path.join(payloadDir, 'agy-usage.exe')))
+      !(await fileExists(path.join(payloadDir, target.binaryName)))
     ) {
-      throw new Error('压缩包内容不完整，缺少 plugin.json、manifest.json 或 agy-usage.exe');
+      throw new Error(`压缩包内容不完整，缺少 plugin.json、manifest.json 或 ${target.binaryName}`);
     }
 
     await mkdir(path.dirname(targetDir), { recursive: true });
     await rm(targetDir, { recursive: true, force: true });
     await mkdir(targetDir, { recursive: true });
     await cp(payloadDir, targetDir, { recursive: true, force: true });
+
+    if (!target.isWindows) {
+      await chmod(path.join(targetDir, target.binaryName), 0o755);
+      clearMacQuarantine(targetDir);
+    }
   } finally {
     await rm(stagingRoot, { recursive: true, force: true });
   }
@@ -413,9 +554,13 @@ function runCommand(exe, args) {
   });
 }
 
-function installIntoAgy(agyExe, targetDir) {
+function installIntoAgy(agyExe, targetDir, target) {
   let res = runCommand(agyExe, ['plugin', 'install', targetDir]);
   if (res.status === 0) {
+    if (!target.isWindows) {
+      const pluginDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-usage');
+      clearMacQuarantine(pluginDir);
+    }
     return { ok: true, output: (res.stdout || '').trim() };
   }
 
@@ -425,6 +570,10 @@ function installIntoAgy(agyExe, targetDir) {
   res = runCommand(agyExe, ['plugin', 'install', targetDir]);
   if (res.status === 0) {
     runCommand(agyExe, ['plugin', 'enable', 'agy-usage']);
+    if (!target.isWindows) {
+      const pluginDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-usage');
+      clearMacQuarantine(pluginDir);
+    }
     return { ok: true, output: (res.stdout || '').trim() };
   }
 
@@ -441,7 +590,7 @@ function describeJoinState(state) {
     offline: '已加入家庭组，当前网络暂不可达，已进入离线队列自动重试',
     evidence: '已加入家庭组（暂无新的可核验调用，正常使用 AGY 后将自动上报）',
     quota: '已加入家庭组（暂未读到周配额，请确认 agy login 状态正常）',
-    'quota:no_exe': '已加入家庭组（未找到 agy.exe，请确认已安装 Antigravity CLI）',
+    'quota:no_exe': '已加入家庭组（未找到 agy / agy.exe，请确认已安装 Antigravity CLI）',
     'quota:timeout': '已加入家庭组（读取本机周配额超时，请检查代理/TUN 或 HTTP_PROXY/HTTPS_PROXY 设置）',
     'quota:exec_err': '已加入家庭组（执行 agy usage 失败，请检查代理/TUN 及 agy login 状态）',
     'quota:parse_err': '已加入家庭组（本机 agy usage 返回格式异常，请检查 CLI 版本与登录状态）',
@@ -474,7 +623,7 @@ async function promptInviteIfInteractive() {
   }
 }
 
-async function runJoinFlow(targetDir, opts) {
+async function runJoinFlow(targetDir, opts, target) {
   let invite = opts.invite;
   if (!invite) {
     invite = await promptInviteIfInteractive();
@@ -501,11 +650,15 @@ async function runJoinFlow(targetDir, opts) {
     'config',
     'plugins',
     'agy-usage',
-    'agy-usage.exe'
+    target.binaryName
   );
   const joinExe = (await fileExists(installedExe))
     ? installedExe
-    : path.join(targetDir, 'agy-usage.exe');
+    : path.join(targetDir, target.binaryName);
+
+  if (!target.isWindows) {
+    await chmod(joinExe, 0o755).catch(() => {});
+  }
 
   const joinArgs = ['join', '--invite', invite, '--scope', opts.scope];
   if (!opts.history) {
@@ -563,19 +716,24 @@ async function main() {
     return;
   }
 
-  if (process.platform !== 'win32' || process.arch !== 'x64') {
+  const target = resolveTarget(opts.platform);
+  if (!target) {
     console.error(
-      `[不支持的平台] agy-usage 插件目前仅支持 Windows x64（当前环境: ${process.platform}/${process.arch}）。`
+      `[不支持的平台] agy-usage 插件目前支持 Windows x64、macOS arm64 与 macOS amd64（当前/指定环境: ${opts.platform || `${process.platform}/${process.arch}`}）。`
     );
     process.exitCode = 1;
     return;
   }
 
-  const targetDir = path.resolve(opts.dir || defaultTargetDir());
-  const filename = `agy-usage-${opts.version}.zip`;
-  const candidates = buildCandidates(opts.version, opts.source, opts.mirror);
+  const targetDir = opts.dir
+    ? (target.isWindows === (process.platform === 'win32') ? path.resolve(opts.dir) : opts.dir)
+    : defaultTargetDir(target);
+  const filename = target.archiveName(opts.version);
+  const candidates = buildCandidates(opts.version, opts.source, opts.mirror, target);
 
-  console.log(`=== agy-usage ${opts.version} 安装程序${opts.dryRun ? ' [DRY-RUN 预演模式]' : ''} ===`);
+  console.log(`=== agy-usage ${opts.version} (${target.id}) 安装程序${opts.dryRun ? ' [DRY-RUN 预演模式]' : ''} ===`);
+  console.log(`目标平台:     ${target.label}`);
+  console.log(`安装包名:     ${filename}`);
   console.log(`目标解压目录: ${targetDir}`);
   console.log(`下载源策略:   ${opts.source}`);
 
@@ -590,7 +748,7 @@ async function main() {
       const candidate = candidates[idx];
       console.log(`\n[${idx + 1}/${candidates.length}] 尝试从${candidate.label}下载: ${candidate.zipUrl}`);
       try {
-        const expected = await resolveExpectedSha256(opts.version, filename, candidate);
+        const expected = await resolveExpectedSha256(opts.version, filename, candidate, target);
         const dl = await downloadFileWithSha256(candidate.zipUrl, zipPath);
         const fileInfo = await stat(zipPath);
 
@@ -630,23 +788,31 @@ async function main() {
       return;
     }
 
-    const agyExe = await findAgyExe();
+    const simulatedCrossOs = Boolean(opts.platform) && target.nodePlatform !== process.platform;
+    const agyExe = simulatedCrossOs ? null : await findAgyExe(target);
     if (opts.dryRun) {
       console.log('\n[DRY-RUN] 预演摘要（未对本机插件目录、AGY 配置或授权做任何写入）：');
+      console.log(`  - 目标平台:     ${target.id} (${target.label})`);
+      console.log(`  - 二进制文件名: ${target.binaryName}`);
       console.log(`  - 下载源:       ${verified.candidate.label} (${verified.candidate.zipUrl})`);
       console.log(`  - SHA-256 校验: 通过 (${verified.dl.sha256})`);
       console.log(`  - 计划解压到:   ${targetDir}`);
-      console.log(
-        `  - agy.exe 检测: ${agyExe ? `已找到 (${agyExe})` : '未检测到 agy.exe'}`
-      );
-      if (agyExe) {
-        console.log(`  - 计划执行安装: "${agyExe}" plugin install "${targetDir}"`);
+      if (simulatedCrossOs) {
+        console.log('  - agy 检测:     跨平台模拟预演（跳过宿主机 agy 探测）');
+        console.log(`  - 计划执行安装: agy plugin install "${targetDir}"`);
+      } else {
+        console.log(
+          `  - agy 检测:     ${agyExe ? `已找到 (${agyExe})` : `未检测到 ${target.isWindows ? 'agy.exe' : 'agy'}`}`
+        );
+        if (agyExe) {
+          console.log(`  - 计划执行安装: "${agyExe}" plugin install "${targetDir}"`);
+        }
       }
       if (opts.noJoin) {
         console.log('  - 加入家庭组:   跳过 (--no-join)');
       } else if (opts.invite) {
         console.log(
-          `  - 加入家庭组:   将执行 agy-usage.exe join --invite <已隐藏> --scope ${opts.scope}${opts.history ? '' : ' --history=false'}`
+          `  - 加入家庭组:   将执行 ${target.binaryName} join --invite <已隐藏> --scope ${opts.scope}${opts.history ? '' : ' --history=false'}`
         );
       } else {
         console.log('  - 加入家庭组:   安装后将交互询问邀请串（直接回车跳过）');
@@ -656,18 +822,20 @@ async function main() {
     }
 
     console.log(`\n正在解压到 ${targetDir} ...`);
-    await extractZipToDir(zipPath, targetDir);
+    await extractZipToDir(zipPath, targetDir, target);
     console.log('[完成] 插件文件已解压。');
 
     if (!agyExe) {
-      console.warn('\n[提示] 未自动检测到 agy.exe（已查找 %LOCALAPPDATA%\\agy\\bin\\agy.exe 与 PATH）。');
+      console.warn(
+        `\n[提示] 未自动检测到 ${target.isWindows ? 'agy.exe' : 'agy'}（已查找标准安装目录与 PATH）。`
+      );
       console.warn(`请先安装 Antigravity CLI，然后手动执行:\n  agy plugin install "${targetDir}"`);
       process.exitCode = 1;
       return;
     }
 
     console.log(`\n正在注册插件到 Antigravity (${agyExe}) ...`);
-    const installRes = installIntoAgy(agyExe, targetDir);
+    const installRes = installIntoAgy(agyExe, targetDir, target);
     if (!installRes.ok) {
       console.error(`[安装失败] agy plugin install 执行失败: ${installRes.error}`);
       console.error(
@@ -688,7 +856,7 @@ async function main() {
       return;
     }
 
-    const joined = await runJoinFlow(targetDir, opts);
+    const joined = await runJoinFlow(targetDir, opts, target);
     if (!joined) {
       process.exitCode = 1;
       return;

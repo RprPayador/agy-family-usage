@@ -1,89 +1,20 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
-	"time"
 	"unsafe"
 
-	familyupdate "github.com/RprPayador/agy-family-usage/internal/update"
 	"golang.org/x/sys/windows"
 )
 
-func (dirs paths) enabled() bool {
-	configDir := filepath.Join(dirs.home, ".gemini", "config")
-	var manifest struct {
-		Name     string
-		Disabled bool
-	}
-	if !readJSON(filepath.Join(configDir, "plugins", "agy-usage", "plugin.json"), 32<<10, &manifest) ||
-		manifest.Name != "agy-usage" || manifest.Disabled {
-		return false
-	}
-	var config struct {
-		Plugins map[string]struct{ Enabled *bool }
-	}
-	configPath := filepath.Join(configDir, "config.json")
-	if !readJSON(configPath, 512<<10, &config) {
-		_, err := os.Stat(configPath)
-		return os.IsNotExist(err)
-	}
-	enabled := config.Plugins["agy-usage"].Enabled
-	return enabled == nil || *enabled
-}
-
-func (dirs paths) startWatch() {
-	var member membership
-	if dirs.load(authorizationFile, &member) != nil || !dirs.enabled() {
+func writeWatchPID(handle lockHandle, text string) {
+	if len(text) == 0 {
 		return
 	}
-	unlock, err := dirs.tryLockNamed(watchLockFile)
-	if err == nil {
-		unlock()
-		spawnWatch()
-	}
-}
-
-func (dirs paths) watch() {
-	unlock, err := dirs.tryLockNamed(watchLockFile)
-	if err != nil {
-		return
-	}
-	restart := false
-	defer func() {
-		unlock()
-		if restart {
-			spawnWatch()
-		}
-	}()
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
-	var lastActive = time.Now()
-	for {
-		now := time.Now()
-		if _, err := os.Stat(filepath.Join(dirs.data, authorizationFile)); err != nil || !dirs.enabled() {
-			return
-		}
-		active := agyRunning()
-		if active {
-			lastActive = now
-		}
-		if dirs.due(now) {
-			status := dirs.syncRun(false)
-			if familyupdate.Newer(status.Update, version) {
-				restart = true
-				return
-			}
-			if !active && status.State != "offline" && status.State != "busy" && now.Sub(lastActive) >= 15*time.Second {
-				return
-			}
-		}
-		if !active && now.Sub(lastActive) > time.Hour+time.Minute {
-			return
-		}
-		<-ticker.C
-	}
+	var written uint32
+	data := []byte(text)
+	_ = windows.SetEndOfFile(handle)
+	_ = windows.WriteFile(handle, data, &written, nil)
 }
 
 func agyRunning() bool {

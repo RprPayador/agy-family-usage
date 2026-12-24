@@ -211,14 +211,24 @@ func (dirs paths) cliDirs() []string {
 	gemini := filepath.Join(dirs.home, ".gemini")
 	all := []string{filepath.Join(gemini, "antigravity-cli"), filepath.Join(gemini, "antigravity-acp")}
 	addUnique := func(slot string) {
-		if !slices.ContainsFunc(all, func(other string) bool { return strings.EqualFold(slot, other) }) {
+		if !slices.ContainsFunc(all, func(other string) bool { return pathEqual(slot, other) }) {
 			all = append(all, slot)
 		}
 	}
 	roots := []string{filepath.Join(gemini, "sessions")}
-	for _, base := range []string{filepath.Join(dirs.roaming, "orca"), filepath.Join(dirs.roaming, "orca-dev"), os.Getenv("ORCA_USER_DATA_PATH"), os.Getenv("ORCA_DEV_USER_DATA_PATH")} {
+	for _, base := range []string{
+		filepath.Join(dirs.roaming, "orca"),
+		filepath.Join(dirs.roaming, "orca-dev"),
+		filepath.Join(dirs.home, ".orca"),
+		filepath.Join(dirs.home, ".orca-dev"),
+		os.Getenv("ORCA_USER_DATA_PATH"),
+		os.Getenv("ORCA_DEV_USER_DATA_PATH"),
+	} {
 		if localPath(base) {
-			roots = append(roots, filepath.Join(base, "agy-sessions"))
+			candidate := filepath.Join(base, "agy-sessions")
+			if !slices.ContainsFunc(roots, func(other string) bool { return pathEqual(candidate, other) }) {
+				roots = append(roots, candidate)
+			}
 		}
 	}
 	for index, root := range roots {
@@ -411,7 +421,11 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 			return nil
 		}
 	}
-	dsn := url.URL{Scheme: "file", Path: "/" + filepath.ToSlash(path), RawQuery: flags + "&_pragma=query_only(1)&_pragma=trusted_schema(0)"}
+	dsnPath := filepath.ToSlash(path)
+	if !strings.HasPrefix(dsnPath, "/") {
+		dsnPath = "/" + dsnPath
+	}
+	dsn := url.URL{Scheme: "file", Path: dsnPath, RawQuery: flags + "&_pragma=query_only(1)&_pragma=trusted_schema(0)"}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil

@@ -1053,11 +1053,14 @@ function track(width) {
   return line;
 }
 
+const isMac = /mac/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "");
 const messages = {
   off: "尚未加入家庭。", waiting: "已授权，等待首次同步。",
   offline: "家庭服务暂时无法连接。", evidence: "本机暂时没有符合授权和周周期的可核验调用。",
   quota: "目前没有可核验的共享周额度读数。",
-  "quota:no_exe": "未找到 agy.exe，无法读取本机周额度。请确认已安装 Antigravity CLI（%LOCALAPPDATA%\\agy\\bin\\agy.exe 或 %USERPROFILE%\\.local\\bin\\agy.exe）后刷新重试。",
+  "quota:no_exe": isMac
+    ? "未找到 agy，无法读取本机周额度。请确认已安装 Antigravity CLI（~/.local/bin/agy、/opt/homebrew/bin/agy 或 /usr/local/bin/agy）后刷新重试。"
+    : "未找到 agy.exe，无法读取本机周额度。请确认已安装 Antigravity CLI（%LOCALAPPDATA%\\agy\\bin\\agy.exe 或 %USERPROFILE%\\.local\\bin\\agy.exe）后刷新重试。",
   "quota:timeout": "读取本机周额度超时（agy usage 无响应）。请检查网络代理 / TUN 模式或 HTTP_PROXY / HTTPS_PROXY 环境变量后点击同步重试。",
   "quota:exec_err": "执行 agy usage 失败。请检查网络代理 / TUN 是否连通并确认已执行 agy login 登录，然后点击同步重试。",
   "quota:parse_err": "本机 agy usage 返回结果无法解析或状态异常。请确认 Antigravity CLI 状态正常并重新登录后重试。",

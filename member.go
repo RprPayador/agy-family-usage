@@ -5,13 +5,9 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
-
-	"golang.org/x/sys/windows"
 )
 
 const (
@@ -427,19 +423,6 @@ func (dirs paths) due(now time.Time) bool {
 	return saved.Version != version || saved.Next <= now.UnixMilli()
 }
 
-func spawnWatch() {
-	exe, err := os.Executable()
-	if err != nil {
-		return
-	}
-	cmd := exec.Command(exe, "watch")
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	if cmd.Start() == nil {
-		_ = cmd.Process.Release()
-	}
-}
-
 type quotaCache struct {
 	At      int64  `json:"at"`
 	Raw     string `json:"raw"`
@@ -549,8 +532,10 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 }
 
 var usageEnvAllowlist = []string{
-	"SystemRoot", "WINDIR", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA",
-	"USERPROFILE", "HOME", "PATH", "PROGRAMDATA", "LANG", "COMSPEC",
+	"SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "APPDATA", "LOCALAPPDATA",
+	"USERPROFILE", "HOME", "USER", "LOGNAME", "PATH", "PROGRAMDATA", "LANG", "COMSPEC",
+	"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+	"SSL_CERT_FILE", "SSL_CERT_DIR",
 	"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
 	"http_proxy", "https_proxy", "all_proxy", "no_proxy",
 }
@@ -577,56 +562,9 @@ func usageEnv(environ []string) []string {
 	return env
 }
 
-func (dirs paths) findAgyExe() string {
-	isRegular := func(path string) bool {
-		info, err := os.Stat(path)
-		return err == nil && info.Mode().IsRegular()
-	}
-	if dirs.local != "" {
-		if exe := filepath.Join(dirs.local, "agy", "bin", "agy.exe"); isRegular(exe) {
-			return exe
-		}
-	}
-	if found, err := exec.LookPath("agy.exe"); err == nil && isRegular(found) {
-		return found
-	}
-	if dirs.home != "" {
-		if exe := filepath.Join(dirs.home, ".local", "bin", "agy.exe"); isRegular(exe) {
-			return exe
-		}
-	}
-	return ""
-}
-
 func (dirs paths) runUsage(ctx context.Context) []byte {
 	raw, _ := dirs.runUsageWithErr(ctx)
 	return raw
-}
-
-func (dirs paths) runUsageWithErr(ctx context.Context) ([]byte, error) {
-	exe := dirs.findAgyExe()
-	if exe == "" {
-		return nil, quotaNoExe
-	}
-	if os.MkdirAll(dirs.data, 0700) != nil {
-		return nil, quotaExecErr
-	}
-	run, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(run, exe, "usage", "--output-format", "json")
-	cmd.Dir = dirs.data
-	cmd.Env = usageEnv(os.Environ())
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	var output bytes.Buffer
-	cmd.Stdout = &limitedWriter{buffer: &output, limit: 1 << 20}
-	cmd.WaitDelay = time.Second
-	if err := cmd.Run(); err != nil {
-		if errors.Is(run.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, quotaTimeout
-		}
-		return nil, quotaExecErr
-	}
-	return output.Bytes(), nil
 }
 
 type limitedWriter struct {

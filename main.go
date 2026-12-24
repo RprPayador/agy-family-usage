@@ -103,7 +103,7 @@ func runHook(dirs paths) {
 		appDir := appDataDir(payload.TranscriptPath, dirs.home)
 		var desktopRoot string
 		for _, src := range dirs.desktopSources() {
-			if strings.EqualFold(appDir, src.dir) {
+			if pathEqual(appDir, src.dir) {
 				desktopRoot = src.root
 				break
 			}
