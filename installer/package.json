@@ -1,7 +1,7 @@
 {
   "name": "agy-usage-installer",
-  "version": "0.4.14",
-  "description": "One-command Windows installer for the official signed agy-usage Antigravity family usage plugin with GitHub Releases default and SHA-256 verification.",
+  "version": "0.4.16",
+  "description": "One-command Windows x64 and macOS (Apple Silicon & Intel) installer for the official signed agy-usage Antigravity family usage plugin with GitHub Releases default and SHA-256 verification.",
   "type": "module",
   "license": "MIT",
   "bin": {
@@ -10,16 +10,19 @@
   "files": [
     "bin/cli.mjs",
     "install.ps1",
+    "install.sh",
     "README.md"
   ],
   "engines": {
     "node": ">=18.0.0"
   },
   "os": [
-    "win32"
+    "win32",
+    "darwin"
   ],
   "cpu": [
-    "x64"
+    "x64",
+    "arm64"
   ],
   "keywords": [
     "antigravity",

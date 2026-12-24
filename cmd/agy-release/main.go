@@ -43,12 +43,16 @@ func run(args []string) error {
 		}
 		return err
 	}
-	if len(args) == 6 && args[0] == "manifest" {
+	if (len(args) == 6 || len(args) == 7) && args[0] == "manifest" {
 		key, err := loadKey(args[1])
 		if err != nil {
 			return err
 		}
-		manifest, err := familyupdate.SignManifest(args[4], args[2], args[3], key)
+		platform := familyupdate.DefaultPlatform
+		if len(args) == 7 {
+			platform = args[6]
+		}
+		manifest, err := familyupdate.SignManifestFor(args[4], args[2], args[3], platform, key)
 		if err != nil {
 			return err
 		}
@@ -58,19 +62,23 @@ func run(args []string) error {
 		}
 		return os.WriteFile(args[5], append(raw, '\n'), 0644)
 	}
-	if len(args) != 6 || args[0] != "sign" {
-		return errors.New("usage: agy-release init|public <key-file> | sign <key-file> <client> <version> <exe> <descriptor> | manifest <key-file> <client> <version> <plugin-dir> <manifest.json>")
+	if (len(args) != 6 && len(args) != 7) || args[0] != "sign" {
+		return errors.New("usage: agy-release init|public <key-file> | sign <key-file> <client> <version> <exe> <descriptor> [platform] | manifest <key-file> <client> <version> <plugin-dir> <manifest.json> [platform]")
 	}
 	key, err := loadKey(args[1])
 	if err != nil {
 		return err
+	}
+	platform := familyupdate.DefaultPlatform
+	if len(args) == 7 {
+		platform = args[6]
 	}
 	binary, err := os.Open(args[4])
 	if err != nil {
 		return err
 	}
 	defer binary.Close()
-	release, err := familyupdate.Describe(args[2], args[3], binary, key)
+	release, err := familyupdate.DescribeFor(platform, args[2], args[3], binary, key)
 	if err != nil {
 		return err
 	}

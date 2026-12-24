@@ -2,11 +2,8 @@ package main
 
 import (
 	"bytes"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,12 +12,14 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-type paths struct {
-	home, roaming, local, data, cache, config string
-}
+type lockHandle = windows.Handle
 
 func localPath(path string) bool {
 	return filepath.IsAbs(path) && len(filepath.VolumeName(path)) == 2
+}
+
+func pathEqual(a, b string) bool {
+	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
 }
 
 func layout() (paths, error) {
@@ -43,55 +42,6 @@ func layout() (paths, error) {
 		config = filepath.Join(custom, "magpie")
 	}
 	return paths{home: home, roaming: roaming, local: local, data: data, cache: cache, config: config}, nil
-}
-
-func readFile(path string, limit int64) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > limit {
-		return nil, invalidStorage
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil || int64(len(data)) != info.Size() {
-		return nil, invalidStorage
-	}
-	return data, nil
-}
-
-func readJSON(path string, limit int64, value any) bool {
-	data, err := readFile(path, limit)
-	return err == nil && json.Unmarshal(data, value) == nil
-}
-
-func writeAtomic(path string, data []byte) error {
-	temp, err := os.CreateTemp(filepath.Dir(path), ".agy-usage-*")
-	if err != nil {
-		return invalidStorage
-	}
-	defer os.Remove(temp.Name())
-	_, err = temp.Write(data)
-	if err == nil {
-		err = temp.Sync()
-	}
-	if temp.Close() != nil || err != nil || os.Rename(temp.Name(), path) != nil {
-		return invalidStorage
-	}
-	return nil
-}
-
-func writeJSON(path string, value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return invalidStorage
-	}
-	return writeAtomic(path, data)
 }
 
 func protect(data []byte, encrypt bool) ([]byte, error) {
@@ -143,59 +93,16 @@ func (dirs paths) load(name string, value any) error {
 	return nil
 }
 
-func parseLogin(raw []byte) string {
-	var login struct {
-		Email   string `json:"id_token_email"`
-		ID      string `json:"id_token"`
-		Method  string `json:"auth_method"`
-		Project string `json:"quota_project"`
-		Token   struct {
-			Refresh string `json:"refresh_token"`
-		} `json:"token"`
-	}
-	if bytes.HasPrefix(raw, []byte("go-keyring-base64:")) {
-		raw, _ = base64.StdEncoding.DecodeString(string(raw[len("go-keyring-base64:"):]))
-	} else if bytes.HasPrefix(raw, []byte("go-keyring-encoded:")) {
-		raw, _ = hex.DecodeString(string(raw[len("go-keyring-encoded:"):]))
-	}
-	if json.Unmarshal(raw, &login) != nil || strings.TrimSpace(login.Token.Refresh) == "" || login.Method != "" && login.Method != "consumer" || login.Project != "" {
-		return ""
-	}
-	email := normalize(login.Email)
-	if login.ID != "" {
-		parts := strings.Split(login.ID, ".")
-		if len(parts) != 3 {
-			return ""
-		}
-		claims, err := base64.RawURLEncoding.DecodeString(parts[1])
-		var account struct{ Email string }
-		if err != nil || json.Unmarshal(claims, &account) != nil || email != "" && normalize(account.Email) != email {
-			return ""
-		}
-		email = normalize(account.Email)
-	}
-	if proof("validate", email) == "" {
-		return ""
-	}
-	return email
-}
-
-var identitySource = readIdentity
-
-func (dirs paths) login() string {
-	return identitySource()
-}
-
 // lock takes an exclusive per-user lock so only one sync runs at a time.
-func (dirs paths) lock() (windows.Handle, error) {
+func (dirs paths) lock() (lockHandle, error) {
 	return dirs.lockNamed("sync.lock")
 }
 
-func closeLock(handle windows.Handle) {
+func closeLock(handle lockHandle) {
 	_ = windows.CloseHandle(handle)
 }
 
-func (dirs paths) lockNamed(file string) (windows.Handle, error) {
+func (dirs paths) lockNamed(file string) (lockHandle, error) {
 	if os.MkdirAll(dirs.data, 0700) != nil {
 		return 0, invalidStorage
 	}

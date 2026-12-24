@@ -1,23 +1,102 @@
 param(
     [string]$Output = (Join-Path $PSScriptRoot 'dist'),
     [ValidatePattern('^$|^[a-f0-9]{64}$')][string]$UpdatePublicKey = '',
-    [string]$SigningKey = ''
+    [string]$SigningKey = '',
+    [string[]]$Platforms = @('windows-amd64', 'darwin-arm64', 'darwin-amd64')
 )
 $ErrorActionPreference = 'Stop'
 $destination = [IO.Path]::GetFullPath($Output)
-$stage = Join-Path $destination 'agy-usage'
 $previous = @{}
 foreach ($key in 'GOOS','GOARCH','CGO_ENABLED','GOWORK') {
     $previous[$key] = [Environment]::GetEnvironmentVariable($key)
 }
+
+function Write-MacConfigs {
+    param([Parameter(Mandatory = $true)][string]$StageDir)
+    $hooks = @'
+{
+  "agy-family-usage": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./agy-usage hook",
+        "timeout": 15
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./agy-usage hook",
+        "timeout": 15
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "./agy-usage hook",
+        "timeout": 15
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./agy-usage hook",
+        "timeout": 20
+      }
+    ]
+  }
+}
+'@
+    $mcp = @'
+{
+  "mcpServers": {
+    "family": {
+      "command": "./agy-usage",
+      "args": ["mcp"],
+      "cwd": "${PLUGIN_ROOT}"
+    }
+  }
+}
+'@
+    [IO.File]::WriteAllText((Join-Path $StageDir 'hooks.json'), $hooks.Replace("`r`n", "`n") + "`n", [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText((Join-Path $StageDir 'mcp_config.json'), $mcp.Replace("`r`n", "`n") + "`n", [Text.UTF8Encoding]::new($false))
+}
+
+function New-PosixZip {
+    param(
+        [Parameter(Mandatory = $true)][string]$StageDir,
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$ExecutableName
+    )
+    $py = Get-Command python3 -ErrorAction SilentlyContinue
+    if (-not $py) { $py = Get-Command python -ErrorAction SilentlyContinue }
+    if (-not $py) { throw 'Python 3 is required to package POSIX zip archives with executable permissions (0755).' }
+    $script = @'
+import os, sys, zipfile
+stage, zip_path, exe_name = sys.argv[1], sys.argv[2], sys.argv[3]
+if os.path.exists(zip_path):
+    os.remove(zip_path)
+with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+    for name in sorted(os.listdir(stage)):
+        full = os.path.join(stage, name)
+        if not os.path.isfile(full):
+            continue
+        with open(full, 'rb') as f:
+            data = f.read()
+        info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.create_system = 3  # Unix
+        mode = 0o100755 if name == exe_name else 0o100644
+        info.external_attr = mode << 16
+        zf.writestr(info, data)
+'@
+    & $py.Source -c $script $StageDir $ZipPath $ExecutableName
+    if ($LASTEXITCODE) { throw "Failed to create POSIX zip: $ZipPath" }
+}
+
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
-    [IO.Directory]::CreateDirectory($stage) | Out-Null
-    $env:GOOS = 'windows'
-    $env:GOARCH = 'amd64'
-    $env:CGO_ENABLED = '0'
-    $env:GOWORK = 'off'
+    [IO.Directory]::CreateDirectory($destination) | Out-Null
     $manifest = Get-Content -LiteralPath 'plugin.json' -Raw -Encoding UTF8 | ConvertFrom-Json
     $ver = $manifest.version
 
@@ -30,58 +109,114 @@ try {
 
     $flags = "-s -w -X main.version=$ver"
     if ($UpdatePublicKey) { $flags += " -X main.releasePublicKey=$UpdatePublicKey" }
-    $exeOut = Join-Path $stage 'agy-usage.exe'
-    go build -mod=readonly -buildvcs=false -trimpath -ldflags $flags -o $exeOut .
-    if ($LASTEXITCODE) { throw 'Go build failed' }
-
-    # NOTE: panel.html and prices.json are //go:embed inside agy-usage.exe;
-    # do NOT ship an editable loose copy of panel.html in the release archive.
-    foreach ($relative in 'plugin.json','hooks.json','mcp_config.json','README.md','LICENSE') {
-        if (Test-Path -LiteralPath (Join-Path $PSScriptRoot $relative)) {
-            Copy-Item -LiteralPath (Join-Path $PSScriptRoot $relative) -Destination (Join-Path $stage $relative)
-        }
-    }
-
-    if ($SigningKey) {
-        $manifestOut = Join-Path $stage 'manifest.json'
-        go run ./cmd/agy-release manifest $SigningKey agy $ver $stage $manifestOut
-        if ($LASTEXITCODE) { throw 'Manifest signing failed' }
-
-        $descOut = Join-Path $destination "$ver.json"
-        if (Test-Path -LiteralPath $descOut) { Remove-Item -LiteralPath $descOut -Force }
-        go run ./cmd/agy-release sign $SigningKey agy $ver $exeOut $descOut
-        if ($LASTEXITCODE) { throw 'Release descriptor signing failed' }
-
-        Copy-Item -LiteralPath $exeOut -Destination (Join-Path $destination "$ver.exe") -Force
-    }
-
-    $zip = Join-Path $destination "agy-usage-$ver.zip"
-    if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
-
-    $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
-    $zipSize = (Get-Item -LiteralPath $zip).Length
-    Set-Content -LiteralPath (Join-Path $destination 'SHA256SUMS.txt') -Value "$zipHash  agy-usage-$ver.zip" -Encoding ascii
 
     $ghBase = "https://github.com/RprPayador/agy-family-usage/releases/download/v$ver"
+    $sumLines = @()
+    $platformMeta = [ordered]@{}
+    $winMeta = $null
+
+    foreach ($platformId in $Platforms) {
+        $parts = $platformId.Split('-')
+        if ($parts.Length -ne 2) { throw "Invalid platform ID: $platformId" }
+        $goos = $parts[0]
+        $goarch = $parts[1]
+        $isWindows = ($goos -eq 'windows')
+        $binName = if ($isWindows) { 'agy-usage.exe' } else { 'agy-usage' }
+        $zipName = if ($isWindows) { "agy-usage-$ver.zip" } else { "agy-usage-$ver-$platformId.zip" }
+        $stageName = if ($isWindows) { 'agy-usage' } else { "agy-usage-$platformId" }
+        $stage = Join-Path $destination $stageName
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+        [IO.Directory]::CreateDirectory($stage) | Out-Null
+
+        $env:GOOS = $goos
+        $env:GOARCH = $goarch
+        $env:CGO_ENABLED = '0'
+        $env:GOWORK = 'off'
+
+        $exeOut = Join-Path $stage $binName
+        go build -mod=readonly -buildvcs=false -trimpath -ldflags $flags -o $exeOut .
+        if ($LASTEXITCODE) { throw "Go build failed for $platformId" }
+
+        # NOTE: panel.html and prices.json are //go:embed inside the binary;
+        # do NOT ship an editable loose copy of panel.html in the release archive.
+        foreach ($relative in 'plugin.json','README.md','LICENSE') {
+            if (Test-Path -LiteralPath (Join-Path $PSScriptRoot $relative)) {
+                Copy-Item -LiteralPath (Join-Path $PSScriptRoot $relative) -Destination (Join-Path $stage $relative)
+            }
+        }
+        if ($isWindows) {
+            foreach ($relative in 'hooks.json','mcp_config.json') {
+                Copy-Item -LiteralPath (Join-Path $PSScriptRoot $relative) -Destination (Join-Path $stage $relative)
+            }
+        } else {
+            Write-MacConfigs -StageDir $stage
+        }
+
+        if ($SigningKey) {
+            $manifestOut = Join-Path $stage 'manifest.json'
+            $env:GOOS = $previous['GOOS']
+            $env:GOARCH = $previous['GOARCH']
+            go run ./cmd/agy-release manifest $SigningKey agy $ver $stage $manifestOut $platformId
+            if ($LASTEXITCODE) { throw "Manifest signing failed for $platformId" }
+
+            $descName = if ($isWindows) { "$ver.json" } else { "$ver-$platformId.json" }
+            $binReleaseName = if ($isWindows) { "$ver.exe" } else { "$ver-$platformId" }
+            $descOut = Join-Path $destination $descName
+            if (Test-Path -LiteralPath $descOut) { Remove-Item -LiteralPath $descOut -Force }
+            go run ./cmd/agy-release sign $SigningKey agy $ver $exeOut $descOut $platformId
+            if ($LASTEXITCODE) { throw "Release descriptor signing failed for $platformId" }
+
+            Copy-Item -LiteralPath $exeOut -Destination (Join-Path $destination $binReleaseName) -Force
+        }
+
+        $zip = Join-Path $destination $zipName
+        if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+        if ($isWindows) {
+            Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+        } else {
+            New-PosixZip -StageDir $stage -ZipPath $zip -ExecutableName $binName
+        }
+
+        $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+        $zipSize = (Get-Item -LiteralPath $zip).Length
+        $sumLines += "$zipHash  $zipName"
+
+        $entry = [ordered]@{
+            platform = $(if ($isWindows) { 'win32' } else { $goos })
+            arch     = $(if ($goarch -eq 'amd64') { 'x64' } else { $goarch })
+            filename = $zipName
+            size     = $zipSize
+            sha256   = $zipHash
+            url      = "$ghBase/$zipName"
+        }
+        $platformMeta[$platformId] = $entry
+        if ($isWindows -and $goarch -eq 'amd64') {
+            $winMeta = $entry
+        }
+        Write-Output "Built $platformId -> $zip ($zipSize bytes, sha256=$zipHash)"
+    }
+
+    Set-Content -LiteralPath (Join-Path $destination 'SHA256SUMS.txt') -Value ($sumLines -join "`n") -Encoding ascii
+
+    $primary = if ($winMeta) { $winMeta } else { $platformMeta[$Platforms[0]] }
     $latest = [ordered]@{
-        name     = 'agy-usage'
-        version  = $ver
-        platform = 'win32'
-        arch     = 'x64'
-        filename = "agy-usage-$ver.zip"
-        size     = $zipSize
-        sha256   = $zipHash
-        urls     = [ordered]@{
-            github    = "$ghBase/agy-usage-$ver.zip"
+        name      = 'agy-usage'
+        version   = $ver
+        platform  = $primary.platform
+        arch      = $primary.arch
+        filename  = $primary.filename
+        size      = $primary.size
+        sha256    = $primary.sha256
+        urls      = [ordered]@{
+            github    = $primary.url
             checksums = "$ghBase/SHA256SUMS.txt"
             ps1       = "$ghBase/install.ps1"
+            sh        = "$ghBase/install.sh"
             mjs       = "$ghBase/install.mjs"
         }
+        platforms = $platformMeta
     }
-    $latest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $destination 'latest.json') -Encoding utf8
-
-    Write-Output "Built $zip ($zipSize bytes, sha256=$zipHash)"
+    $latest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $destination 'latest.json') -Encoding utf8
 }
 finally {
     Pop-Location

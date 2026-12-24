@@ -79,7 +79,7 @@ func TestDeleteSessionPreservesSpendExact680(t *testing.T) {
 	}
 	cacheQuota(t, dirs, now)
 
-	// Session A: exact $3.23 (gemini-4-carbon: 300k*4 + 100k*20 + 150k*0.2 / 1e6 = 1.20 + 2.00 + 0.03)
+	// Session A: exact $8.075 (gemini-4-carbon: 300k*10 + 100k*50 + 150k*0.5 / 1e6 = 3.00 + 5.00 + 0.075)
 	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
 	writeLog(t, cli, account, "resp-session-a-000001")
 	writeStep(t, cli, "session-a", "resp-session-a-000001", "gemini-4-carbon", now.Add(-15*time.Minute), tokens{Input: 300000, Output: 100000, Read: 150000})
@@ -89,8 +89,8 @@ func TestDeleteSessionPreservesSpendExact680(t *testing.T) {
 		t.Fatalf("first sync failed: %+v uploads=%d", st1, len(family.uploads))
 	}
 	usd1 := family.uploads[0].Windows[0].total()
-	if math.Abs(usd1-3.23) > 1e-9 {
-		t.Fatalf("first upload spend: got %.6f, want 3.230000", usd1)
+	if math.Abs(usd1-8.075) > 1e-9 {
+		t.Fatalf("first upload spend: got %.6f, want 8.075000", usd1)
 	}
 
 	// Delete Session A .db and .log completely from disk.
@@ -101,7 +101,7 @@ func TestDeleteSessionPreservesSpendExact680(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Add Session B: exact $3.57 (gemini-4-carbon: 380k*4 + 100k*20 + 250k*0.2 / 1e6 = 1.52 + 2.00 + 0.05)
+	// Add Session B: exact $8.925 (gemini-4-carbon: 380k*10 + 100k*50 + 250k*0.5 / 1e6 = 3.80 + 5.00 + 0.125)
 	writeLog(t, cli, account, "resp-session-b-000001")
 	writeStep(t, cli, "session-b", "resp-session-b-000001", "gemini-4-carbon", now.Add(-5*time.Minute), tokens{Input: 380000, Output: 100000, Read: 250000})
 
@@ -110,8 +110,8 @@ func TestDeleteSessionPreservesSpendExact680(t *testing.T) {
 		t.Fatalf("second sync after deleting session A failed: %+v uploads=%d", st2, len(family.uploads))
 	}
 	usd2 := family.uploads[1].Windows[0].total()
-	if math.Abs(usd2-6.80) > 1e-9 {
-		t.Fatalf("second upload spend after deleting Session A: got %.6f, want 6.800000 (lost %.6f)", usd2, 6.80-usd2)
+	if math.Abs(usd2-17.00) > 1e-9 {
+		t.Fatalf("second upload spend after deleting Session A: got %.6f, want 17.000000 (lost %.6f)", usd2, 17.00-usd2)
 	}
 
 	// Third sync must not double count either Session A (persisted) or Session B (live + persisted).
@@ -120,8 +120,8 @@ func TestDeleteSessionPreservesSpendExact680(t *testing.T) {
 		t.Fatalf("third sync failed: %+v uploads=%d", st3, len(family.uploads))
 	}
 	usd3 := family.uploads[2].Windows[0].total()
-	if math.Abs(usd3-6.80) > 1e-9 {
-		t.Fatalf("third upload double counted: got %.6f, want 6.800000", usd3)
+	if math.Abs(usd3-17.00) > 1e-9 {
+		t.Fatalf("third upload double counted: got %.6f, want 17.000000", usd3)
 	}
 
 	// Multi-step update on the same ResponseID overwrites cleanly with zero double counting.
@@ -130,10 +130,10 @@ func TestDeleteSessionPreservesSpendExact680(t *testing.T) {
 	if st4.State != "sent" || len(family.uploads) != 4 {
 		t.Fatalf("fourth sync failed: %+v uploads=%d", st4, len(family.uploads))
 	}
-	// +25,000 input tokens on gemini-4-carbon = +$0.10 => $6.90 total
+	// +25,000 input tokens on gemini-4-carbon = +$0.25 => $17.25 total
 	usd4 := family.uploads[3].Windows[0].total()
-	if math.Abs(usd4-6.90) > 1e-9 {
-		t.Fatalf("same ResponseID update double counted or missed update: got %.6f, want 6.900000", usd4)
+	if math.Abs(usd4-17.25) > 1e-9 {
+		t.Fatalf("same ResponseID update double counted or missed update: got %.6f, want 17.250000", usd4)
 	}
 
 	// Personal panel view also retains both deleted Session A and live Session B.
@@ -145,8 +145,8 @@ func TestDeleteSessionPreservesSpendExact680(t *testing.T) {
 	for _, b := range panel.Personal[0].Buckets {
 		personalUSD += b.USD
 	}
-	if math.Abs(personalUSD-6.90) > 1e-9 {
-		t.Fatalf("personal panel lost deleted session spend: got %.6f, want 6.900000", personalUSD)
+	if math.Abs(personalUSD-17.25) > 1e-9 {
+		t.Fatalf("personal panel lost deleted session spend: got %.6f, want 17.250000", personalUSD)
 	}
 }
 
@@ -200,8 +200,8 @@ func TestVerifiedCallsPersistedEvenWhenUploadOffline(t *testing.T) {
 	if st2.State != "sent" || len(family.uploads) != 1 {
 		t.Fatalf("recovery sync failed: %+v uploads=%d", st2, len(family.uploads))
 	}
-	if got := family.uploads[0].Windows[0].total(); math.Abs(got-6.80) > 1e-9 {
-		t.Fatalf("expected $6.80 after offline persist + delete: got %.6f", got)
+	if got := family.uploads[0].Windows[0].total(); math.Abs(got-17.00) > 1e-9 {
+		t.Fatalf("expected $17.00 after offline persist + delete: got %.6f", got)
 	}
 }
 
@@ -388,7 +388,7 @@ func TestViewOnlyReadOnlyPersonalScanPreservesDeletedSessionFromLedger(t *testin
 	if got.Local.State != "view-only" || len(family.uploads) != 0 {
 		t.Fatalf("unexpected view-only state/uploads: %+v uploads=%d", got.Local, len(family.uploads))
 	}
-	if len(got.Personal) != 1 || len(got.Personal[0].Buckets) != 1 || math.Abs(got.Personal[0].Buckets[0].USD-3.23) > 1e-9 {
+	if len(got.Personal) != 1 || len(got.Personal[0].Buckets) != 1 || math.Abs(got.Personal[0].Buckets[0].USD-8.075) > 1e-9 {
 		t.Fatalf("view-only personal scan lost deleted session from ledger: %+v", got.Personal)
 	}
 }
@@ -642,6 +642,143 @@ func TestUpgrade0414RecalculatesLDDGemini4NeonControl182Calls(t *testing.T) {
 			}
 			if len(line.Models) != 1 || line.Models[0].Model != "gemini-4-neon" || line.Models[0].Unpriced != 0 {
 				t.Fatalf("expected single priced gemini-4-neon model breakdown, got %+v", line.Models)
+			}
+			if !snapshotValid(report) || !grant.accepts(report) {
+				t.Fatalf("recalculated snapshot rejected by server validation: %+v", report)
+			}
+		})
+	}
+}
+
+func TestUpgrade0416RecalculatesLegacyVerifiedCallsWithNewCarbonRates(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	grant := testPermit(now)
+	member := membership{
+		Server: "https://example.invalid",
+		Scope:  scope{CLI: true, Desktop: true},
+		redemption: redemption{
+			Permit: grant,
+			Upload: strings.Repeat("e", 64),
+		},
+	}
+
+	// Pre-seed a legacy verified-calls.json recorded before v0.4.16 (when
+	// gemini-4-carbon was $12/$60/$0.60) containing
+	// gemini-4-carbon, suffix variants, and an unchanged gemini-4-argon call.
+	// Carbon totals: input=1,000,000 ($10), output=200,000 ($10), cache_read=2,000,000 ($1.00) => $21.00
+	// Argon totals:  input=500,000 ($2),   output=100,000 ($2),   cache_read=1,000,000 ($0.20) => $4.20
+	// Combined weekly total => $25.20 (was $29.40 at the v0.4.15 carbon price)
+	legacyCalls := map[string]call{
+		"resp-legacy-carbon-base": {
+			ID:     "resp-legacy-carbon-base",
+			Model:  "gemini-4-carbon",
+			At:     now.Add(-25 * time.Minute),
+			tokens: tokens{Input: 250000, Output: 50000, Read: 500000},
+		},
+		"resp-legacy-carbon-deploy": {
+			ID:     "resp-legacy-carbon-deploy",
+			Model:  "gemini-4-carbon-d",
+			At:     now.Add(-20 * time.Minute),
+			tokens: tokens{Input: 250000, Output: 50000, Read: 500000},
+		},
+		"resp-legacy-carbon-high": {
+			ID:     "resp-legacy-carbon-high",
+			Model:  "gemini-4-carbon-tiered-high",
+			At:     now.Add(-15 * time.Minute),
+			tokens: tokens{Input: 250000, Output: 50000, Read: 500000},
+		},
+		"resp-legacy-carbon-exp": {
+			ID:     "resp-legacy-carbon-exp",
+			Model:  "gemini-4-carbon-treatment-a-high",
+			At:     now.Add(-10 * time.Minute),
+			tokens: tokens{Input: 250000, Output: 50000, Read: 500000},
+		},
+		"resp-legacy-argon-base": {
+			ID:     "resp-legacy-argon-base",
+			Model:  "gemini-4-argon",
+			At:     now.Add(-5 * time.Minute),
+			tokens: tokens{Input: 500000, Output: 100000, Read: 1000000},
+		},
+	}
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), verifiedCallBook{
+		Login: verifiedCallsBinding(account),
+		Calls: legacyCalls,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := dirs.mergeAndPersistVerifiedCalls(account, nil, time.UnixMilli(grant.usageFrom()), now)
+	if len(calls) != 5 {
+		t.Fatalf("expected 5 persisted legacy calls loaded, got %d", len(calls))
+	}
+
+	reset := now.Add(3 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	localDoc := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Carbon, Gemini Argon, Gemini Helium, Gemini Hydrogen, Orchestrator (Carbon)","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"` + reset + `"}]}]}}}`)
+	localPools := choosePools(parseUsage(localDoc, account, grant, now.UnixMilli()), grant, now.UnixMilli())
+
+	poolCases := []struct {
+		name  string
+		pools []reading
+	}{
+		{
+			name: "server-fallback",
+			pools: []reading{{
+				Pool:           "Gemini",
+				Read:           now.Add(-time.Minute).UnixMilli(),
+				Reset:          now.Add(3 * 24 * time.Hour).UnixMilli(),
+				Used:           50.0,
+				ServerFallback: true,
+			}},
+		},
+		{
+			name:  "local-agy-quota",
+			pools: localPools,
+		},
+	}
+
+	const (
+		wantInput     = 12.00 // 10.00 carbon + 2.00 argon
+		wantOutput    = 12.00 // 10.00 carbon + 2.00 argon
+		wantCache     = 1.20  // 1.00 carbon + 0.20 argon
+		wantTotal     = 25.20
+		wantCarbonUSD = 21.00
+		wantArgonUSD  = 4.20
+	)
+	for _, tc := range poolCases {
+		t.Run(tc.name, func(t *testing.T) {
+			report, _, err := dirs.collect(member, account, tc.pools, calls, &bookFile{Pools: map[string][]bookWindow{}}, now)
+			if err != nil {
+				t.Fatalf("collect failed: %v", err)
+			}
+			if len(report.Windows) != 1 {
+				t.Fatalf("expected 1 window, got %+v", report.Windows)
+			}
+			line := report.Windows[0]
+			if line.Unpriced != 0 {
+				t.Fatalf("expected Unpriced == 0, got %d (models=%+v)", line.Unpriced, line.Models)
+			}
+			if math.Abs(line.Input-wantInput) > 1e-9 || math.Abs(line.Output-wantOutput) > 1e-9 ||
+				math.Abs(line.Cache-wantCache) > 1e-9 || math.Abs(line.total()-wantTotal) > 1e-9 {
+				t.Fatalf("recalculated USD mismatch: got in=%.6f out=%.6f cache=%.6f total=%.6f, want total=%.6f",
+					line.Input, line.Output, line.Cache, line.total(), wantTotal)
+			}
+			byModel := map[string]modelAmount{}
+			for _, m := range line.Models {
+				byModel[m.Model] = m
+			}
+			if len(byModel) != 2 {
+				t.Fatalf("expected 2 normalized models (carbon + argon), got %+v", line.Models)
+			}
+			if m, ok := byModel["gemini-4-carbon"]; !ok || math.Abs(m.total()-wantCarbonUSD) > 1e-9 || m.Unpriced != 0 {
+				t.Fatalf("gemini-4-carbon recalculated mismatch: ok=%v got=%+v want=%.2f", ok, m, wantCarbonUSD)
+			}
+			if m, ok := byModel["gemini-4-argon"]; !ok || math.Abs(m.total()-wantArgonUSD) > 1e-9 || m.Unpriced != 0 {
+				t.Fatalf("gemini-4-argon recalculated mismatch: ok=%v got=%+v want=%.2f", ok, m, wantArgonUSD)
 			}
 			if !snapshotValid(report) || !grant.accepts(report) {
 				t.Fatalf("recalculated snapshot rejected by server validation: %+v", report)
