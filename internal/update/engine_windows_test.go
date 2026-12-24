@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMain(main *testing.M) {
@@ -30,6 +31,10 @@ func helper() {
 			version = "0.3.10"
 		}
 		fmt.Println(version)
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "--sleep-ms" {
+		time.Sleep(500 * time.Millisecond)
 		return
 	}
 	if len(os.Args) == 2 {

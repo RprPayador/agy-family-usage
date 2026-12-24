@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/mail"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -30,13 +31,13 @@ const (
 )
 
 var (
-	denied            = errors.New("denied")
-	integrityRejected = errors.New("integrity")
-	offline           = errors.New("offline")
-	rejected          = errors.New("rejected")
-	identityMissing   = errors.New("identity")
-	invalidInvite     = errors.New("invite")
-	invalidStorage    = errors.New("storage")
+	denied             = errors.New("denied")
+	integrityRejected  = errors.New("integrity")
+	offline            = errors.New("offline")
+	rejected           = errors.New("rejected")
+	identityMissing    = errors.New("identity")
+	invalidInvite      = errors.New("invite")
+	invalidStorage     = errors.New("storage")
 	noQuota            = errors.New("quota")
 	quotaNoExe         = errors.New("quota:no_exe")
 	quotaTimeout       = errors.New("quota:timeout")
@@ -45,10 +46,10 @@ var (
 	quotaEmailMismatch = errors.New("quota:email_mismatch")
 	quotaNoReset       = errors.New("quota:no_reset")
 	noEvidence         = errors.New("evidence")
-	refreshFailed     = errors.New("refresh")
-	readOnly          = errors.New("view-only")
-	reportUnavailable = errors.New("report-unavailable")
-	hostName          = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$`)
+	refreshFailed      = errors.New("refresh")
+	readOnly           = errors.New("view-only")
+	reportUnavailable  = errors.New("report-unavailable")
+	hostName           = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$`)
 )
 
 const reportMediaType = "application/vnd.magpie.family-report+json"
@@ -549,7 +550,52 @@ func (member membership) installUpdate(ctx context.Context, engine familyupdate.
 	if !release.Trusted(engine.Client, engine.Version, engine.Key) {
 		return invalidStorage
 	}
-	response, err := member.raw(ctx, http.MethodGet, "/v1/update", member.Upload, nil, nil)
+	headers := map[string]string{
+		hdrClientPlatform: familyupdate.PlatformID(),
+		"Accept":          "application/zip, application/octet-stream",
+	}
+	response, err := member.raw(ctx, http.MethodGet, "/v1/update", member.Upload, nil, headers)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return offline
+	}
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]))
+	if ct == "application/zip" {
+		data, err := io.ReadAll(io.LimitReader(response.Body, familyupdate.Limit+(1<<20)+1))
+		if err != nil {
+			return offline
+		}
+		exePath, exeErr := os.Executable()
+		root := ""
+		if exeErr == nil {
+			root = pluginRootDir(exePath)
+		}
+		err = engine.InstallBundle(ctx, root, release, data)
+		if err == nil || !familyupdate.IsRootUnwritable(err) {
+			return err
+		}
+		// Plugin root wasn't writable (e.g., locked policy/permission); fall back to raw binary staging.
+		return member.installRawUpdate(ctx, engine, release)
+	}
+	if ct != "application/octet-stream" || response.ContentLength != -1 && response.ContentLength != release.Size {
+		return offline
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, release.Size+1))
+	if err != nil {
+		return offline
+	}
+	return engine.Install(ctx, release, data)
+}
+
+func (member membership) installRawUpdate(ctx context.Context, engine familyupdate.Engine, release familyupdate.Release) error {
+	headers := map[string]string{
+		hdrClientPlatform: familyupdate.PlatformID(),
+		"Accept":          "application/octet-stream",
+	}
+	response, err := member.raw(ctx, http.MethodGet, "/v1/update", member.Upload, nil, headers)
 	if err != nil {
 		return err
 	}

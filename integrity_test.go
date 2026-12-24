@@ -116,4 +116,39 @@ func TestIntegrityValidAndTampered(t *testing.T) {
 	if !legacyUpgraded.ManifestOK || legacyUpgraded.ManifestSig != rel.Signature || legacyUpgraded.BinaryHash != rel.SHA256 {
 		t.Fatalf("expected legacy auto-upgrade verification to pass, got %+v", legacyUpgraded)
 	}
+
+	// 6. Per-version descriptor keeps running older staged binary verified even after agy.json advances to newer version.
+	oldBinPath := filepath.Join(updDir, "agy-0.4.16-placeholder.exe")
+	if err := os.WriteFile(oldBinPath, []byte("official-signed-binary-0.4.16"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fOld, _ := os.Open(oldBinPath)
+	relOld, err := familyupdate.Describe(clientKind, "0.4.16", fOld, priv)
+	fOld.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	perVerName := clientKind + "-0.4.16-" + relOld.SHA256[:16] + ".json"
+	perVerBin := filepath.Join(updDir, clientKind+"-0.4.16-"+relOld.SHA256[:16]+".exe")
+	if err := os.Rename(oldBinPath, perVerBin); err != nil {
+		t.Fatal(err)
+	}
+	relOldRaw, _ := json.Marshal(relOld)
+	if err := os.WriteFile(filepath.Join(updDir, perVerName), relOldRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// agy.json already points to 0.4.7 (or any newer release), NOT 0.4.16!
+	oldStaged := assessIntegrityAt(perVerBin, dir2, dataDir, "0.4.16", pubHex)
+	if !oldStaged.ManifestOK || oldStaged.ManifestSig != relOld.Signature || oldStaged.BinaryHash != relOld.SHA256 {
+		t.Fatalf("expected per-version descriptor to verify 0.4.16 despite agy.json pointing elsewhere, got %+v", oldStaged)
+	}
+
+	// 7. Without matching per-version descriptor, a staged binary MUST NOT borrow another release's agy.json signature.
+	if err := os.Remove(filepath.Join(updDir, perVerName)); err != nil {
+		t.Fatal(err)
+	}
+	noBorrow := assessIntegrityAt(perVerBin, dir2, dataDir, "0.4.16", pubHex)
+	if noBorrow.ManifestOK || noBorrow.ManifestSig != "" {
+		t.Fatalf("expected mismatched agy.json signature NOT to be borrowed, got %+v", noBorrow)
+	}
 }
