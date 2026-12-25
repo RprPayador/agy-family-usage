@@ -890,8 +890,8 @@ func TestBundledPrices93ModelsNormalizationAndZeroCostProtection(t *testing.T) {
 	if err := json.Unmarshal(bundledPrices, &raw); err != nil {
 		t.Fatalf("invalid bundled prices.json: %v", err)
 	}
-	if len(raw) != 94 {
-		t.Fatalf("bundled prices.json entry count: got %d, want 94 (93 models + gemini-helium alias)", len(raw))
+	if len(raw) != 95 {
+		t.Fatalf("bundled prices.json entry count: got %d, want 95 (94 models + gemini-helium alias)", len(raw))
 	}
 
 	cache := t.TempDir()
