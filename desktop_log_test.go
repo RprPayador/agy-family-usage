@@ -428,7 +428,7 @@ func writeDesktopLogAt(t *testing.T, root, content string) {
 	}
 }
 
-func TestDesktopRestartTruncationRecoversPreLogAndPersistsAcrossRestarts(t *testing.T) {
+func TestDesktopRestartTruncationDeniesUnverifiedPreLogCalls(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	family := newFakeFamily(now)
 	server := httptest.NewServer(family)
@@ -442,7 +442,7 @@ func TestDesktopRestartTruncationRecoversPreLogAndPersistsAcrossRestarts(t *test
 	preCall2 := now.Add(-15 * time.Minute)
 	restartAt := now.Add(-5 * time.Minute)
 
-	// Real-world post-restart truncated language_server.log: 0 ResponseIDs, clean startup.
+	// Fresh post-restart language_server.log: zero auth boundaries, zero foreign auth, 0 ResponseIDs.
 	truncatedLog := strings.Join([]string{
 		fmt.Sprintf("ERROR: logging before google.Init: I%s       1 server.go:3499] Starting language server process with pid 12345\r\n", desktopStamp(restartAt)),
 		fmt.Sprintf("ERROR: logging before google.Init: W%s       1 defaults.go:715] failed to get cs path\r\n", desktopStamp(restartAt.Add(10*time.Millisecond))),
@@ -454,11 +454,69 @@ func TestDesktopRestartTruncationRecoversPreLogAndPersistsAcrossRestarts(t *test
 	writeStep(t, desktop, "conv-pre-1", "resp-pre-restart-0001", "gemini-4-neon-d", preCall1, tokens{Input: 100000, Output: 25000, Read: 500000})
 	writeStep(t, desktop, "conv-pre-2", "resp-pre-restart-0002", "gemini-4-carbon-d", preCall2, tokens{Input: 80000, Output: 15000})
 
-	// Verify desktopLogOwnership reports cleanPreLog=true even with 0 ResponseIDs.
+	// desktopLogOwnership must return 0 verified entries.
 	res := desktopLogOwnership(filepath.Join(dirs.roaming, "Antigravity"), account, now.Add(-time.Hour), now)
-	if !res.cleanPreLog || len(res.verified) != 0 || !res.logStart.Equal(restartAt) {
-		t.Fatalf("unexpected desktopLogOwnership result: %+v (want cleanPreLog=true, verified=0, logStart=%v)", res, restartAt)
+	if len(res.verified) != 0 {
+		t.Fatalf("expected 0 verified desktop log entries, got %+v", res)
 	}
+
+	// Default-deny: evidence must reject all pre-log SQLite records and count unverified-conversation.
+	calls, skips := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	if len(calls) != 0 {
+		t.Fatalf("expected 0 calls for unverified pre-log records, got %+v", calls)
+	}
+	if skips["unverified-conversation"] != 2 {
+		t.Fatalf("expected 2 unverified-conversation skips, got %v", skips)
+	}
+
+	invite := server.URL + "#" + family.secret + family.permit.Code
+	if st, err := dirs.join(invite, scope{CLI: true, Desktop: true}); err != nil || st.State != "waiting" {
+		t.Fatalf("join failed: %v %+v", err, st)
+	}
+	cacheQuota(t, dirs, now)
+
+	// Two consecutive syncs must NOT write unverified records to anchors.json or verified-calls.json,
+	// and must never launder them into uploads.
+	for attempt := 1; attempt <= 2; attempt++ {
+		st := dirs.syncRun(true)
+		if st.State == "sent" || len(family.uploads) != 0 {
+			t.Fatalf("attempt %d laundered unverified pre-log records: state=%+v uploads=%d", attempt, st, len(family.uploads))
+		}
+		if st.Skipped["unverified-conversation"] < 2 {
+			t.Fatalf("attempt %d expected unverified-conversation skips, got %v", attempt, st.Skipped)
+		}
+		if book := dirs.loadAnchors(); len(book.Proofs) != 0 {
+			t.Fatalf("attempt %d wrote unverified proofs to anchors.json: %+v", attempt, book.Proofs)
+		}
+		if vbook, loaded := dirs.loadVerifiedCalls(); loaded && len(vbook.Calls) != 0 {
+			t.Fatalf("attempt %d wrote unverified calls to verified-calls.json: %+v", attempt, vbook.Calls)
+		}
+	}
+}
+
+func TestDesktopPersistedProofsSurviveLogRotationAndRestarts(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	defer server.Close()
+
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	writeDesktopProfile(t, dirs, account)
+
+	call1At := now.Add(-25 * time.Minute)
+	call2At := now.Add(-15 * time.Minute)
+
+	// Initial session has direct ResponseID lines in language_server.log.
+	initialLog := strings.Join([]string{
+		desktopResponseLine(call1At.Add(200*time.Millisecond), "resp-verified-pre-001"),
+		desktopResponseLine(call2At.Add(200*time.Millisecond), "resp-verified-pre-002"),
+	}, "")
+	writeDesktopLog(t, dirs, initialLog)
+
+	desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
+	writeStep(t, desktop, "conv-pre-1", "resp-verified-pre-001", "gemini-4-neon-d", call1At, tokens{Input: 100000, Output: 25000, Read: 500000})
+	writeStep(t, desktop, "conv-pre-2", "resp-verified-pre-002", "gemini-4-carbon-d", call2At, tokens{Input: 80000, Output: 15000})
 
 	invite := server.URL + "#" + family.secret + family.permit.Code
 	if st, err := dirs.join(invite, scope{CLI: true, Desktop: true}); err != nil || st.State != "waiting" {
@@ -486,8 +544,8 @@ func TestDesktopRestartTruncationRecoversPreLogAndPersistsAcrossRestarts(t *test
 		t.Fatalf("expected positive uploaded spend, got %v", firstTotal)
 	}
 
-	// SECOND IDE restart with an [auth-login] boundary (so cleanPreLog is now FALSE) and 0 ResponseIDs:
-	// persisted anchors.json MUST keep both pre-restart calls verified and stay "sent"!
+	// IDE restart with rotated log and [auth-login] boundary (0 ResponseIDs):
+	// persisted anchors.json MUST keep both verified calls and stay "sent" with identical spend.
 	secondLog := strings.Join([]string{
 		fmt.Sprintf("ERROR: logging before google.Init: I%s       1 server.go:3499] Starting language server process with pid 67890\r\n", desktopStamp(now.Add(-time.Minute))),
 		fmt.Sprintf("ERROR: logging before google.Init: I%s  152716 login_telemetry.go:221] [auth-login] attempt=1 step=started\r\n", desktopStamp(now.Add(-50*time.Second))),
@@ -495,16 +553,11 @@ func TestDesktopRestartTruncationRecoversPreLogAndPersistsAcrossRestarts(t *test
 	}, "")
 	writeDesktopLog(t, dirs, secondLog)
 
-	res2 := desktopLogOwnership(filepath.Join(dirs.roaming, "Antigravity"), account, now.Add(-time.Hour), now)
-	if res2.cleanPreLog {
-		t.Fatal("expected cleanPreLog=false when [auth-login] is present")
-	}
-
 	if st := dirs.syncRun(true); st.State != "sent" || len(family.uploads) != 2 {
-		t.Fatalf("second restart lost persisted desktop proofs (flipped away from sent): %+v uploads=%d", st, len(family.uploads))
+		t.Fatalf("restart lost persisted desktop proofs (flipped away from sent): %+v uploads=%d", st, len(family.uploads))
 	}
 	if got := family.uploads[1].Windows[0].total(); got != firstTotal {
-		t.Fatalf("spend drifted after second restart: got %v, want %v", got, firstTotal)
+		t.Fatalf("spend drifted after restart: got %v, want %v", got, firstTotal)
 	}
 
 	// Even with a completely 0-byte truncated log (mid-restart), persisted proofs MUST keep state == "sent".
@@ -512,34 +565,37 @@ func TestDesktopRestartTruncationRecoversPreLogAndPersistsAcrossRestarts(t *test
 	if st := dirs.syncRun(true); st.State != "sent" || len(family.uploads) != 3 {
 		t.Fatalf("0-byte log lost persisted desktop proofs: %+v uploads=%d", st, len(family.uploads))
 	}
+	if got := family.uploads[2].Windows[0].total(); got != firstTotal {
+		t.Fatalf("spend drifted after 0-byte log truncation: got %v, want %v", got, firstTotal)
+	}
 }
 
 func TestDesktopPreLogFailClosedOnAccountSwitchAndPostStartAntiForgery(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	preAt := now.Add(-30 * time.Minute)
 	logStart := now.Add(-10 * time.Minute)
-	postUnloggedAt := now.Add(-4 * time.Minute) // > logStart + 2m skew
+	postUnloggedAt := now.Add(-4 * time.Minute)
 
-	// 1. Clean restart rejects post-logStart unlogged calls (anti-forgery) while accepting pre-logStart.
-	t.Run("reject post-logStart unlogged call", func(t *testing.T) {
+	// 1. Clean restart without direct ResponseID proof rejects BOTH pre-logStart and post-logStart unlogged calls.
+	t.Run("reject pre-logStart and post-logStart unlogged calls", func(t *testing.T) {
 		dirs := testPaths(t)
 		stubIdentity(t, account)
 		writeDesktopProfile(t, dirs, account)
 		writeDesktopLog(t, dirs, fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server.go:3499] Starting language server\r\n", desktopStamp(logStart)))
 		desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
-		writeStep(t, desktop, "conv-pre", "resp-valid-pre-000001", "gemini-4-neon-d", preAt, tokens{Input: 10000, Output: 1000})
+		writeStep(t, desktop, "conv-pre", "resp-unlogged-pre-001", "gemini-4-neon-d", preAt, tokens{Input: 10000, Output: 1000})
 		writeStep(t, desktop, "conv-post", "resp-forged-post-0001", "gemini-4-neon-d", postUnloggedAt, tokens{Input: 50000, Output: 5000})
 
 		calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
-		if len(calls) != 1 || calls["resp-valid-pre-000001"].ID != "resp-valid-pre-000001" {
-			t.Fatalf("expected only pre-logStart call, got %+v skips=%v", calls, skips)
+		if len(calls) != 0 {
+			t.Fatalf("expected 0 unlogged calls accepted, got %+v skips=%v", calls, skips)
 		}
-		if _, forged := calls["resp-forged-post-0001"]; forged {
-			t.Fatal("post-logStart unlogged .db call was accepted")
+		if skips["unverified-conversation"] != 2 {
+			t.Fatalf("expected 2 unverified-conversation skips, got %v", skips)
 		}
 	})
 
-	// 2. Auth boundary / foreign auth / mismatched profile MUST set cleanPreLog=false and reject pre-log .db calls.
+	// 2. Auth boundary / foreign auth / mismatched profile MUST also reject pre-log .db calls.
 	badCases := []struct {
 		name    string
 		profile string
@@ -583,7 +639,7 @@ func TestDesktopPreLogFailClosedOnAccountSwitchAndPostStartAntiForgery(t *testin
 	}
 }
 
-func TestDesktopNonAuthLogoutTextDoesNotWipeSeenOrCleanPreLog(t *testing.T) {
+func TestDesktopNonAuthLogoutTextDoesNotWipeSeen(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	dirs := testPaths(t)
 	stubIdentity(t, account)
@@ -609,8 +665,17 @@ func TestDesktopNonAuthLogoutTextDoesNotWipeSeenOrCleanPreLog(t *testing.T) {
 	writeStep(t, desktop, "conv-n", "resp-after-text-00002", "gemini-4-neon-d", t2, tokens{Input: 10000, Output: 1000})
 
 	calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
-	if len(calls) != 3 {
-		t.Fatalf("unrelated logout/signout text wiped desktop calls: got %d (%+v) skips=%v", len(calls), calls, skips)
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 logged desktop calls preserved and 1 unlogged pre-start call rejected: got %d (%+v) skips=%v", len(calls), calls, skips)
+	}
+	if _, ok := calls["resp-before-text-0001"]; !ok {
+		t.Fatalf("missing resp-before-text-0001: %+v", calls)
+	}
+	if _, ok := calls["resp-after-text-00002"]; !ok {
+		t.Fatalf("missing resp-after-text-00002: %+v", calls)
+	}
+	if _, leaked := calls["resp-pre-clean-000001"]; leaked {
+		t.Fatal("unlogged pre-start call was wrongly accepted")
 	}
 }
 
@@ -682,7 +747,7 @@ func TestDesktopPersistProofsExtensionEvictionAndAccountGuard(t *testing.T) {
 	}
 }
 
-func TestDesktopInsidersDiscoveryAndPreLogRecovery(t *testing.T) {
+func TestDesktopInsidersDiscoveryRejectsUnloggedPreStart(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	dirs := testPaths(t)
 	stubIdentity(t, account)
@@ -705,14 +770,68 @@ func TestDesktopInsidersDiscoveryAndPreLogRecovery(t *testing.T) {
 	writeStep(t, insidersDir, "conv-ins", "resp-insiders-post-01", "gemini-4-neon-d", postAt, tokens{Input: 40000, Output: 6000})
 
 	calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
-	if len(calls) != 2 {
-		t.Fatalf("expected 2 Insiders desktop calls, got %d (%+v) skips=%v", len(calls), calls, skips)
+	if len(calls) != 1 || calls["resp-insiders-post-01"].ID != "resp-insiders-post-01" {
+		t.Fatalf("expected only logged Insiders desktop call, got %d (%+v) skips=%v", len(calls), calls, skips)
+	}
+	if skips["unverified-conversation"] != 1 {
+		t.Fatalf("expected 1 unverified-conversation skip for unlogged Insiders pre-start call, got %v", skips)
 	}
 	if err := dirs.persistDesktopProofs(account, calls, now); err != nil {
 		t.Fatalf("persist Insiders proofs failed: %v", err)
 	}
 	book := dirs.loadAnchors()
-	if len(book.Proofs) != 2 {
-		t.Fatalf("expected 2 Insiders proofs persisted, got %d", len(book.Proofs))
+	if len(book.Proofs) != 1 {
+		t.Fatalf("expected 1 Insiders proof persisted, got %d", len(book.Proofs))
+	}
+}
+
+func TestDesktopWatchPersistLogProofsSurvivesSuddenRestart(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	defer server.Close()
+
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	writeDesktopProfile(t, dirs, account)
+
+	invite := server.URL + "#" + family.secret + family.permit.Code
+	if st, err := dirs.join(invite, scope{CLI: true, Desktop: true}); err != nil || st.State != "waiting" {
+		t.Fatalf("join failed: %v %+v", err, st)
+	}
+	cacheQuota(t, dirs, now)
+
+	callAt := now.Add(-2 * time.Minute)
+	writeDesktopLog(t, dirs, desktopResponseLine(callAt.Add(250*time.Millisecond), "resp-watch-anchored-1"))
+	desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
+	writeStep(t, desktop, "conv-w", "resp-watch-anchored-1", "gemini-4-neon-d", callAt, tokens{Input: 90000, Output: 18000})
+
+	// Background watcher pre-persists direct-log proofs before any syncRun occurs.
+	seen := map[string]desktopLogStamp{}
+	if err := dirs.persistDesktopLogProofs(now, seen); err != nil {
+		t.Fatalf("persistDesktopLogProofs failed: %v", err)
+	}
+	book := dirs.loadAnchors()
+	if book.Login != anchorBinding(account) || len(book.Proofs) != 1 {
+		t.Fatalf("expected 1 pre-persisted desktop log proof, got login=%q proofs=%d", book.Login, len(book.Proofs))
+	}
+
+	// Simulate sudden IDE restart truncating language_server.log before first syncRun.
+	writeDesktopLog(t, dirs, fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server.go:3499] Starting language server\r\n", desktopStamp(now.Add(-10*time.Second))))
+
+	// First syncRun must still accept the pre-persisted call and upload successfully.
+	if st := dirs.syncRun(true); st.State != "sent" || len(family.uploads) != 1 {
+		t.Fatalf("expected pre-persisted call to survive sudden restart, got %+v uploads=%d", st, len(family.uploads))
+	}
+	if got := family.uploads[0].Windows[0].total(); got <= 0 {
+		t.Fatalf("expected positive uploaded spend, got %v", got)
+	}
+
+	// Profile mismatch must fail closed and not persist new proofs.
+	writeDesktopProfile(t, dirs, "other@example.invalid")
+	writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-5*time.Second), "resp-watch-foreign-01"))
+	_ = dirs.persistDesktopLogProofs(now, seen)
+	if _, leaked := dirs.loadAnchors().Proofs[digest("resp-watch-foreign-01")]; leaked {
+		t.Fatal("persistDesktopLogProofs wrote proof despite app_storage.json mismatch")
 	}
 }

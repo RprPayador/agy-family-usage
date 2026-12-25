@@ -43,6 +43,8 @@ func (dirs paths) startWatch() {
 	}
 }
 
+const desktopProofWatchInterval = 30 * time.Second
+
 func (dirs paths) watch() {
 	handle, err := dirs.lockNamed("watch.lock")
 	if err != nil {
@@ -59,6 +61,8 @@ func (dirs paths) watch() {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	lastActive := time.Now()
+	var lastDesktopPersist time.Time
+	seenDesktopLogs := map[string]desktopLogStamp{}
 	for {
 		now := time.Now()
 		if _, err := os.Stat(filepath.Join(dirs.data, authorizationFile)); err != nil || !dirs.enabled() {
@@ -67,6 +71,10 @@ func (dirs paths) watch() {
 		active := agyRunning()
 		if active {
 			lastActive = now
+			if lastDesktopPersist.IsZero() || now.Sub(lastDesktopPersist) >= desktopProofWatchInterval {
+				_ = dirs.persistDesktopLogProofs(now, seenDesktopLogs)
+				lastDesktopPersist = now
+			}
 		}
 		if dirs.due(now) {
 			status := dirs.syncRun(false)
