@@ -145,15 +145,16 @@ func (bill *amount) addPart(row call, prices catalog) (amount, bool) {
 		if modelName == "" {
 			modelName = "unknown"
 		}
-		bill.addModel(modelName, amount{
+		part := amount{
 			InputTokens:  max(int64(0), row.Input),
 			OutputTokens: max(int64(0), row.Output),
 			CacheTokens:  max(int64(0), row.Read+row.Write),
 			Unpriced:     1,
 			Incomplete:   row.Overlap,
 			Overlap:      row.Overlap,
-		})
-		return amount{}, false
+		}
+		bill.addModel(modelName, part)
+		return part, false
 	}
 	part := amount{
 		Input:        float64(row.Input) * cost.Input / 1e6,
