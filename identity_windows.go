@@ -1,9 +1,18 @@
 package main
 
 import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+)
+
+const (
+	windowsUnifiedTarget = "gemini:antigravity-unified"
+	windowsLegacyTarget  = "gemini:antigravity"
 )
 
 type credential struct {
@@ -17,8 +26,29 @@ type credential struct {
 // readIdentity returns the signed-in AGY account email from Windows Credential
 // Manager. Only the email is read; tokens and writer IDs are never inspected.
 func readIdentity() string {
-	for _, target := range []string{"gemini:antigravity-unified", "gemini:antigravity"} {
-		if login := readCredential(target); login != "" {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	flagPath := filepath.Join(home, ".gemini", "antigravity-unified-session")
+	return readIdentitySlots(flagPath, os.Stat, readCredential)
+}
+
+func readIdentitySlots(flagPath string, stat func(string) (os.FileInfo, error), read func(string) string) string {
+	if flagPath == "" || stat == nil || read == nil {
+		return ""
+	}
+	targets := []string{windowsLegacyTarget, windowsUnifiedTarget}
+	_, err := stat(flagPath)
+	switch {
+	case err == nil:
+		targets = []string{windowsUnifiedTarget, windowsLegacyTarget}
+	case errors.Is(err, fs.ErrNotExist):
+	default:
+		return ""
+	}
+	for _, target := range targets {
+		if login := read(target); login != "" {
 			return login
 		}
 	}

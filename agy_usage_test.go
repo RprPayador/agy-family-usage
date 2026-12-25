@@ -137,7 +137,7 @@ func writeLog(t *testing.T, appDir, login string, responseIDs ...string) {
 
 func quotaDocument(now time.Time) []byte {
 	reset := now.Add(3 * 24 * time.Hour).UTC().Format(time.RFC3339)
-	return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"` + reset + `"}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5","buckets":[{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1}]}]}}}`)
+	return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"email":"` + account + `","groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"` + reset + `"}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5","buckets":[{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1}]}]}}}`)
 }
 
 func cacheQuota(t *testing.T, dirs paths, now time.Time) {
@@ -637,6 +637,65 @@ func TestLogIDsLongLineAndRepeatedSameEmail(t *testing.T) {
 	}
 }
 
+func TestLogIDsTrailingPartialLineAndOverlongAuthLine(t *testing.T) {
+	dir := t.TempDir()
+	authLine := "I1222 09:05:20.275008       1 server_oauth.go:215] applyAuthResult: email=" + account + ", authMethod=consumer, quotaProject=\r\n"
+	foreignAuth := "I1222 09:06:20.275008       1 server_oauth.go:215] applyAuthResult: email=other@example.invalid, authMethod=consumer, quotaProject=\r\n"
+	resp1 := "I1222 09:05:22.330498    1855 http_helpers.go:92] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: t1 ResponseID: resp-active-eof-0001\r\n"
+	resp2 := "I1222 09:05:24.330498    1855 http_helpers.go:92] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: t2 ResponseID: resp-active-eof-0002\r\n"
+	partialTail := "I1222 09:05:25.000000    1855 http_helpers.go:92] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent"
+
+	// 1. Active log ending with an incomplete trailing line without '\n' remains valid and keeps prior ResponseIDs.
+	activePath := filepath.Join(dir, "active-partial.log")
+	if err := os.WriteFile(activePath, []byte(authLine+resp1+resp2+partialTail), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ids, ok := logIDs(activePath, account)
+	if !ok || len(ids) != 2 || ids[0] != "resp-active-eof-0001" || ids[1] != "resp-active-eof-0002" {
+		t.Fatalf("expected active log with trailing partial line to stay valid, got ok=%v ids=%v", ok, ids)
+	}
+
+	// 2. Foreign applyAuthResult: still invalidates the log and returns parsed ids so caller can blacklist them.
+	foreignPath := filepath.Join(dir, "foreign-partial.log")
+	if err := os.WriteFile(foreignPath, []byte(authLine+resp1+foreignAuth+resp2+partialTail), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ids, ok = logIDs(foreignPath, account)
+	if ok || len(ids) != 2 {
+		t.Fatalf("expected foreign auth log to be invalid with ids preserved for blacklisting, got ok=%v ids=%v", ok, ids)
+	}
+
+	// 3. Overlong line (>128 KiB) containing applyAuthResult: fails closed, even when straddling the 128 KiB buffer boundary.
+	overlongCases := []struct {
+		name string
+		line string
+	}{
+		{
+			name: "marker_in_first_chunk",
+			line: "I1222 09:06:00.000000 1 server_oauth.go:215] applyAuthResult: email=other@example.invalid " + strings.Repeat("a", 200<<10) + "\r\n",
+		},
+		{
+			name: "marker_straddling_buffer_boundary",
+			line: strings.Repeat("a", (128<<10)-5) + "applyAuthResult: email=other@example.invalid\r\n",
+		},
+		{
+			name: "marker_in_second_chunk_without_newline_at_eof",
+			line: strings.Repeat("a", 150<<10) + "applyAuthResult: email=other@example.invalid",
+		},
+	}
+	for _, tc := range overlongCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".log")
+			if err := os.WriteFile(p, []byte(authLine+resp1+tc.line), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := logIDs(p, account); ok {
+				t.Fatalf("expected overlong auth line (%s) to fail closed", tc.name)
+			}
+		})
+	}
+}
+
 func TestStepsCheckpointedZeroByteWALWithFreshShmOrWalModTime(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	since := now.Add(-30 * time.Minute)
@@ -1060,7 +1119,7 @@ func TestParseUsageAndLocalUsageNormalizeOrchestratorAndWorkerModels(t *testing.
 	now := time.Now().Truncate(time.Second)
 	grant := testPermit(now)
 	reset := now.Add(3 * 24 * time.Hour).UTC().Format(time.RFC3339)
-	raw := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[` +
+	raw := []byte(`{"status":"SUCCESS","email":"` + account + `","command":{"name":"usage","data":{"groups":[` +
 		`{"displayName":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini 3.1 Pro, Orchestrator (Neon), Orchestrator (Helium)","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.7,"reset_time":"` + reset + `"}]},` +
 		`{"displayName":"Claude and GPT models","description":"Models within this group: Claude Opus 5.6, GPT-OSS 120B","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.8,"reset_time":"` + reset + `"}]}]}}}`)
 
@@ -1521,3 +1580,69 @@ func TestPolicyHelloRejectedFallback(t *testing.T) {
 		runCase(t, true, []string{"rejected"})
 	})
 }
+
+func TestParseUsageEmailFailClosed(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	grant := testPermit(now)
+	reset := now.Add(3 * 24 * time.Hour).UTC().Format(time.RFC3339)
+
+	buildDoc := func(topEmail, dataEmail string) []byte {
+		topField := ""
+		if topEmail != "" {
+			topField = `"email":"` + topEmail + `",`
+		}
+		dataField := ""
+		if dataEmail != "" {
+			dataField = `"email":"` + dataEmail + `",`
+		}
+		return []byte(`{"status":"SUCCESS",` + topField + `"command":{"name":"usage","data":{` + dataField + `"groups":[{"name":"Gemini Models","description":"Gemini Neon","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"` + reset + `"}]}]}}}`)
+	}
+
+	rejectCases := []struct {
+		name      string
+		topEmail  string
+		dataEmail string
+	}{
+		{name: "both_empty", topEmail: "", dataEmail: ""},
+		{name: "both_whitespace", topEmail: "   ", dataEmail: `\t `},
+		{name: "top_mismatch", topEmail: "other@example.invalid", dataEmail: ""},
+		{name: "data_mismatch", topEmail: "", dataEmail: "other@example.invalid"},
+		{name: "top_matches_data_mismatches", topEmail: account, dataEmail: "other@example.invalid"},
+		{name: "top_mismatches_data_matches", topEmail: "other@example.invalid", dataEmail: account},
+	}
+	for _, tc := range rejectCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			raw := buildDoc(tc.topEmail, tc.dataEmail)
+			if readings, err := parseUsageWithReason(raw, account, grant, now.UnixMilli()); !errors.Is(err, quotaEmailMismatch) || len(readings) != 0 {
+				t.Fatalf("parseUsageWithReason(%s) = (%+v, %v), want (nil, quotaEmailMismatch)", tc.name, readings, err)
+			}
+			if local := parseLocalUsage(raw, account, grant, now.UnixMilli()); local != nil {
+				t.Fatalf("parseLocalUsage(%s) = %+v, want nil", tc.name, local)
+			}
+		})
+	}
+
+	acceptCases := []struct {
+		name      string
+		topEmail  string
+		dataEmail string
+	}{
+		{name: "top_only_matches", topEmail: account, dataEmail: ""},
+		{name: "data_only_matches", topEmail: "", dataEmail: account},
+		{name: "both_match_case_insensitive", topEmail: strings.ToUpper(account), dataEmail: " " + account + " "},
+	}
+	for _, tc := range acceptCases {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			raw := buildDoc(tc.topEmail, tc.dataEmail)
+			readings, err := parseUsageWithReason(raw, account, grant, now.UnixMilli())
+			if err != nil || len(readings) != 1 {
+				t.Fatalf("parseUsageWithReason(%s) = (%+v, %v), want 1 reading and nil err", tc.name, readings, err)
+			}
+			local := parseLocalUsage(raw, account, grant, now.UnixMilli())
+			if len(local) != 1 {
+				t.Fatalf("parseLocalUsage(%s) = %+v, want 1 local reading", tc.name, local)
+			}
+		})
+	}
+}
+

@@ -167,20 +167,67 @@ func logIDs(path, login string) ([]string, bool) {
 	var ids []string
 	var total int64
 	authenticated, valid := false, true
+	const authMarker = "applyAuthResult:"
+	authMarkerBytes := []byte(authMarker)
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := reader.ReadSlice('\n')
 		total += int64(len(line))
 		if total > maxDesktopLogBytes {
 			return ids, false
 		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if bytes.Contains(line, authMarkerBytes) {
+				valid = false
+			}
+			var tail []byte
+			if keep := len(authMarkerBytes) - 1; len(line) > keep {
+				tail = append(tail[:0], line[len(line)-keep:]...)
+			} else {
+				tail = append(tail[:0], line...)
+			}
+			for errors.Is(err, bufio.ErrBufferFull) {
+				var chunk []byte
+				chunk, err = reader.ReadSlice('\n')
+				total += int64(len(chunk))
+				if total > maxDesktopLogBytes {
+					return ids, false
+				}
+				if valid {
+					if bytes.Contains(chunk, authMarkerBytes) {
+						valid = false
+					} else if len(tail) > 0 && len(chunk) > 0 {
+						prefixLen := min(len(chunk), len(authMarkerBytes)-1)
+						combined := append(append([]byte(nil), tail...), chunk[:prefixLen]...)
+						if bytes.Contains(combined, authMarkerBytes) {
+							valid = false
+						}
+					}
+					if keep := len(authMarkerBytes) - 1; len(chunk) >= keep {
+						tail = append(tail[:0], chunk[len(chunk)-keep:]...)
+					} else {
+						tail = append(tail, chunk...)
+						if len(tail) > keep {
+							tail = tail[len(tail)-keep:]
+						}
+					}
+				}
+			}
+			if errors.Is(err, io.EOF) {
+				return ids, valid && authenticated
+			}
+			if err != nil {
+				return ids, false
+			}
+			continue
+		}
 		if errors.Is(err, io.EOF) {
-			return ids, valid && authenticated && len(line) == 0
+			return ids, valid && authenticated
 		}
 		if err != nil {
 			return ids, false
 		}
 		line = bytes.TrimRight(line, "\r\n")
-		if bytes.Contains(line, []byte("applyAuthResult:")) {
+		if bytes.Contains(line, authMarkerBytes) {
 			match := consumer.FindSubmatch(line)
 			valid = valid && match != nil && normalize(string(match[1])) == login
 			authenticated = true

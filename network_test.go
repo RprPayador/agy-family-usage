@@ -245,7 +245,7 @@ func TestReadReportConcurrentCheckAndFreshQuotaCacheReuse(t *testing.T) {
 	}
 
 	reset := now.Add(3 * 24 * time.Hour).UTC()
-	rawUsage := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[` +
+	rawUsage := []byte(`{"status":"SUCCESS","email":"` + account + `","command":{"name":"usage","data":{"groups":[` +
 		`{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Carbon","buckets":[` +
 		`{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.8,"reset_time":"` + reset.Format(time.RFC3339) + `"}]}]}}}`)
 
