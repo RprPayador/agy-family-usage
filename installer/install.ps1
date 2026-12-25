@@ -1,4 +1,4 @@
-[CmdletBinding(PositionalBinding = $false)]
+﻿[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$Invite = $env:AGY_USAGE_INVITE,
     [string]$Source = $(if ($env:AGY_USAGE_SOURCE) { $env:AGY_USAGE_SOURCE } else { 'auto' }),
@@ -473,6 +473,55 @@ function Expand-ZipSafely {
     }
 }
 
+function Format-Win32Arg {
+    param(
+        [Parameter(Mandatory = $true)][string]$Value
+    )
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
+function Test-SupportsInviteStdin {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExePath
+    )
+
+    foreach ($probeArgs in @('--help', 'join --help')) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $ExePath
+        $psi.Arguments = $probeArgs
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        try {
+            if (-not $proc.Start()) {
+                continue
+            }
+            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
+            if (-not $proc.WaitForExit(5000)) {
+                try { $proc.Kill() } catch {}
+                continue
+            }
+            $outText = $stdoutTask.GetAwaiter().GetResult()
+            $errText = $stderrTask.GetAwaiter().GetResult()
+            if (("$outText`n$errText") -match '--invite-stdin') {
+                return $true
+            }
+        } catch {
+            continue
+        } finally {
+            $proc.Dispose()
+        }
+    }
+    return $false
+}
+
 function Invoke-JoinWithStdin {
     param(
         [Parameter(Mandatory = $true)][string]$ExePath,
@@ -481,8 +530,7 @@ function Invoke-JoinWithStdin {
         [Parameter(Mandatory = $true)][string]$InviteText
     )
 
-    $escapedScope = $ScopeValue -replace '"', '\"'
-    $argLine = "join --invite-stdin --scope `"$escapedScope`""
+    $argLine = "join --invite-stdin --scope $(Format-Win32Arg -Value $ScopeValue)"
     if ($DisableHistory) {
         $argLine += ' --history=false'
     }
@@ -504,6 +552,50 @@ function Invoke-JoinWithStdin {
         $stderrTask = $proc.StandardError.ReadToEndAsync()
         $proc.StandardInput.WriteLine($InviteText)
         $proc.StandardInput.Close()
+        $proc.WaitForExit()
+        $outText = $stdoutTask.GetAwaiter().GetResult()
+        $errText = $stderrTask.GetAwaiter().GetResult()
+        $combined = @($outText, $errText) | Where-Object { -not [string]::IsNullOrEmpty($_) }
+        return [PSCustomObject]@{
+            ExitCode = $proc.ExitCode
+            Output   = ($combined -join "`n")
+        }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
+function Invoke-JoinCommand {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExePath,
+        [Parameter(Mandatory = $true)][string]$ScopeValue,
+        [Parameter(Mandatory = $true)][bool]$DisableHistory,
+        [Parameter(Mandatory = $true)][string]$InviteText
+    )
+
+    if (Test-SupportsInviteStdin -ExePath $ExePath) {
+        return Invoke-JoinWithStdin -ExePath $ExePath -ScopeValue $ScopeValue -DisableHistory $DisableHistory -InviteText $InviteText
+    }
+
+    $argLine = "join --invite $(Format-Win32Arg -Value $InviteText) --scope $(Format-Win32Arg -Value $ScopeValue)"
+    if ($DisableHistory) {
+        $argLine += ' --history=false'
+    }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $ExePath
+    $psi.Arguments = $argLine
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    try {
+        [void]$proc.Start()
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
         $proc.WaitForExit()
         $outText = $stdoutTask.GetAwaiter().GetResult()
         $errText = $stderrTask.GetAwaiter().GetResult()
@@ -617,7 +709,7 @@ try {
             Write-Output "  - 加入家庭组:   跳过 (-NoJoin)"
         } elseif ($Invite) {
             $histFlag = if ($NoHistory) { ' --history=false' } else { '' }
-            Write-Output "  - 加入家庭组:   将执行 agy-usage.exe join --invite-stdin --scope $Scope$histFlag（邀请串将通过标准输入管道传入）"
+            Write-Output "  - 加入家庭组:   将执行 agy-usage.exe join --scope $Scope$histFlag（支持 --invite-stdin 时优先经标准输入管道传入，旧版本自动回退至 --invite）"
         } else {
             Write-Output "  - 加入家庭组:   安装后将交互询问邀请串（直接回车跳过）"
         }
@@ -714,7 +806,7 @@ try {
     $histLabel = if ($NoHistory) { '关闭' } else { '开启' }
     Write-Output ""
     Write-Output "正在执行加入家庭组（上报范围: $Scope，7天历史回填: $histLabel）..."
-    $joinResult = Invoke-JoinWithStdin -ExePath $JoinExe -ScopeValue $Scope -DisableHistory ([bool]$NoHistory) -InviteText $finalInvite
+    $joinResult = Invoke-JoinCommand -ExePath $JoinExe -ScopeValue $Scope -DisableHistory ([bool]$NoHistory) -InviteText $finalInvite
     $joinRaw = $joinResult.Output
     $joinCode = $joinResult.ExitCode
 

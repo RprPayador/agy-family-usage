@@ -1035,7 +1035,20 @@ function runCommand(exe, args, options = {}) {
     encoding: 'utf8',
     windowsHide: true,
     ...(options.input !== undefined ? { input: options.input } : {}),
+    ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
   });
+}
+
+function supportsInviteStdin(joinExe) {
+  for (const probeArgs of [['--help'], ['join', '--help']]) {
+    const res = runCommand(joinExe, probeArgs, { timeout: 5000 });
+    if (res.error) continue;
+    const output = `${res.stdout || ''}\n${res.stderr || ''}`;
+    if (output.includes('--invite-stdin')) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function installIntoAgy(agyExe, targetDir, target) {
@@ -1144,13 +1157,18 @@ async function runJoinFlow(targetDir, opts, target) {
     await chmod(joinExe, 0o755).catch(() => {});
   }
 
-  const joinArgs = ['join', '--invite-stdin', '--scope', opts.scope];
+  const useStdin = supportsInviteStdin(joinExe);
+  const joinArgs = useStdin
+    ? ['join', '--invite-stdin', '--scope', opts.scope]
+    : ['join', '--invite', invite, '--scope', opts.scope];
   if (!opts.history) {
     joinArgs.push('--history=false');
   }
 
   console.log(`\n正在执行加入家庭组（上报范围: ${opts.scope}，7天历史回填: ${opts.history ? '开启' : '关闭'}）...`);
-  const res = runCommand(joinExe, joinArgs, { input: `${invite}\n` });
+  const res = useStdin
+    ? runCommand(joinExe, joinArgs, { input: `${invite}\n` })
+    : runCommand(joinExe, joinArgs);
   const stdout = (res.stdout || '').trim();
   const stderr = (res.stderr || '').trim();
 
@@ -1296,7 +1314,7 @@ async function main() {
         console.log('  - 加入家庭组:   跳过 (--no-join)');
       } else if (opts.invite) {
         console.log(
-          `  - 加入家庭组:   将执行 ${target.binaryName} join --invite-stdin --scope ${opts.scope}${opts.history ? '' : ' --history=false'}（邀请串将通过标准输入管道传入）`
+          `  - 加入家庭组:   将执行 ${target.binaryName} join --scope ${opts.scope}${opts.history ? '' : ' --history=false'}（支持 --invite-stdin 时优先经标准输入管道传入，旧版本自动回退至 --invite）`
         );
       } else {
         console.log('  - 加入家庭组:   安装后将交互询问邀请串（直接回车跳过）');
@@ -1359,6 +1377,7 @@ export {
   findAgyInFilteredPath,
   inspectZipBuffer,
   runJoinFlow,
+  supportsInviteStdin,
   validateTargetDirForReplacement,
   validateZipEntryPath,
 };

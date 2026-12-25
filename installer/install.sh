@@ -512,6 +512,41 @@ PY
   return 0
 }
 
+supports_invite_stdin() {
+  local join_bin="$1"
+  local help_out=""
+  help_out="$("$join_bin" --help 2>&1 || true)"
+  if [[ "$help_out" == *"--invite-stdin"* ]]; then
+    return 0
+  fi
+  help_out="$("$join_bin" join --help 2>&1 || true)"
+  if [[ "$help_out" == *"--invite-stdin"* ]]; then
+    return 0
+  fi
+  return 1
+}
+
+run_join_command() {
+  local join_bin="$1"
+  local invite_text="$2"
+  local scope_val="$3"
+  local history_flag="$4"
+  local join_args=()
+  if supports_invite_stdin "$join_bin"; then
+    join_args=(join --invite-stdin --scope "$scope_val")
+    if [[ "$history_flag" != "1" ]]; then
+      join_args+=(--history=false)
+    fi
+    printf '%s\n' "$invite_text" | "$join_bin" "${join_args[@]}" 2>&1
+  else
+    join_args=(join --invite "$invite_text" --scope "$scope_val")
+    if [[ "$history_flag" != "1" ]]; then
+      join_args+=(--history=false)
+    fi
+    "$join_bin" "${join_args[@]}" 2>&1
+  fi
+}
+
 describe_join_state() {
   case "$1" in
     sent) echo "已加入家庭组并完成首次上报" ;;
@@ -658,7 +693,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
     if [[ "$HISTORY" != "1" ]]; then
       HIST_FLAG=" --history=false"
     fi
-    echo "  - 加入家庭组:   将执行 agy-usage join --invite-stdin --scope ${SCOPE}${HIST_FLAG}（邀请串将通过标准输入管道传入）"
+    echo "  - 加入家庭组:   将执行 agy-usage join --scope ${SCOPE}${HIST_FLAG}（支持 --invite-stdin 时优先经标准输入管道传入，旧版本自动回退至 --invite）"
   else
     echo "  - 加入家庭组:   安装后将交互询问邀请串（直接回车跳过）"
   fi
@@ -764,17 +799,15 @@ if [[ ! -x "$JOIN_BIN" ]]; then
   JOIN_BIN="${TARGET_DIR}/agy-usage"
 fi
 
-JOIN_ARGS=(join --invite-stdin --scope "$SCOPE")
 HIST_LABEL="开启"
 if [[ "$HISTORY" != "1" ]]; then
-  JOIN_ARGS+=(--history=false)
   HIST_LABEL="关闭"
 fi
 
 echo ""
 echo "正在执行加入家庭组（上报范围: ${SCOPE}，7天历史回填: ${HIST_LABEL}）..."
 set +e
-JOIN_OUT="$(printf '%s\n' "$INVITE" | "$JOIN_BIN" "${JOIN_ARGS[@]}" 2>&1)"
+JOIN_OUT="$(run_join_command "$JOIN_BIN" "$INVITE" "$SCOPE" "$HISTORY")"
 JOIN_CODE=$?
 set -e
 JOIN_STATE="$(printf '%s' "$JOIN_OUT" | sed -n 's/.*"state"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"

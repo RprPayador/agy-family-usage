@@ -22,6 +22,7 @@ import {
   findAgyExe,
   inspectZipBuffer,
   runJoinFlow,
+  supportsInviteStdin,
   validateTargetDirForReplacement,
 } from './bin/cli.mjs';
 
@@ -446,8 +447,8 @@ test('install.sh validate_target_dir blocks dangerous dirs, symlinks, and non-pl
 // Requirement 4: --invite-stdin piping (no plaintext invite in argv or tmp)
 // ============================================================================
 
-test('cli.mjs runJoinFlow passes invite only via stdin and never in argv', async () => {
-  const tmp = await mkdtemp(path.join(os.tmpdir(), 'agy-sec-join-'));
+test('cli.mjs runJoinFlow uses --invite-stdin when supported and never puts invite in argv', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'agy-sec-join-stdin-'));
   try {
     const targetDir = path.join(tmp, 'plugin');
     await mkdir(targetDir, { recursive: true });
@@ -458,12 +459,19 @@ test('cli.mjs runJoinFlow passes invite only via stdin and never in argv', async
       fakeBin,
       `#!/usr/bin/env node
 import { readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('--help')) {
+  console.error('  agy-usage join --invite-stdin [--scope cli,desktop] [--history=false]');
+  process.exit(2);
+}
 const stdin = readFileSync(0, 'utf8');
-writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ argv: process.argv.slice(2), stdin }));
+writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ argv: args, stdin }));
 console.log(JSON.stringify({ state: 'sent' }));
 `
     );
     await chmod(fakeBin, 0o755);
+
+    assert.equal(supportsInviteStdin(fakeBin), true);
 
     const secretInvite = 'https://example.invalid/#0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
     const ok = await runJoinFlow(
@@ -482,11 +490,143 @@ console.log(JSON.stringify({ state: 'sent' }));
   }
 });
 
+test('cli.mjs runJoinFlow falls back to --invite for legacy binaries without --invite-stdin', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'agy-sec-join-legacy-'));
+  try {
+    const targetDir = path.join(tmp, 'plugin');
+    await mkdir(targetDir, { recursive: true });
+
+    const captureFile = path.join(tmp, 'captured.json');
+    const fakeLegacyBin = path.join(targetDir, 'agy-usage');
+    await writeFile(
+      fakeLegacyBin,
+      `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('--help')) {
+  console.error('  agy-usage join --invite "<server>#<token>" [--scope cli,desktop] [--history=false]');
+  process.exit(2);
+}
+if (args.includes('--invite-stdin')) {
+  console.error('flag provided but not defined: -invite-stdin');
+  process.exit(2);
+}
+writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ argv: args }));
+console.log(JSON.stringify({ state: 'sent' }));
+`
+    );
+    await chmod(fakeLegacyBin, 0o755);
+
+    assert.equal(supportsInviteStdin(fakeLegacyBin), false);
+
+    const secretInvite = 'https://example.invalid/#legacy-fallback-token-0123456789abcdef';
+    const ok = await runJoinFlow(
+      targetDir,
+      { invite: secretInvite, scope: 'cli,desktop', history: false },
+      DARWIN_TARGET
+    );
+    assert.equal(ok, true);
+
+    const captured = JSON.parse(await readFile(captureFile, 'utf8'));
+    assert.deepEqual(captured.argv, [
+      'join',
+      '--invite',
+      secretInvite,
+      '--scope',
+      'cli,desktop',
+      '--history=false',
+    ]);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('install.sh run_join_command probes capability: prefers --invite-stdin and falls back to --invite', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'agy-sh-join-probe-'));
+  try {
+    const secretInvite = 'https://example.invalid/#sh-probe-token-0123456789abcdef';
+
+    // 1. Binary supporting --invite-stdin
+    const modernCapture = path.join(tmp, 'modern.json');
+    const modernBin = path.join(tmp, 'agy-usage-modern');
+    await writeFile(
+      modernBin,
+      `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('--help')) {
+  console.error('  agy-usage join --invite-stdin [--scope cli,desktop]');
+  process.exit(2);
+}
+const stdin = readFileSync(0, 'utf8');
+writeFileSync(${JSON.stringify(modernCapture)}, JSON.stringify({ argv: args, stdin }));
+console.log(JSON.stringify({ state: 'sent' }));
+`
+    );
+    await chmod(modernBin, 0o755);
+
+    const modernRes = runInstallShSnippet(
+      `run_join_command "${modernBin}" "${secretInvite}" "cli,desktop" "1"`
+    );
+    assert.equal(modernRes.status, 0, modernRes.stderr);
+    const modernData = JSON.parse(await readFile(modernCapture, 'utf8'));
+    assert.deepEqual(modernData.argv, ['join', '--invite-stdin', '--scope', 'cli,desktop']);
+    assert.equal(modernData.argv.join(' ').includes(secretInvite), false);
+    assert.equal(modernData.stdin.trim(), secretInvite);
+
+    // 2. Legacy v0.4.20-like binary without --invite-stdin
+    const legacyCapture = path.join(tmp, 'legacy.json');
+    const legacyBin = path.join(tmp, 'agy-usage-legacy');
+    await writeFile(
+      legacyBin,
+      `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('--help')) {
+  console.error('  agy-usage join --invite "<server>#<token>" [--scope cli,desktop]');
+  process.exit(2);
+}
+if (args.includes('--invite-stdin')) {
+  console.error('flag provided but not defined: -invite-stdin');
+  process.exit(2);
+}
+writeFileSync(${JSON.stringify(legacyCapture)}, JSON.stringify({ argv: args }));
+console.log(JSON.stringify({ state: 'sent' }));
+`
+    );
+    await chmod(legacyBin, 0o755);
+
+    const legacyRes = runInstallShSnippet(
+      `run_join_command "${legacyBin}" "${secretInvite}" "cli,desktop" "0"`
+    );
+    assert.equal(legacyRes.status, 0, legacyRes.stderr);
+    const legacyData = JSON.parse(await readFile(legacyCapture, 'utf8'));
+    assert.deepEqual(legacyData.argv, [
+      'join',
+      '--invite',
+      secretInvite,
+      '--scope',
+      'cli,desktop',
+      '--history=false',
+    ]);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
 // ============================================================================
 // Static structural checks for install.ps1 & install.sh
 // ============================================================================
 
-test('install.ps1 contains all required security guardrails and uses --invite-stdin', async () => {
+test('install.ps1 preserves UTF-8 BOM for Windows PowerShell 5.1 compatibility', async () => {
+  const raw = await readFile(INSTALL_PS1);
+  assert.ok(raw.length >= 3, 'install.ps1 should not be empty');
+  assert.equal(raw[0], 0xef, 'install.ps1 byte 0 must be 0xEF (UTF-8 BOM)');
+  assert.equal(raw[1], 0xbb, 'install.ps1 byte 1 must be 0xBB (UTF-8 BOM)');
+  assert.equal(raw[2], 0xbf, 'install.ps1 byte 2 must be 0xBF (UTF-8 BOM)');
+});
+
+test('install.ps1 contains all required security guardrails and --invite-stdin probe with fallback', async () => {
   const ps1 = await readFile(INSTALL_PS1, 'utf8');
 
   // Req 1: Get-Command -CommandType Application and CWD check
@@ -505,16 +645,20 @@ test('install.ps1 contains all required security guardrails and uses --invite-st
   assert.match(ps1, /ReparsePoint/);
   assert.match(ps1, /plugin\.json/);
 
-  // Req 4: --invite-stdin via Process StandardInput, no --invite passed to join
+  // Req 4: Capability probe + --invite-stdin via Process StandardInput + legacy fallback
+  assert.match(ps1, /function Test-SupportsInviteStdin/);
+  assert.match(ps1, /function Invoke-JoinCommand/);
   assert.match(ps1, /join --invite-stdin --scope/);
   assert.match(ps1, /StandardInput\.WriteLine/);
-  assert.doesNotMatch(ps1, /@\(\s*'join'\s*,\s*'--invite'/);
+  assert.match(ps1, /join --invite \$\(Format-Win32Arg/);
 });
 
-test('install.sh does not pass plaintext --invite to agy-usage join and avoids bash here-string temp files', async () => {
+test('install.sh probes --invite-stdin capability and avoids bash here-string temp files', async () => {
   const sh = await readFile(INSTALL_SH, 'utf8');
-  assert.match(sh, /JOIN_ARGS=\(join --invite-stdin --scope "\$SCOPE"\)/);
-  assert.match(sh, /printf '%s\\n' "\$INVITE" \| "\$JOIN_BIN" "\$\{JOIN_ARGS\[@\]\}"/);
-  assert.doesNotMatch(sh, /JOIN_ARGS=\(join --invite /);
-  assert.doesNotMatch(sh, /<<<\s*"\$INVITE"/);
+  assert.match(sh, /supports_invite_stdin\(\)/);
+  assert.match(sh, /run_join_command\(\)/);
+  assert.match(sh, /join_args=\(join --invite-stdin --scope "\$scope_val"\)/);
+  assert.match(sh, /printf '%s\\n' "\$invite_text" \| "\$join_bin" "\$\{join_args\[@\]\}"/);
+  assert.match(sh, /join_args=\(join --invite "\$invite_text" --scope "\$scope_val"\)/);
+  assert.doesNotMatch(sh, /<<<\s*"\$(INVITE|invite_text)"/);
 });
