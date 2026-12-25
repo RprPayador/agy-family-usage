@@ -1598,11 +1598,19 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 
 func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, login string, book anchorBook, since, now time.Time) (map[string]call, map[string]int, map[string]bool) {
 	skips := map[string]int{}
+	if audit := runEnvAudit(); audit.Blocked {
+		skips[proxyEnvBlocked.Error()]++
+		return map[string]call{}, skips, nil
+	}
 	rejectedIDs := map[string]bool{}
 	owners := map[string]string{}
 	var sources []string
 	if selected.CLI {
-		sources = dirs.cliDirs()
+		if detectEnvSignInOverride(environSource()) != "" {
+			skips["env-signin-override"]++
+		} else {
+			sources = dirs.cliDirs()
+		}
 	}
 	for _, dir := range sources {
 		folder := filepath.Join(dir, "log")
