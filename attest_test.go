@@ -428,6 +428,33 @@ func TestAttestChallengeExpiredAutoRetryOnce(t *testing.T) {
 			t.Fatalf("expected at most 1 retry (2 total calls), got %d", got)
 		}
 	})
+
+	t.Run("non-challenge 409 without X-Magpie-Integrity header does not retry", func(t *testing.T) {
+		clearChallengeCache()
+		t.Cleanup(clearChallengeCache)
+
+		rep := testIntegrityReport()
+		prevIntegrity := integrityOverride
+		integrityOverride = func() integrityReport { return rep }
+		t.Cleanup(func() { integrityOverride = prevIntegrity })
+
+		var usageCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			usageCalls.Add(1)
+			w.WriteHeader(http.StatusConflict)
+		}))
+		t.Cleanup(srv.Close)
+
+		member := testAttestMember(srv.URL)
+		snap := snapshot{Basis: basis, At: time.Now().UnixMilli()}
+		err := member.post(context.Background(), "/v1/usage", member.Upload, &snap, nil)
+		if !errors.Is(err, offline) {
+			t.Fatalf("expected offline for non-challenge 409, got %v", err)
+		}
+		if got := usageCalls.Load(); got != 1 {
+			t.Fatalf("expected no retry on non-challenge 409 (1 call), got %d", got)
+		}
+	})
 }
 
 func TestAttestLegacyServerWithoutChallengeRemainsCompatible(t *testing.T) {

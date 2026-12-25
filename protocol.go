@@ -646,15 +646,11 @@ func isChallengeRetryResponse(resp *http.Response) bool {
 	if resp == nil {
 		return false
 	}
+	if resp.StatusCode != http.StatusConflict && resp.StatusCode != http.StatusForbidden {
+		return false
+	}
 	integrityHdr := strings.ToLower(strings.TrimSpace(resp.Header.Get(hdrIntegrityResult)))
-	if resp.StatusCode == http.StatusConflict {
-		return true
-	}
-	if resp.StatusCode == http.StatusForbidden &&
-		(integrityHdr == integrityChallengeExpired || integrityHdr == integrityChallengeRequired) {
-		return true
-	}
-	return false
+	return integrityHdr == integrityChallengeExpired || integrityHdr == integrityChallengeRequired
 }
 
 func (member membership) captureChallengeFromResponse(h http.Header) (nonce string, sessionSalt string) {
@@ -924,7 +920,7 @@ func (member *membership) redeemHistory(ctx context.Context, invite, login strin
 		return offline
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 4097))
-	if err != nil || len(body) > 4096 || !strict(body, &result) {
+	if err != nil || len(body) > 4096 || !decodeResponse(body, &result) {
 		return offline
 	}
 	if !isHex(result.Upload, 64) || result.Permit.Salt != digest(secret) || result.Permit.Code != code ||
