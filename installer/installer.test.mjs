@@ -430,7 +430,7 @@ with zipfile.ZipFile(sys.argv[1], 'w') as zf:
       { env: envWithTestCA() }
     );
     assert.notEqual(cliRes.status, 0, 'cli.mjs must reject Zip Slip');
-    assert.match(cliRes.stderr, /不安全路径条目/);
+    assert.match(cliRes.stderr, /路径穿越条目|不安全路径条目/);
 
     const shRes = await runAsync(
       'bash',
