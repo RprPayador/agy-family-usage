@@ -498,7 +498,22 @@ describe('All install.sh Ed25519 Verifier Backends', () => {
   });
 });
 
-describe('install.ps1 Embedded C# RFC 8032 Ed25519 Verifier (compiled via dotnet)', () => {
+describe('install.ps1 Encoding & Embedded C# RFC 8032 Ed25519 Verifier (compiled via dotnet)', () => {
+  test('installer/install.ps1 starts with UTF-8 BOM (EF BB BF) for Windows PowerShell 5.1', async () => {
+    const raw = await fs.readFile(PS1_PATH);
+    assert.ok(raw.length >= 3, 'install.ps1 must be at least 3 bytes');
+    assert.deepEqual(
+      [raw[0], raw[1], raw[2]],
+      [0xef, 0xbb, 0xbf],
+      `install.ps1 must begin with UTF-8 BOM (EF BB BF), got ${raw.subarray(0, 3).toString('hex')}`
+    );
+    assert.notDeepEqual(
+      [raw[3], raw[4], raw[5]],
+      [0xef, 0xbb, 0xbf],
+      'install.ps1 must not contain a duplicated UTF-8 BOM'
+    );
+  });
+
   test('compiles and passes RFC 8032 vectors & real agy-release manifest verification', async () => {
     const ps1Src = await fs.readFile(PS1_PATH, 'utf8');
     const csMatch = ps1Src.match(/\$ed25519Cs\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@/);
