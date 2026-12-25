@@ -398,7 +398,7 @@ func TestLocalQuotaOverlayAnd5hAndUntriggered(test *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	reset := now.Add(5 * 24 * time.Hour).UTC()
 	sessReset := now.Add(2 * time.Hour).UTC()
-	raw := []byte(`{"status":"SUCCESS","email":"` + account + `","command":{"name":"usage","data":{"groups":[` +
+	raw := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[` +
 		`{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Hydrogen","buckets":[` +
 		`{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.8967,"reset_time":"` + reset.Format(time.RFC3339) + `"},` +
 		`{"id":"gemini-5h","window":"5h","remaining_fraction":0.85,"reset_time":"` + sessReset.Format(time.RFC3339) + `"}]},` +
@@ -487,7 +487,7 @@ func TestViewOnlyReadOnlyPersonalScan(test *testing.T) {
 		test.Fatal(err)
 	}
 	reset := now.Add(3 * 24 * time.Hour).Truncate(time.Second)
-	rawUsage := []byte(`{"status":"SUCCESS","email":"` + account + `","command":{"name":"usage","data":{"groups":[` +
+	rawUsage := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[` +
 		`{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Hydrogen","buckets":[` +
 		`{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9,"reset_time":"` + reset.UTC().Format(time.RFC3339) + `"},` +
 		`{"id":"gemini-5h","window":"5h","remaining_fraction":0.95,"reset_time":"` + now.Add(time.Hour).UTC().Format(time.RFC3339) + `"}]}]}}}`)
@@ -742,7 +742,7 @@ func TestCarbonUltraPoolMatchingPricingAndViewOnlyPersonal(test *testing.T) {
 	// 3. Both readingAcceptsModel (collect.go) and poolAcceptsModel (personal.go) accept
 	// gemini-4-carbon-ultra under Gemini when `agy usage` only lists "Gemini Carbon" -> "gemini-4-carbon".
 	reset := now.Add(3 * 24 * time.Hour).Truncate(time.Second)
-	rawUsage := []byte(`{"status":"SUCCESS","email":"` + account + `","command":{"name":"usage","data":{"groups":[` +
+	rawUsage := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[` +
 		`{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)","buckets":[` +
 		`{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.85,"reset_time":"` + reset.UTC().Format(time.RFC3339) + `"}]},` +
 		`{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5","buckets":[` +

@@ -529,24 +529,16 @@ func TestQuotaDiagnosticCodesWhenBothLocalAndServerFail(t *testing.T) {
 			wantState: "quota:email_mismatch",
 		},
 		{
-			name: "email_missing",
-			source: func(context.Context, paths) ([]byte, error) {
-				doc := strings.Replace(string(quotaDocument(now)), `"email":"`+account+`",`, "", 1)
-				return []byte(doc), nil
-			},
-			wantState: "quota:email_mismatch",
-		},
-		{
 			name: "no_reset_only_5h_bucket",
 			source: func(context.Context, paths) ([]byte, error) {
-				return []byte(`{"status":"SUCCESS","email":"` + account + `","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Gemini Neon","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.9}]}]}}}`), nil
+				return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Gemini Neon","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.9}]}]}}}`), nil
 			},
 			wantState: "quota:no_reset",
 		},
 		{
 			name: "no_reset_untriggered_weekly",
 			source: func(context.Context, paths) ([]byte, error) {
-				return []byte(`{"status":"SUCCESS","email":"` + account + `","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Gemini Neon","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":1}]}]}}}`), nil
+				return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Gemini Neon","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":1}]}]}}}`), nil
 			},
 			wantState: "quota:no_reset",
 		},

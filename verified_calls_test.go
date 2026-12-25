@@ -382,7 +382,7 @@ func TestViewOnlyReadOnlyPersonalScanPreservesDeletedSessionFromLedger(t *testin
 		t.Fatal(err)
 	}
 	reset := now.Add(3 * 24 * time.Hour).Truncate(time.Second)
-	rawUsage := []byte(`{"status":"SUCCESS","email":"` + account + `","command":{"name":"usage","data":{"groups":[` +
+	rawUsage := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[` +
 		`{"name":"Gemini Models","description":"Models within this group: Gemini Carbon","buckets":[` +
 		`{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9,"reset_time":"` + reset.UTC().Format(time.RFC3339) + `"}]}]}}}`)
 	prevUsage := usageSource
@@ -795,7 +795,7 @@ func TestUpgrade0416RecalculatesLegacyVerifiedCallsWithNewCarbonRates(t *testing
 	}
 
 	reset := now.Add(3 * 24 * time.Hour).UTC().Format(time.RFC3339)
-	localDoc := []byte(`{"status":"SUCCESS","email":"` + account + `","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Carbon, Gemini Argon, Gemini Helium, Gemini Hydrogen, Orchestrator (Carbon)","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"` + reset + `"}]}]}}}`)
+	localDoc := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Carbon, Gemini Argon, Gemini Helium, Gemini Hydrogen, Orchestrator (Carbon)","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"` + reset + `"}]}]}}}`)
 	localPools := choosePools(parseUsage(localDoc, account, grant, now.UnixMilli()), grant, now.UnixMilli())
 
 	poolCases := []struct {

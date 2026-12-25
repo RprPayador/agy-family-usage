@@ -116,7 +116,6 @@ func usageEmailMatches(login string, emails ...string) bool {
 	if login == "" {
 		return false
 	}
-	seen := false
 	for _, email := range emails {
 		normalized := normalize(email)
 		if normalized == "" {
@@ -125,9 +124,8 @@ func usageEmailMatches(login string, emails ...string) bool {
 		if normalized != login {
 			return false
 		}
-		seen = true
 	}
-	return seen
+	return true
 }
 
 func parseUsage(raw []byte, login string, grant permit, now int64) []reading {
