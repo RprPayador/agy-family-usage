@@ -52,7 +52,8 @@ func layout() (paths, error) {
 			local = custom
 		}
 	}
-	data := filepath.Join(local, "agy-family-usage")
+	defaultData := filepath.Join(local, "agy-family-usage")
+	data := defaultData
 	if custom := os.Getenv("AGY_FAMILY_USAGE_DATA"); localPath(custom) {
 		data = custom
 	}
@@ -64,7 +65,7 @@ func layout() (paths, error) {
 	if custom := os.Getenv("XDG_CONFIG_HOME"); localPath(custom) {
 		config = filepath.Join(custom, "magpie")
 	}
-	return paths{home: home, roaming: roaming, local: local, data: data, cache: cache, config: config}, nil
+	return paths{home: home, roaming: roaming, local: local, data: data, defaultData: defaultData, cache: cache, config: config}, nil
 }
 
 // save persists state files with owner-only permissions (0600 inside a 0700

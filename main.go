@@ -22,10 +22,13 @@ func (dirs paths) engine() familyupdate.Engine {
 	return familyupdate.Engine{Data: dirs.data, Client: clientKind, Version: version, Key: releasePublicKey}
 }
 
+const maxInviteStdinBytes = 4 << 10
+
 func usage() {
 	fmt.Fprintln(os.Stderr, `agy-usage - family usage reporter for Antigravity (agy-bound-week-usd-v3)
 
   agy-usage hook                                  (used by hooks.json)
+  agy-usage join --invite-stdin [--scope cli,desktop] [--history=false]
   agy-usage join --invite "<server>#<token>" [--scope cli,desktop] [--history=false]
   agy-usage sync [--force]
   agy-usage status
@@ -43,12 +46,16 @@ func hasFlag(args []string, name string) bool {
 	return false
 }
 
-func printStatus(st reportStatus) {
+func printStatusTo(w io.Writer, st reportStatus) {
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return
 	}
-	os.Stdout.Write(append(data, '\n'))
+	_, _ = w.Write(append(data, '\n'))
+}
+
+func printStatus(st reportStatus) {
+	printStatusTo(os.Stdout, st)
 }
 
 func parseScope(text string) scope {
@@ -66,26 +73,88 @@ func parseScope(text string) scope {
 	return selected
 }
 
-func runJoin(dirs paths, args []string) {
+func readInviteFromStdin(r io.Reader) (string, error) {
+	if r == nil {
+		return "", fmt.Errorf("missing stdin")
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, maxInviteStdinBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > maxInviteStdinBytes {
+		return "", fmt.Errorf("invite input exceeds %d bytes", maxInviteStdinBytes)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return "", fmt.Errorf("empty invite input")
+	}
+	if strings.ContainsAny(trimmed, "\r\n") {
+		return "", fmt.Errorf("invite input must be a single line")
+	}
+	return trimmed, nil
+}
+
+func resolveJoinArgs(args []string, stdin io.Reader) (string, scope, bool, error) {
 	set := flag.NewFlagSet("join", flag.ContinueOnError)
 	set.SetOutput(io.Discard)
 	invite := set.String("invite", "", "invitation text")
+	inviteStdin := set.Bool("invite-stdin", false, "read invitation text from standard input")
 	scopeText := set.String("scope", "cli,desktop", "cli,desktop")
 	_ = set.Bool("consent", false, "")
 	history := set.Bool("history", true, "include eligible history in the last seven days if the invitation allows it")
-	if err := set.Parse(args); err != nil || strings.TrimSpace(*invite) == "" {
-		printStatus(reportStatus{State: "invite"})
-		os.Exit(2)
+	if err := set.Parse(args); err != nil {
+		return "", scope{}, false, err
 	}
-	st, err := dirs.joinHistory(*invite, parseScope(*scopeText), *history)
+	inviteFlagSet := false
+	set.Visit(func(f *flag.Flag) {
+		if f.Name == "invite" {
+			inviteFlagSet = true
+		}
+	})
+	if *inviteStdin && inviteFlagSet {
+		return "", scope{}, false, fmt.Errorf("--invite and --invite-stdin are mutually exclusive")
+	}
+	var inviteText string
+	if *inviteStdin {
+		var err error
+		inviteText, err = readInviteFromStdin(stdin)
+		if err != nil {
+			return "", scope{}, false, err
+		}
+	} else {
+		inviteText = strings.TrimSpace(*invite)
+		if inviteText == "" {
+			return "", scope{}, false, fmt.Errorf("missing invite")
+		}
+	}
+	return inviteText, parseScope(*scopeText), *history, nil
+}
+
+func executeJoin(dirs paths, args []string, stdin io.Reader, stdout io.Writer, joinFn func(string, scope, bool) (reportStatus, error), watchFn func()) int {
+	inviteText, selected, history, err := resolveJoinArgs(args, stdin)
+	if err != nil {
+		printStatusTo(stdout, reportStatus{State: "invite"})
+		return 2
+	}
+	st, err := joinFn(inviteText, selected, history)
 	if err != nil {
 		st.State = err.Error()
 	}
-	printStatus(st)
+	printStatusTo(stdout, st)
 	if err != nil {
-		os.Exit(1)
+		return 1
 	}
-	dirs.startWatch()
+	if watchFn != nil {
+		watchFn()
+	}
+	return 0
+}
+
+func runJoin(dirs paths, args []string) {
+	code := executeJoin(dirs, args, os.Stdin, os.Stdout, dirs.joinHistory, dirs.startWatch)
+	if code != 0 {
+		os.Exit(code)
+	}
 }
 
 func (dirs paths) handleHookPayload(raw []byte, now time.Time) {

@@ -20,20 +20,28 @@ import (
 
 const account = "a@example.invalid"
 
-// TestProtocolParity keeps the copied protocol in lockstep with the original
-// Magpie family plugin: both speak the exact same agy-bound-week-usd-v3 wire
-// contract.
+// TestProtocolParity keeps the copied protocol in lockstep with the downstream
+// Magpie family plugin copy when available. Set MAGPIE_FAMILY_USAGE_DIR to
+// point at magpie-plus/community-plugins/family-usage explicitly.
 func TestProtocolParity(t *testing.T) {
 	ours, err := os.ReadFile("protocol.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	theirs, err := os.ReadFile(filepath.Join("..", "family-usage", "protocol.go"))
+	envDir := strings.TrimSpace(os.Getenv("MAGPIE_FAMILY_USAGE_DIR"))
+	target := filepath.Join("..", "family-usage", "protocol.go")
+	if envDir != "" {
+		target = filepath.Join(envDir, "protocol.go")
+	}
+	theirs, err := os.ReadFile(target)
 	if err != nil {
-		t.Skipf("family-usage protocol unavailable: %v", err)
+		if envDir != "" {
+			t.Fatalf("MAGPIE_FAMILY_USAGE_DIR=%q: failed to read %s: %v", envDir, target, err)
+		}
+		t.Skipf("standalone repo: %s unavailable (%v); set MAGPIE_FAMILY_USAGE_DIR to verify parity against magpie-plus/community-plugins/family-usage", target, err)
 	}
 	if !bytes.Equal(ours, theirs) {
-		t.Fatal("protocol.go drifted from community-plugins/family-usage/protocol.go")
+		t.Fatalf("protocol.go drifted from %s", target)
 	}
 }
 
@@ -195,8 +203,8 @@ func TestResponseEvidenceAndDedupe(t *testing.T) {
 	}}}
 	calls, skips := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, book, now.Add(-time.Hour), now)
 	if len(calls) != 2 {
-		direct := steps(t.Context(), filepath.Join(cli, "conversations", "conv-1.db"), now.Add(-time.Hour), now, func(call) bool { return true })
-		t.Fatalf("expected 2 verified calls, got %d (%+v) skips=%v direct=%d cliDirs=%v", len(calls), calls, skips, len(direct), dirs.cliDirs())
+		direct, _, directErr := steps(t.Context(), filepath.Join(cli, "conversations", "conv-1.db"), now.Add(-time.Hour), now, func(call) bool { return true })
+		t.Fatalf("expected 2 verified calls, got %d (%+v) skips=%v direct=%d directErr=%v cliDirs=%v", len(calls), calls, skips, len(direct), directErr, dirs.cliDirs())
 	}
 	if _, ok := calls["response-logged"]; !ok {
 		t.Fatal("log-verified call missing")
@@ -669,9 +677,9 @@ func TestStepsCheckpointedZeroByteWALWithFreshShmOrWalModTime(t *testing.T) {
 			if err := os.Chtimes(dbPath+freshSidecar, now, now); err != nil {
 				t.Fatal(err)
 			}
-			got := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
-			if len(got) != 1 || got[0].ID != "resp-wal-fresh-00001" {
-				t.Fatalf("expected steps() to read checkpointed .db with fresh %s, got %+v", freshSidecar, got)
+			got, missingMeta, err := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
+			if err != nil || missingMeta != 0 || len(got) != 1 || got[0].ID != "resp-wal-fresh-00001" {
+				t.Fatalf("expected steps() to read checkpointed .db with fresh %s, got=%+v missingMeta=%d err=%v", freshSidecar, got, missingMeta, err)
 			}
 		})
 	}
@@ -1047,12 +1055,159 @@ func TestAddPartRecordsUnpricedModelNamesAndUnknownFallback(t *testing.T) {
 		t.Fatalf("expected 2 unpriced model entries, got %+v", bill.Models)
 	}
 	m0 := bill.Models[0]
-	if m0.Model != "gemini-brand-new-x" || m0.Unpriced != 2 || m0.InputTokens != 2000 || m0.OutputTokens != 500 || m0.CacheTokens != 5500 || !m0.Overlap || !m0.Incomplete || m0.total() != 0 {
+	if m0.Model != "gemini-brand-new" || m0.Unpriced != 2 || m0.InputTokens != 2000 || m0.OutputTokens != 500 || m0.CacheTokens != 5500 || !m0.Overlap || !m0.Incomplete || m0.total() != 0 {
 		t.Fatalf("unexpected aggregated unpriced model entry: %+v", m0)
 	}
 	m1 := bill.Models[1]
 	if m1.Model != "unknown" || m1.Unpriced != 1 || m1.InputTokens != 500 || m1.OutputTokens != 100 || m1.total() != 0 {
 		t.Fatalf("unexpected empty-model fallback entry: %+v", m1)
+	}
+}
+
+func TestNormalizationAndPricing66Vectors(t *testing.T) {
+	prices := loadPrices(t.TempDir())
+
+	type vector struct {
+		input      string
+		wantFamily string
+		wantPriced bool
+		wantIn     float64
+		wantOut    float64
+		wantRead   float64
+	}
+
+	vectors := []vector{
+		// 1-10: Iterative deployment suffix stripping combined with effort/experiment/tiered/trial suffixes.
+		{input: "gemini-4-argon-d-high", wantFamily: "gemini-4-argon", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "gemini-4-argon-d", wantFamily: "gemini-4-argon", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "gemini-4-carbon-a-control", wantFamily: "gemini-4-carbon", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.5},
+		{input: "gemini-4-carbon-d-high", wantFamily: "gemini-4-carbon", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.5},
+		{input: "gemini-4-neon-b-tiered-high", wantFamily: "gemini-4-neon", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.15},
+		{input: "gemini-3.8-flash-n", wantFamily: "gemini-3.8-flash", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.15},
+		{input: "gemini-3.8-flash-n-high", wantFamily: "gemini-3.8-flash", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.15},
+		{input: "gemini-4-helium-x-trial", wantFamily: "gemini-4-helium", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "gemini-4-hydrogen-z-control-high", wantFamily: "gemini-4-hydrogen", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "gemini-4-carbon-ultra-d-high", wantFamily: "gemini-4-carbon-ultra", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.5},
+
+		// 11-16: Case and leading/trailing whitespace normalization.
+		{input: "  GEMINI-4-ARGON-D-HIGH  ", wantFamily: "gemini-4-argon", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "  Gemini-4-Carbon  ", wantFamily: "gemini-4-carbon", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.5},
+		{input: "  Claude-Sonnet-4-6-20260514  ", wantFamily: "claude-sonnet-4-6-20260514", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.3},
+		{input: "  GPT-6.1-Sol-2026-09-29  ", wantFamily: "gpt-6.1-sol-2026-09-29", wantPriced: true, wantIn: 2, wantOut: 10, wantRead: 0.1},
+		{input: "  Claude-Haiku-4-5-20251001  ", wantFamily: "claude-haiku-4-5-20251001", wantPriced: true, wantIn: 1, wantOut: 5, wantRead: 0.1},
+		{input: "  CLAUDE-MYTHOS-5-2-HIGH  ", wantFamily: "claude-fable-5-2", wantPriced: true, wantIn: 8, wantOut: 40, wantRead: 0.2},
+
+		// 17-22: Snapshot date suffix fallback (-YYYYMMDD and -YYYY-MM-DD).
+		{input: "claude-sonnet-4-6-20260514", wantFamily: "claude-sonnet-4-6-20260514", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.3},
+		{input: "gpt-6.1-sol-2026-09-29", wantFamily: "gpt-6.1-sol-2026-09-29", wantPriced: true, wantIn: 2, wantOut: 10, wantRead: 0.1},
+		{input: "claude-opus-5-5-20261001", wantFamily: "claude-opus-5-5-20261001", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "anthropic/claude-sonnet-4.6-20260514-high", wantFamily: "claude-sonnet-4-6-20260514", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.3},
+		{input: "openai/gpt-6.1-sol-2026-09-29-medium", wantFamily: "gpt-6.1-sol-2026-09-29", wantPriced: true, wantIn: 2, wantOut: 10, wantRead: 0.1},
+		{input: "claude-mythos-5-2-20261001", wantFamily: "claude-fable-5-2-20261001", wantPriced: true, wantIn: 8, wantOut: 40, wantRead: 0.2},
+
+		// 23-29: Unified claude-mythos-* -> claude-fable-* mapping in familyID and addPart.
+		{input: "claude-mythos-5", wantFamily: "claude-fable-5", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 1},
+		{input: "claude-mythos-5-1", wantFamily: "claude-fable-5-1", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.25},
+		{input: "claude-mythos-5-2", wantFamily: "claude-fable-5-2", wantPriced: true, wantIn: 8, wantOut: 40, wantRead: 0.2},
+		{input: "claude-mythos-5-2-high", wantFamily: "claude-fable-5-2", wantPriced: true, wantIn: 8, wantOut: 40, wantRead: 0.2},
+		{input: "anthropic/claude-mythos-5.1-extra-high", wantFamily: "claude-fable-5-1", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.25},
+		{input: "Claude Mythos 5.2 (High)", wantFamily: "claude-fable-5-2", wantPriced: true, wantIn: 8, wantOut: 40, wantRead: 0.2},
+		{input: "Claude Mythos 5.1 (Medium)", wantFamily: "claude-fable-5-1", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.25},
+
+		// 30-33: Exact date keys in prices.json preserved without stripping.
+		{input: "claude-haiku-4-5-20251001", wantFamily: "claude-haiku-4-5-20251001", wantPriced: true, wantIn: 1, wantOut: 5, wantRead: 0.1},
+		{input: "claude-opus-4-5-20251101", wantFamily: "claude-opus-4-5-20251101", wantPriced: true, wantIn: 5, wantOut: 25, wantRead: 0.5},
+		{input: "gpt-4o-2024-08-06", wantFamily: "gpt-4o-2024-08-06", wantPriced: true, wantIn: 2.5, wantOut: 10, wantRead: 1.25},
+		{input: "gpt-4o-2024-11-20", wantFamily: "gpt-4o-2024-11-20", wantPriced: true, wantIn: 2.5, wantOut: 10, wantRead: 1.25},
+
+		// 34-36: -exp-MM-DD and -exp keys preserved untouched (not in bundled prices.json).
+		{input: "gemini-2.0-pro-exp-02-05", wantFamily: "gemini-2.0-pro-exp-02-05", wantPriced: false},
+		{input: "gemini-2.5-pro-exp-03-25", wantFamily: "gemini-2.5-pro-exp-03-25", wantPriced: false},
+		{input: "gemini-2.0-flash-exp", wantFamily: "gemini-2.0-flash-exp", wantPriced: false},
+
+		// 37-54: Gemini family aliases, role aliases, display names, prefixes, and experiments.
+		{input: "antigravity/gemini-4-neon-high", wantFamily: "gemini-4-neon", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.15},
+		{input: "agy-cli/gemini-4-hydrogen-tiered-high", wantFamily: "gemini-4-hydrogen", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "agy-cli-plugin/gemini-4-hydrogen-high-tiered", wantFamily: "gemini-4-hydrogen", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "google/gemini-3.8-flash-tiered", wantFamily: "gemini-3.8-flash", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.15},
+		{input: "gemini-4-argon-trial-xhigh", wantFamily: "gemini-4-argon", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "gemini-helium-tiered-high", wantFamily: "gemini-4-helium", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "gemini-pro-orchestrator", wantFamily: "gemini-4-carbon", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.5},
+		{input: "gemini-pro-orchestrator-argon", wantFamily: "gemini-4-argon", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "gemini-pro-orchestrator-g1-pro", wantFamily: "gemini-4-argon", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "gemini-pro-orchestrator-neon", wantFamily: "gemini-4-neon", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.15},
+		{input: "gemini-pro-orchestrator-helium", wantFamily: "gemini-4-helium", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "gemini-flash-worker-agy-extra-high", wantFamily: "gemini-4-hydrogen", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "Gemini 4 Neon (XHigh)", wantFamily: "gemini-4-neon", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.15},
+		{input: "Orchestrator (Carbon)", wantFamily: "gemini-4-carbon", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.5},
+		{input: "Orchestrator (Argon)", wantFamily: "gemini-4-argon", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "Gemini Flash", wantFamily: "gemini-4-hydrogen", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "gemini-3.1-pro", wantFamily: "gemini-3.1-pro-preview", wantPriced: true, wantIn: 2, wantOut: 12, wantRead: 0.2},
+		{input: "gemini-3-flash-agent", wantFamily: "gemini-3.5-flash", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.15},
+
+		// 55-66: Claude & GPT families plus carbon prefix fallback.
+		{input: "Claude Opus 5.5 (High)", wantFamily: "claude-opus-5-5", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "anthropic/claude-opus-5.6-extra-low", wantFamily: "claude-opus-5-6", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "claude-sonnet-5.6-thinking", wantFamily: "claude-sonnet-5-6", wantPriced: true, wantIn: 2, wantOut: 10, wantRead: 0.1},
+		{input: "claude-fable-5-1", wantFamily: "claude-fable-5-1", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.25},
+		{input: "claude-haiku-5-5", wantFamily: "claude-haiku-5-5", wantPriced: true, wantIn: 0.1, wantOut: 0.5, wantRead: 0.01},
+		{input: "openai/gpt-oss-120b-medium", wantFamily: "gpt-oss-120b", wantPriced: true, wantIn: 0.15, wantOut: 0.6, wantRead: 0.015},
+		{input: "GPT-OSS 120B (Medium)", wantFamily: "gpt-oss-120b", wantPriced: true, wantIn: 0.15, wantOut: 0.6, wantRead: 0.015},
+		{input: "gpt-6.2-astra", wantFamily: "gpt-6.2-astra", wantPriced: true, wantIn: 8, wantOut: 40, wantRead: 0.4},
+		{input: "gpt-6.1-terra", wantFamily: "gpt-6.1-terra", wantPriced: true, wantIn: 1, wantOut: 5, wantRead: 0.05},
+		{input: "gpt-5.4-mini", wantFamily: "gpt-5.4-mini", wantPriced: true, wantIn: 0.75, wantOut: 4.5, wantRead: 0.075},
+		{input: "gemini-4-carbon-pro", wantFamily: "gemini-4-carbon-pro", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.5},
+		{input: "gemini-4-neon-treatment-a-high", wantFamily: "gemini-4-neon", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.15},
+	}
+
+	if len(vectors) != 66 {
+		t.Fatalf("expected 66 vectors, got %d", len(vectors))
+	}
+
+	for _, tc := range vectors {
+		if got := familyID(tc.input); got != tc.wantFamily {
+			t.Errorf("familyID(%q) = %q, want %q", tc.input, got, tc.wantFamily)
+		}
+		r := prices.forCall(call{Model: tc.input})
+		var bill amount
+		_, priced := bill.addPart(call{
+			Model:  tc.input,
+			tokens: tokens{Input: 1000, Output: 500, Read: 2000},
+		}, prices)
+		if priced != tc.wantPriced {
+			t.Errorf("addPart(%q) priced = %v, want %v (rate=%+v)", tc.input, priced, tc.wantPriced, r)
+			continue
+		}
+		if len(bill.Models) != 1 || bill.Models[0].Model != tc.wantFamily {
+			t.Errorf("addPart(%q) reported model = %+v, want %q", tc.input, bill.Models, tc.wantFamily)
+		}
+		if tc.wantPriced {
+			if r.Input != tc.wantIn || r.Output != tc.wantOut || r.Read != tc.wantRead {
+				t.Errorf("forCall(%q) = {In:%v Out:%v Read:%v}, want {In:%v Out:%v Read:%v}",
+					tc.input, r.Input, r.Output, r.Read, tc.wantIn, tc.wantOut, tc.wantRead)
+			}
+			if bill.Unpriced != 0 || bill.total() <= 0 {
+				t.Errorf("addPart(%q) unexpected bill: %+v", tc.input, bill)
+			}
+		}
+	}
+
+	// Verify exact date keys in the catalog take precedence over unsuffixed base keys,
+	// even when input has uppercase letters or surrounding whitespace.
+	custom := catalog{
+		"gpt-4o":                    {rate: rate{Input: 2.5, Output: 10, Read: 1.25}},
+		"gpt-4o-2024-08-06":         {rate: rate{Input: 9.9, Output: 19.9, Read: 0.99}},
+		"claude-haiku-4-5":          {rate: rate{Input: 1, Output: 5, Read: 0.1}},
+		"claude-haiku-4-5-20251001": {rate: rate{Input: 1.5, Output: 7.5, Read: 0.15}},
+	}
+	if r := custom.forCall(call{Model: "  GPT-4o-2024-08-06  "}); r.Input != 9.9 || r.Output != 19.9 || r.Read != 0.99 {
+		t.Fatalf("exact dated key gpt-4o-2024-08-06 did not take precedence: %+v", r)
+	}
+	if r := custom.forCall(call{Model: "  Claude-Haiku-4-5-20251001  "}); r.Input != 1.5 || r.Output != 7.5 || r.Read != 0.15 {
+		t.Fatalf("exact dated key claude-haiku-4-5-20251001 did not take precedence: %+v", r)
+	}
+	if r := custom.forCall(call{Model: "gpt-4o-2026-09-29"}); r.Input != 2.5 || r.Output != 10 || r.Read != 1.25 {
+		t.Fatalf("undated fallback for gpt-4o-2026-09-29 failed: %+v", r)
 	}
 }
 
@@ -1646,4 +1801,369 @@ func TestPolicyHelloRejectedFallback(t *testing.T) {
 	t.Run("upgraded_server_accepts_rejected_directly", func(t *testing.T) {
 		runCase(t, true, []string{"rejected"})
 	})
+}
+
+func TestDecodeResponseForwardCompatAndRejectsMalformed(t *testing.T) {
+	type samplePayload struct {
+		Name  string `json:"name"`
+		Count int    `json:"count,omitempty"`
+	}
+
+	var got samplePayload
+	if !decodeResponse([]byte(`{"name":"Alice","count":2,"futureField":{"nested":[1,2,3]},"extraFlag":true}`), &got) {
+		t.Fatal("decodeResponse rejected valid JSON with unknown future fields")
+	}
+	if got.Name != "Alice" || got.Count != 2 {
+		t.Fatalf("unexpected decoded payload: %+v", got)
+	}
+
+	var padded samplePayload
+	if !decodeResponse([]byte("  \n{\"name\":\"Bob\",\"extra\":1}\t\n "), &padded) || padded.Name != "Bob" {
+		t.Fatalf("decodeResponse rejected valid JSON with surrounding whitespace: %+v", padded)
+	}
+
+	malformed := []struct {
+		name string
+		raw  string
+	}{
+		{name: "empty", raw: ""},
+		{name: "whitespace_only", raw: "   \n\t "},
+		{name: "truncated_object", raw: `{"name":"Alice"`},
+		{name: "non_object_array", raw: `["Alice",2]`},
+		{name: "non_object_string", raw: `"Alice"`},
+		{name: "non_object_number", raw: `42`},
+		{name: "trailing_garbage", raw: `{"name":"Alice"} garbage`},
+		{name: "concatenated_objects", raw: `{"name":"Alice"}{"name":"Bob"}`},
+	}
+	for _, tc := range malformed {
+		t.Run(tc.name, func(t *testing.T) {
+			var target samplePayload
+			if decodeResponse([]byte(tc.raw), &target) {
+				t.Fatalf("decodeResponse unexpectedly accepted %s payload: %q -> %+v", tc.name, tc.raw, target)
+			}
+		})
+	}
+}
+
+func TestServerResponseForwardCompatibilityContract(t *testing.T) {
+	now := time.Now().Truncate(time.Millisecond)
+	reset := now.Add(3 * 24 * time.Hour).UnixMilli()
+	effectiveSince := now.Add(-48 * time.Hour).UnixMilli()
+	secret := strings.Repeat("a", 64)
+	upload := strings.Repeat("b", 64)
+	grant := testPermit(now)
+
+	type mode string
+	const (
+		modeValidWithUnknown mode = "valid_unknown"
+		modeTrailingGarbage  mode = "trailing_garbage"
+		modeTruncated        mode = "truncated"
+		modeWrongContentType mode = "wrong_ct"
+		modeMissingGroup     mode = "missing_group"
+		modeBadInterval      mode = "bad_interval"
+		modeOversized        mode = "oversized"
+	)
+
+	var mu sync.Mutex
+	currentMode := modeValidWithUnknown
+	setMode := func(m mode) {
+		mu.Lock()
+		currentMode = m
+		mu.Unlock()
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		m := currentMode
+		mu.Unlock()
+
+		switch req.URL.Path {
+		case "/v1/redeem":
+			if m == modeTrailingGarbage {
+				_, _ = rw.Write([]byte(`{"upload":"` + upload + `"} trailing`))
+				return
+			}
+			payload := map[string]any{
+				"upload": upload,
+				"permit": map[string]any{
+					"salt":             grant.Salt,
+					"code":             grant.Code,
+					"from":             grant.From,
+					"until":            grant.Until,
+					"fullLedger":       grant.FullLedger,
+					"futurePermitFlag": true,
+				},
+				"futureRedeemMeta": map[string]any{"schema": "v2"},
+			}
+			_ = json.NewEncoder(rw).Encode(payload)
+
+		case "/v1/check":
+			if req.Header.Get("Accept") == reportMediaType {
+				if m == modeWrongContentType {
+					rw.Header().Set("Content-Type", "application/json")
+					_, _ = rw.Write([]byte(`{"group":"G","now":1,"members":[{"name":"Alice","usage":[]}]}`))
+					return
+				}
+				rw.Header().Set("Content-Type", reportMediaType)
+				switch m {
+				case modeTrailingGarbage:
+					_, _ = rw.Write([]byte(`{"group":"G","now":1,"members":[{"name":"Alice","usage":[]}]} trailing`))
+					return
+				case modeTruncated:
+					_, _ = rw.Write([]byte(`{"group":"G","now":1,"members":[{"name":"Alice"`))
+					return
+				case modeOversized:
+					// Exceeds the 1 MiB response body limit.
+					_, _ = rw.Write([]byte(`{"group":"` + strings.Repeat("x", (1<<20)+64) + `"}`))
+					return
+				case modeMissingGroup:
+					_ = json.NewEncoder(rw).Encode(map[string]any{
+						"group":   "",
+						"now":     now.UnixMilli(),
+						"members": []any{map[string]any{"name": "Alice", "usage": []any{}}},
+					})
+					return
+				}
+				used := 25.5
+				payload := map[string]any{
+					"group":              "ContractGroup",
+					"now":                now.UnixMilli(),
+					"uploadAllowed":      true,
+					"futureReportBanner": "ok",
+					"pools": []any{
+						map[string]any{
+							"name":            "Gemini",
+							"read":            now.Add(-time.Minute).UnixMilli(),
+							"reset":           reset,
+							"used":            used,
+							"futurePoolField": 99,
+						},
+					},
+					"members": []any{
+						map[string]any{
+							"name":                "Alice",
+							"you":                 true,
+							"deviceCount":         3,
+							"effectiveUsageSince": effectiveSince,
+							"futureMemberMeta":    map[string]any{"tier": "pro"},
+							"usage": []any{
+								map[string]any{
+									"pool":           "Gemini",
+									"at":             now.UnixMilli(),
+									"input":          12.5,
+									"output":         7.5,
+									"cache":          1.25,
+									"deviceCount":    2,
+									"futureUsageTag": "v2",
+								},
+							},
+						},
+					},
+					"limits": map[string]any{
+						"Gemini": map[string]any{
+							"reset":            reset,
+							"capacityX":        20,
+							"futureLimitField": true,
+						},
+					},
+				}
+				_ = json.NewEncoder(rw).Encode(payload)
+				return
+			}
+			// Permit mode on /v1/check
+			if m == modeTrailingGarbage {
+				_, _ = rw.Write([]byte(`{"salt":"` + grant.Salt + `"} garbage`))
+				return
+			}
+			payload := map[string]any{
+				"salt":              grant.Salt,
+				"code":              grant.Code,
+				"from":              grant.From,
+				"until":             grant.Until,
+				"fullLedger":        grant.FullLedger,
+				"futureCheckNotice": "hello",
+			}
+			_ = json.NewEncoder(rw).Encode(payload)
+
+		case "/v1/policy":
+			switch m {
+			case modeTrailingGarbage:
+				_, _ = rw.Write([]byte(`{"intervalSeconds":300,"uploadAllowed":true} garbage`))
+				return
+			case modeTruncated:
+				_, _ = rw.Write([]byte(`{"intervalSeconds":300`))
+				return
+			case modeBadInterval:
+				_ = json.NewEncoder(rw).Encode(map[string]any{
+					"intervalSeconds": 10,
+					"uploadAllowed":   true,
+					"futurePolicyKey": "ignored",
+				})
+				return
+			}
+			_ = json.NewEncoder(rw).Encode(map[string]any{
+				"intervalSeconds":   300,
+				"uploadAllowed":     true,
+				"futurePolicyField": map[string]any{"rollout": 100},
+			})
+
+		default:
+			rw.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	// 1. /v1/redeem with unknown fields succeeds.
+	member := membership{Server: server.URL, Scope: scope{CLI: true}}
+	if err := member.redeem(t.Context(), secret+grant.Code, account); err != nil {
+		t.Fatalf("redeem with unknown fields failed: %v", err)
+	}
+	if member.Upload != upload || member.Permit != grant {
+		t.Fatalf("unexpected redeemed membership: %+v", member)
+	}
+
+	// 2. /v1/check (permit) with unknown fields succeeds.
+	if err := member.check(t.Context()); err != nil {
+		t.Fatalf("check permit with unknown fields failed: %v", err)
+	}
+
+	// 3. /v1/check (standard report) with unknown fields + deviceCount + effectiveUsageSince succeeds.
+	rep, err := member.report(t.Context())
+	if err != nil {
+		t.Fatalf("report with unknown fields failed: %v", err)
+	}
+	if rep.Group != "ContractGroup" || len(rep.Members) != 1 || len(rep.Members[0].Usage) != 1 {
+		t.Fatalf("unexpected report shape: %+v", rep)
+	}
+	if rep.Members[0].DeviceCount != 3 || rep.Members[0].EffectiveUsageSince != effectiveSince {
+		t.Fatalf("memberRow fields not decoded: deviceCount=%d effectiveUsageSince=%d", rep.Members[0].DeviceCount, rep.Members[0].EffectiveUsageSince)
+	}
+	if rep.Members[0].Usage[0].DeviceCount != 2 {
+		t.Fatalf("memberUse.DeviceCount not decoded: got %d, want 2", rep.Members[0].Usage[0].DeviceCount)
+	}
+
+	// 4. /v1/check (panel report) with unknown fields + deviceCount + effectiveUsageSince succeeds.
+	panelRep, err := member.panelReport(t.Context())
+	if err != nil {
+		t.Fatalf("panelReport with unknown fields failed: %v", err)
+	}
+	if panelRep.Members[0].DeviceCount != 3 || panelRep.Members[0].EffectiveUsageSince != effectiveSince ||
+		panelRep.Members[0].Usage[0].DeviceCount != 2 || panelRep.Limits["Gemini"].CapacityX != 20 {
+		t.Fatalf("unexpected panelReport decoded fields: %+v", panelRep)
+	}
+
+	// 5. /v1/policy with unknown fields succeeds.
+	pol, err := member.policy(t.Context(), clientKind, version, "")
+	if err != nil || pol.IntervalSeconds != 300 || !pol.UploadAllowed {
+		t.Fatalf("policy with unknown fields failed: err=%v pol=%+v", err, pol)
+	}
+
+	// 6. Zero values for DeviceCount and EffectiveUsageSince are omitted via omitempty.
+	zeroRow := memberRow{Name: "Zero", Usage: []memberUse{{Pool: "Gemini", At: now.UnixMilli()}}}
+	marshaled, err := json.Marshal(zeroRow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(marshaled), "deviceCount") || strings.Contains(string(marshaled), "effectiveUsageSince") {
+		t.Fatalf("zero optional fields should be omitted on marshal: %s", marshaled)
+	}
+
+	// 7. Fail-closed checks: trailing garbage, truncation, wrong media type, oversized body, invalid business fields.
+	setMode(modeTrailingGarbage)
+	if err := member.redeem(t.Context(), secret+grant.Code, account); !errors.Is(err, offline) {
+		t.Fatalf("redeem trailing garbage: got %v, want offline", err)
+	}
+	if err := member.check(t.Context()); !errors.Is(err, offline) {
+		t.Fatalf("check permit trailing garbage: got %v, want offline", err)
+	}
+	if _, err := member.reportOnce(t.Context()); !errors.Is(err, offline) {
+		t.Fatalf("reportOnce trailing garbage: got %v, want offline", err)
+	}
+	if _, err := member.panelReportOnce(t.Context()); !errors.Is(err, reportUnavailable) {
+		t.Fatalf("panelReportOnce trailing garbage: got %v, want reportUnavailable", err)
+	}
+	if _, err := member.policy(t.Context(), clientKind, version, ""); !errors.Is(err, offline) {
+		t.Fatalf("policy trailing garbage: got %v, want offline", err)
+	}
+
+	setMode(modeTruncated)
+	if _, err := member.panelReportOnce(t.Context()); !errors.Is(err, reportUnavailable) {
+		t.Fatalf("panelReportOnce truncated: got %v, want reportUnavailable", err)
+	}
+	if _, err := member.policy(t.Context(), clientKind, version, ""); !errors.Is(err, offline) {
+		t.Fatalf("policy truncated: got %v, want offline", err)
+	}
+
+	setMode(modeWrongContentType)
+	if _, err := member.reportOnce(t.Context()); !errors.Is(err, reportUnavailable) {
+		t.Fatalf("reportOnce wrong media type: got %v, want reportUnavailable", err)
+	}
+	if _, err := member.panelReportOnce(t.Context()); !errors.Is(err, reportUnavailable) {
+		t.Fatalf("panelReportOnce wrong media type: got %v, want reportUnavailable", err)
+	}
+
+	setMode(modeOversized)
+	if _, err := member.panelReportOnce(t.Context()); !errors.Is(err, reportUnavailable) {
+		t.Fatalf("panelReportOnce oversized: got %v, want reportUnavailable", err)
+	}
+
+	setMode(modeMissingGroup)
+	if _, err := member.reportOnce(t.Context()); !errors.Is(err, reportUnavailable) {
+		t.Fatalf("reportOnce missing group: got %v, want reportUnavailable", err)
+	}
+	if _, err := member.panelReportOnce(t.Context()); !errors.Is(err, reportUnavailable) {
+		t.Fatalf("panelReportOnce missing group: got %v, want reportUnavailable", err)
+	}
+
+	setMode(modeBadInterval)
+	if _, err := member.policy(t.Context(), clientKind, version, ""); !errors.Is(err, offline) {
+		t.Fatalf("policy out-of-range interval: got %v, want offline", err)
+	}
+}
+
+func TestStrictLocalAndMCPBoundariesRejectUnknownFields(t *testing.T) {
+	dirs := testPaths(t)
+
+	// 1. Local persistence (local_unix.go / local_windows.go) must reject unknown fields via strict().
+	if err := dirs.save(stateFile, map[string]any{
+		"lastState":          "sent",
+		"unknownFutureField": "should-fail",
+	}); err != nil {
+		t.Fatalf("save tampered state: %v", err)
+	}
+	var loaded stateData
+	if err := dirs.load(stateFile, &loaded); !errors.Is(err, invalidStorage) {
+		t.Fatalf("local load accepted unknown field: err=%v loaded=%+v", err, loaded)
+	}
+
+	// Valid local state still loads cleanly.
+	if err := dirs.save(stateFile, stateData{LastState: "sent", Interval: 300}); err != nil {
+		t.Fatalf("save valid state: %v", err)
+	}
+	loaded = stateData{}
+	if err := dirs.load(stateFile, &loaded); err != nil || loaded.LastState != "sent" || loaded.Interval != 300 {
+		t.Fatalf("valid local state failed to load: err=%v loaded=%+v", err, loaded)
+	}
+
+	// 2. MCP family_panel_action must still reject unknown arguments via strict().
+	badReq := rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"family_panel_action","arguments":{"op":"status","unknownArg":true}}`),
+	}
+	if res, rpcErr := dirs.handlePanelRPC(badReq); rpcErr == nil || rpcErr.Code != -32602 {
+		t.Fatalf("expected -32602 for unknown MCP argument, got res=%+v err=%+v", res, rpcErr)
+	}
+
+	// Valid MCP family_panel_action arguments still succeed.
+	goodReq := rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("2"),
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"family_panel_action","arguments":{"op":"status"}}`),
+	}
+	if _, rpcErr := dirs.handlePanelRPC(goodReq); rpcErr != nil {
+		t.Fatalf("valid MCP family_panel_action rejected: %+v", rpcErr)
+	}
 }

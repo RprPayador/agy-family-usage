@@ -71,7 +71,7 @@ func (bins personalBins) add(row call, model string, from int64, usd float64) {
 	bucket.At, bucket.Model = key.at, key.model
 	bucket.Input += row.Input
 	bucket.Output += row.Output
-	bucket.Cache += row.Read
+	bucket.Cache += max(int64(0), row.Read+row.Write)
 	bucket.Requests++
 	bucket.USD += usd
 	bins[key] = bucket
@@ -321,11 +321,11 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	since := earliest
 	scanCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	calls, skips := dirs.evidence(scanCtx, scope{CLI: true, Desktop: true}, login, dirs.loadAnchorsContext(scanCtx), time.UnixMilli(since), time.UnixMilli(now))
+	calls, skips, conflictedIDs := dirs.evidenceWithConflicts(scanCtx, scope{CLI: true, Desktop: true}, login, dirs.loadAnchorsContext(scanCtx), time.UnixMilli(since), time.UnixMilli(now))
 	if scanCtx.Err() != nil || dirs.guard(member, login, time.Now()) != nil {
 		return visible
 	}
-	calls = dirs.mergeVerifiedCallsReadOnlyContext(scanCtx, login, calls, time.UnixMilli(since), time.UnixMilli(now))
+	calls = dirs.mergeVerifiedCallsReadOnlyContext(scanCtx, login, calls, conflictedIDs, time.UnixMilli(since), time.UnixMilli(now))
 	prices := loadPrices(dirs.cache)
 	remaining := maxPersonalBuckets
 	resultCache := personalCache{Binding: binding, Schema: personalViewSchema, At: now}

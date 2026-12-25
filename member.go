@@ -335,11 +335,11 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	}
 	book := dirs.loadBook(member)
 	usageFrom := time.UnixMilli(member.Permit.usageFrom())
-	calls, skips := dirs.evidence(ctx, member.Scope, login, dirs.loadAnchorsContext(ctx), usageFrom, now)
+	calls, skips, conflictedIDs := dirs.evidenceWithConflicts(ctx, member.Scope, login, dirs.loadAnchorsContext(ctx), usageFrom, now)
 	if ctx.Err() == nil {
 		_ = dirs.persistDesktopProofsContext(ctx, login, calls, now)
 		var mergeErr error
-		calls, mergeErr = dirs.mergeAndPersistVerifiedCallsWithErr(ctx, login, calls, usageFrom, now)
+		calls, mergeErr = dirs.mergeAndPersistVerifiedCallsWithErr(ctx, login, calls, conflictedIDs, usageFrom, now)
 		if mergeErr != nil {
 			if errors.Is(mergeErr, errLockTimeout) {
 				st.State = "busy"
