@@ -107,17 +107,35 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	handle, err := dirs.lock()
+	unlock, err := dirs.lock()
 	if err != nil {
 		return reportStatus{State: "busy"}, err
 	}
-	defer closeLock(handle)
+	defer unlock()
 	if err := member.redeemHistory(ctx, invite, login, history && selected != (scope{})); err != nil {
 		return reportStatus{State: err.Error()}, err
 	}
 	if dirs.login() != login {
 		return reportStatus{State: "identity"}, identityMissing
 	}
+	// Acquire remaining locks in global order (sync.lock -> verified-calls.lock -> personal-view.lock)
+	// before mutating or removing any state files; never fall back to lockless deletion.
+	unlockVerified, err := dirs.lockExclusive(ctx, verifiedCallsLockFile, stateLockTimeout)
+	if err != nil {
+		if errors.Is(err, errLockTimeout) || errors.Is(err, context.DeadlineExceeded) {
+			return reportStatus{State: "busy"}, err
+		}
+		return reportStatus{State: "storage"}, err
+	}
+	defer unlockVerified()
+	unlockView, err := dirs.lockExclusive(ctx, personalViewLockFile, stateLockTimeout)
+	if err != nil {
+		if errors.Is(err, errLockTimeout) || errors.Is(err, context.DeadlineExceeded) {
+			return reportStatus{State: "busy"}, err
+		}
+		return reportStatus{State: "storage"}, err
+	}
+	defer unlockView()
 	if ensureDataDir(dirs.data) != nil || dirs.save(authorizationFile, member) != nil {
 		return reportStatus{State: "storage"}, invalidStorage
 	}
@@ -125,12 +143,28 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 	// kept only when they already belong to the same signed-in account.
 	_ = os.Remove(filepath.Join(dirs.data, stateFile))
 	_ = os.Remove(filepath.Join(dirs.data, personalFile))
+	dirs.pruneForeignVerifiedCallsUnlocked(login)
 	_ = os.Remove(filepath.Join(dirs.data, personalViewFile))
-	dirs.pruneForeignVerifiedCalls(login)
 	return dirs.currentStatus(), nil
 }
 
 func (dirs paths) stop(reason string) reportStatus {
+	ctx, cancel := context.WithTimeout(context.Background(), stateLockTimeout)
+	defer cancel()
+	// Caller already holds sync.lock; acquire remaining locks in global order
+	// and release in reverse order without removing lock files themselves.
+	// Never degrade to lockless deletion if any required lock cannot be acquired.
+	for _, lockName := range []string{desktopEvidenceLockFile, verifiedCallsLockFile, quotaLockFile, personalViewLockFile} {
+		unlock, err := dirs.lockExclusive(ctx, lockName, stateLockTimeout)
+		if err != nil {
+			if errors.Is(err, errLockTimeout) || errors.Is(err, context.DeadlineExceeded) {
+				return reportStatus{State: "busy"}
+			}
+			return reportStatus{State: invalidStorage.Error()}
+		}
+		defer unlock()
+	}
+	// Remove authorizationFile first so any concurrent writer fails dirs.guard().
 	for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile} {
 		_ = os.Remove(filepath.Join(dirs.data, name))
 	}
@@ -142,11 +176,13 @@ func (dirs paths) stopWithConsent(consent bool) reportStatus {
 	if !consent {
 		return reportStatus{State: "invite"}
 	}
-	handle, err := dirs.lock()
+	ctx, cancel := context.WithTimeout(context.Background(), stateLockTimeout)
+	defer cancel()
+	unlock, err := dirs.lockExclusive(ctx, syncLockFile, stateLockTimeout)
 	if err != nil {
 		return reportStatus{State: "busy"}
 	}
-	defer closeLock(handle)
+	defer unlock()
 	return dirs.stop("off")
 }
 
@@ -166,12 +202,12 @@ func (dirs paths) guard(member membership, login string, now time.Time) error {
 
 func (dirs paths) syncRun(force bool) reportStatus {
 	st := reportStatus{State: "off", Version: version}
-	handle, err := dirs.lock()
+	unlock, err := dirs.lock()
 	if err != nil {
 		st.State = "busy"
 		return st
 	}
-	defer closeLock(handle)
+	defer unlock()
 	now := time.Now()
 	var member membership
 	if err := dirs.load(authorizationFile, &member); err != nil {
@@ -286,9 +322,13 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		} else {
 			book := dirs.loadBook(member)
 			book.update(*saved.Pending)
-			dirs.saveBook(book)
+			bookErr := dirs.saveBook(book)
 			saved.Pending = nil
-			return dirs.sent(&saved, st, time.Now())
+			out := dirs.sent(&saved, st, time.Now())
+			if bookErr != nil && out.State == "sent" {
+				out.State = invalidStorage.Error()
+			}
+			return out
 		}
 	}
 	saved.Pending = nil
@@ -325,10 +365,10 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	}
 	book := dirs.loadBook(member)
 	usageFrom := time.UnixMilli(member.Permit.usageFrom())
-	liveCalls, skips, rejectedIDs := dirs.evidenceWithConflicts(ctx, member.Scope, login, dirs.loadAnchors(), usageFrom, now)
+	liveCalls, skips, rejectedIDs := dirs.evidenceWithConflicts(ctx, member.Scope, login, dirs.loadAnchorsContext(ctx), usageFrom, now)
 	calls := liveCalls
 	if ctx.Err() == nil {
-		calls = dirs.mergeVerifiedCallsReadOnly(login, liveCalls, rejectedIDs, usageFrom, now)
+		calls = dirs.mergeVerifiedCallsReadOnlyContext(ctx, login, liveCalls, rejectedIDs, usageFrom, now)
 	}
 	st.Skipped = skips
 	saved.Skipped = skips
@@ -348,8 +388,14 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		return dirs.fail(&saved, st, err, now)
 	}
 	if ctx.Err() == nil {
-		_ = dirs.persistDesktopProofs(login, liveCalls, now)
-		_ = dirs.mergeAndPersistVerifiedCalls(login, liveCalls, rejectedIDs, usageFrom, now)
+		_ = dirs.persistDesktopProofsContext(ctx, login, liveCalls, now)
+		if _, mergeErr := dirs.mergeAndPersistVerifiedCallsWithErr(ctx, login, liveCalls, rejectedIDs, usageFrom, now); mergeErr != nil {
+			if errors.Is(mergeErr, errLockTimeout) {
+				st.State = "busy"
+				return st
+			}
+			return dirs.fail(&saved, st, mergeErr, now)
+		}
 	}
 	err = member.post(ctx, "/v1/usage", member.Upload, &report, nil)
 	if err == nil || errors.Is(err, offline) {
@@ -362,8 +408,12 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		return dirs.fail(&saved, st, err, now)
 	}
 	book.update(report)
-	dirs.saveBook(book)
-	return dirs.sent(&saved, st, time.Now())
+	bookErr := dirs.saveBook(book)
+	out := dirs.sent(&saved, st, time.Now())
+	if bookErr != nil && out.State == "sent" {
+		out.State = invalidStorage.Error()
+	}
+	return out
 }
 
 func (dirs paths) sent(saved *stateData, st reportStatus, now time.Time) reportStatus {
@@ -375,8 +425,10 @@ func (dirs paths) sent(saved *stateData, st reportStatus, now time.Time) reportS
 	saved.Next = now.Add(time.Duration(saved.Interval) * time.Second).UnixMilli()
 	saved.Retry = 0
 	saved.Pending = nil
-	_ = dirs.save(stateFile, saved)
 	st.State, st.Sent, st.Next, st.Retry, st.Pending, st.Audit = "sent", saved.Sent, saved.Next, 0, false, saved.Audit
+	if dirs.save(stateFile, saved) != nil {
+		st.State = invalidStorage.Error()
+	}
 	return st
 }
 
@@ -415,7 +467,11 @@ func (dirs paths) fail(saved *stateData, st reportStatus, err error, now time.Ti
 	}
 	saved.LastState = st.State
 	st.Next, st.Retry, st.Sent, st.Interval, st.Update, st.Audit = saved.Next, saved.Retry, saved.Sent, saved.Interval, saved.Update, saved.Audit
-	_ = dirs.save(stateFile, saved)
+	if dirs.save(stateFile, saved) != nil {
+		if !errors.Is(err, offline) {
+			st.State = invalidStorage.Error()
+		}
+	}
 	return st
 }
 
@@ -505,13 +561,27 @@ const (
 )
 
 func (dirs paths) readCachedQuota(member membership, login string, maxAge time.Duration) (quotaCache, bool) {
+	return dirs.readCachedQuotaContext(context.Background(), member, login, maxAge, stateLockTimeout)
+}
+
+func (dirs paths) readCachedQuotaContext(ctx context.Context, member membership, login string, maxAge time.Duration, lockTimeout time.Duration) (quotaCache, bool) {
 	binding := member.localBinding(login)
 	var cached quotaCache
-	migrated, err := dirs.loadMigrating(quotaCacheFile, &cached)
+	var migrated bool
+	var err error
+	if unlock, lockErr := dirs.lockShared(ctx, quotaLockFile, lockTimeout); lockErr == nil {
+		migrated, err = dirs.loadMigrating(quotaCacheFile, &cached)
+		unlock()
+	} else {
+		return quotaCache{}, false
+	}
 	if err == nil && cached.Binding == binding && cached.Raw != "" {
 		if age := time.Now().UnixMilli() - cached.At; cached.At >= member.Permit.From && age >= 0 && age <= maxAge.Milliseconds() {
 			if migrated {
-				_ = dirs.save(quotaCacheFile, cached)
+				if unlock, lockErr := dirs.lockExclusive(ctx, quotaLockFile, lockTimeout); lockErr == nil {
+					_ = dirs.save(quotaCacheFile, cached)
+					unlock()
+				}
 			}
 			return cached, true
 		}
@@ -520,9 +590,10 @@ func (dirs paths) readCachedQuota(member membership, login string, maxAge time.D
 }
 
 func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, login string, timeout time.Duration) (quotaCache, error) {
-	if cached, ok := dirs.readCachedQuota(member, login, quotaCacheTTL); ok {
+	if cached, ok := dirs.readCachedQuotaContext(ctx, member, login, quotaCacheTTL, min(timeout, stateLockTimeout)); ok {
 		return cached, nil
 	}
+	// Never hold quota.lock while invoking external agy.exe subprocess.
 	binding := member.localBinding(login)
 	run, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -533,11 +604,18 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 	if raw == nil {
 		return quotaCache{}, quotaExecErr
 	}
+	cached := quotaCache{At: time.Now().UnixMilli(), Raw: string(raw), Binding: binding}
+	if unlock, lockErr := dirs.lockExclusive(ctx, quotaLockFile, stateLockTimeout); lockErr == nil {
+		defer unlock()
+		if guardErr := dirs.guard(member, login, time.Now()); guardErr != nil {
+			return quotaCache{}, guardErr
+		}
+		_ = dirs.save(quotaCacheFile, cached)
+		return cached, nil
+	}
 	if guardErr := dirs.guard(member, login, time.Now()); guardErr != nil {
 		return quotaCache{}, guardErr
 	}
-	cached := quotaCache{At: time.Now().UnixMilli(), Raw: string(raw), Binding: binding}
-	_ = dirs.save(quotaCacheFile, cached)
 	return cached, nil
 }
 

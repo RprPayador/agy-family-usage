@@ -289,39 +289,43 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	}
 	binding := member.localBinding(login)
 	var cached personalCache
-	if dirs.load(personalViewFile, &cached) == nil && cached.Binding == binding && cached.Schema == personalViewSchema &&
-		cached.At >= member.Permit.From && now-cached.At >= 0 && now-cached.At <= personalViewTTL {
-		matched := []personalWindow{}
-		covered := true
-		for _, ap := range active {
-			found := false
-			for _, sample := range cached.Samples {
-				w := sample.personalWindow
-				if w.Pool == ap.name && w.Reset == ap.reset && w.Start == ap.start {
-					found = true
-					if len(w.Buckets) > 0 {
-						matched = append(matched, w)
+	if unlock, lockErr := dirs.lockShared(ctx, personalViewLockFile, stateLockTimeout); lockErr == nil {
+		loadErr := dirs.load(personalViewFile, &cached)
+		unlock()
+		if loadErr == nil && cached.Binding == binding && cached.Schema == personalViewSchema &&
+			cached.At >= member.Permit.From && now-cached.At >= 0 && now-cached.At <= personalViewTTL {
+			matched := []personalWindow{}
+			covered := true
+			for _, ap := range active {
+				found := false
+				for _, sample := range cached.Samples {
+					w := sample.personalWindow
+					if w.Pool == ap.name && w.Reset == ap.reset && w.Start == ap.start {
+						found = true
+						if len(w.Buckets) > 0 {
+							matched = append(matched, w)
+						}
+						break
 					}
+				}
+				if !found {
+					covered = false
 					break
 				}
 			}
-			if !found {
-				covered = false
-				break
+			if covered && len(matched) > 0 {
+				return matched
 			}
-		}
-		if covered && len(matched) > 0 {
-			return matched
 		}
 	}
 	since := earliest
 	scanCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	calls, skips, rejectedIDs := dirs.evidenceWithConflicts(scanCtx, scope{CLI: true, Desktop: true}, login, dirs.loadAnchors(), time.UnixMilli(since), time.UnixMilli(now))
+	calls, skips, rejectedIDs := dirs.evidenceWithConflicts(scanCtx, scope{CLI: true, Desktop: true}, login, dirs.loadAnchorsContext(scanCtx), time.UnixMilli(since), time.UnixMilli(now))
 	if scanCtx.Err() != nil || dirs.guard(member, login, time.Now()) != nil {
 		return visible
 	}
-	calls = dirs.mergeVerifiedCallsReadOnly(login, calls, rejectedIDs, time.UnixMilli(since), time.UnixMilli(now))
+	calls = dirs.mergeVerifiedCallsReadOnlyContext(scanCtx, login, calls, rejectedIDs, time.UnixMilli(since), time.UnixMilli(now))
 	prices := loadPrices(dirs.cache)
 	remaining := maxPersonalBuckets
 	resultCache := personalCache{Binding: binding, Schema: personalViewSchema, At: now}
@@ -372,7 +376,12 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 		}
 	}
 	if len(visible) > 0 {
-		_ = dirs.save(personalViewFile, resultCache)
+		if unlock, lockErr := dirs.lockExclusive(ctx, personalViewLockFile, stateLockTimeout); lockErr == nil {
+			if dirs.guard(member, login, time.Now()) == nil {
+				_ = dirs.save(personalViewFile, resultCache)
+			}
+			unlock()
+		}
 	}
 	return visible
 }

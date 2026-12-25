@@ -540,11 +540,11 @@ func (dirs paths) loadBook(member membership) *bookFile {
 	return book
 }
 
-func (dirs paths) saveBook(book *bookFile) {
+func (dirs paths) saveBook(book *bookFile) error {
 	if book == nil || !validBookFile(book) {
-		return
+		return invalidStorage
 	}
-	_ = dirs.save(historyFile, book)
+	return dirs.save(historyFile, book)
 }
 
 func (book *bookFile) update(report snapshot) {

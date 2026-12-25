@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/url"
@@ -49,7 +51,9 @@ type call struct {
 }
 
 const (
-	maxDesktopLogBytes        = 64 << 20
+	desktopLogBufBytes        = 128 << 10
+	desktopLogOverlap         = 64
+	maxDesktopLogDelta        = 16 << 20
 	maxDesktopLogEntries      = 100000
 	desktopLogSkew            = 2 * time.Minute
 	desktopProofMaxAge        = 14 * 24 * time.Hour
@@ -83,6 +87,11 @@ var (
 
 	errStepDBTooLarge   = errors.New("step database exceeds snapshot size limit")
 	errStepDBNotRegular = errors.New("step database path is not a regular file")
+)
+
+var (
+	maxDesktopLogBytes int64 = 64 << 20
+	maxLogIDEntries          = maxDesktopLogEntries
 )
 
 var (
@@ -210,18 +219,58 @@ func scanCLILog(path, login string) (ids []string, valid bool, authConflict bool
 		return nil, false, false
 	}
 	defer file.Close()
-	reader := bufio.NewReaderSize(io.LimitReader(file, maxDesktopLogBytes+1), 128<<10)
-	var total int64
+	reader := bufio.NewReaderSize(file, desktopLogBufBytes)
 	authenticated := false
 	valid = true
+	var scanned int64
+	var overlap [desktopLogOverlap]byte
+	var bridge [desktopLogOverlap * 2]byte
 	for {
-		line, err := reader.ReadBytes('\n')
-		total += int64(len(line))
-		if total > maxDesktopLogBytes {
+		line, err := reader.ReadSlice('\n')
+		scanned += int64(len(line))
+		if scanned > maxDesktopLogBytes {
 			return ids, false, authConflict
 		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if bytes.Contains(line, []byte("applyAuthResult:")) {
+				valid = false
+			}
+			overlapLen := min(len(line), desktopLogOverlap)
+			copy(overlap[:overlapLen], line[len(line)-overlapLen:])
+			for errors.Is(err, bufio.ErrBufferFull) {
+				var chunk []byte
+				chunk, err = reader.ReadSlice('\n')
+				scanned += int64(len(chunk))
+				if scanned > maxDesktopLogBytes {
+					return ids, false, authConflict
+				}
+				if len(chunk) > 0 {
+					headLen := min(len(chunk), desktopLogOverlap)
+					n := copy(bridge[:], overlap[:overlapLen])
+					n += copy(bridge[n:], chunk[:headLen])
+					if bytes.Contains(bridge[:n], []byte("applyAuthResult:")) || bytes.Contains(chunk, []byte("applyAuthResult:")) {
+						valid = false
+					}
+					if len(chunk) >= desktopLogOverlap {
+						overlapLen = desktopLogOverlap
+						copy(overlap[:overlapLen], chunk[len(chunk)-desktopLogOverlap:])
+					} else {
+						tailStart := max(0, n-desktopLogOverlap)
+						overlapLen = copy(overlap[:], bridge[tailStart:n])
+					}
+				}
+			}
+			if errors.Is(err, io.EOF) {
+				return ids, valid && authenticated, authConflict
+			}
+			if err != nil {
+				return ids, false, authConflict
+			}
+			continue
+		}
 		if errors.Is(err, io.EOF) {
-			return ids, valid && authenticated && len(line) == 0, authConflict
+			// Safely ignore any trailing partial line not terminated by '\n'.
+			return ids, valid && authenticated, authConflict
 		}
 		if err != nil {
 			return ids, false, authConflict
@@ -236,6 +285,9 @@ func scanCLILog(path, login string) (ids []string, valid bool, authConflict bool
 			authenticated = true
 		} else if bytes.Contains(line, []byte(" ResponseID: ")) {
 			if match := direct.FindSubmatch(line); match != nil {
+				if len(ids) >= maxLogIDEntries {
+					return ids, false, authConflict
+				}
 				valid = valid && authenticated
 				ids = append(ids, string(match[1]))
 			}
@@ -745,13 +797,15 @@ func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, 
 	if retryable, err := copyStepFile(path, snapDB, &remaining, false); err != nil {
 		return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
 	}
-	for _, suffix := range []string{"-wal", "-shm"} {
-		if err := ctx.Err(); err != nil {
-			return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
-		}
-		if retryable, err := copyStepFile(path+suffix, snapDB+suffix, &remaining, true); err != nil {
-			return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
-		}
+	// Skip copying the WAL-index sidecar ("-shm"): on Windows, SQLite holds
+	// mandatory byte-range locks (ERROR_LOCK_VIOLATION) on -shm during active
+	// writes, while opening the isolated .db + -wal snapshot automatically
+	// rebuilds a fresh -shm index inside tmpDir.
+	if err := ctx.Err(); err != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
+	}
+	if retryable, err := copyStepFile(path+"-wal", snapDB+"-wal", &remaining, true); err != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
@@ -1019,7 +1073,7 @@ func (record desktopProof) accepts(response, login string, row call) bool {
 
 type desktopInvocation struct {
 	Started int64
-	Bytes   int
+	Bytes   int64
 	Prefix  string
 }
 
@@ -1051,16 +1105,33 @@ func (dirs paths) desktopSources() []desktopSource {
 	}
 }
 
-func (dirs paths) loadAnchors() anchorBook {
+func (dirs paths) loadAnchorsUnlocked() (anchorBook, bool) {
 	var book anchorBook
 	migrated, err := dirs.loadMigrating(anchorFile, &book)
 	if err != nil || (migrated && book.Login == "") {
+		return anchorBook{}, false
+	}
+	return book, migrated
+}
+
+func (dirs paths) loadAnchorsContext(ctx context.Context) anchorBook {
+	unlock, err := dirs.lockShared(ctx, desktopEvidenceLockFile, stateLockTimeout)
+	if err != nil {
 		return anchorBook{}
 	}
+	book, migrated := dirs.loadAnchorsUnlocked()
+	unlock()
 	if migrated {
-		_ = dirs.save(anchorFile, book)
+		if exUnlock, exErr := dirs.lockExclusive(ctx, desktopEvidenceLockFile, stateLockTimeout); exErr == nil {
+			_ = dirs.save(anchorFile, book)
+			exUnlock()
+		}
 	}
 	return book
+}
+
+func (dirs paths) loadAnchors() anchorBook {
+	return dirs.loadAnchorsContext(context.Background())
 }
 
 func evictOldestProofs(proofs map[string]desktopProof, limit int) bool {
@@ -1091,28 +1162,182 @@ func evictOldestProofs(proofs map[string]desktopProof, limit int) bool {
 	return true
 }
 
+func openRegularLogFile(path string) (*os.File, error) {
+	var info os.FileInfo
+	err := retryIOConflict(func() error {
+		var statErr error
+		info, statErr = lstatFile(path)
+		return statErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, invalidStorage
+	}
+	var file *os.File
+	err = retryIOGone(func() error {
+		var openErr error
+		file, openErr = openFile(path)
+		return openErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return file, nil
+}
+
+// hashDesktopLogCompletePrefix streams path and returns the byte offset,
+// SHA-256 hex digest, and resulting desktop auth state of the prefix ending at
+// the last complete '\n', ignoring any trailing partial line.
+func hashDesktopLogCompletePrefix(path, login string) (int64, string, desktopAuthState, error) {
+	login = normalize(login)
+	if login == "" {
+		return 0, "", desktopAuthForeignBlocked, noEvidence
+	}
+	file, err := openRegularLogFile(path)
+	if err != nil {
+		return 0, "", desktopAuthForeignBlocked, err
+	}
+	defer file.Close()
+
+	reader := bufio.NewReaderSize(file, desktopLogBufBytes)
+	hasher := sha256.New()
+	authState := desktopAuthDefaultTrusted
+	var completeBytes int64
+	var scanned int64
+	for {
+		line, readErr := reader.ReadSlice('\n')
+		scanned += int64(len(line))
+		if scanned > maxDesktopLogBytes {
+			return 0, "", desktopAuthForeignBlocked, noEvidence
+		}
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			_, _ = hasher.Write(line)
+			completeBytes += int64(len(line))
+			overlongForeign, overlongBoundary, overErr := scanOverlongDesktopLine(reader, line, &scanned, maxDesktopLogBytes, func(chunk []byte) {
+				_, _ = hasher.Write(chunk)
+				completeBytes += int64(len(chunk))
+			})
+			if overErr != nil {
+				return 0, "", desktopAuthForeignBlocked, noEvidence
+			}
+			if overlongForeign {
+				authState = advanceDesktopAuthState(authState, desktopAuthForeign)
+			} else if overlongBoundary {
+				authState = advanceDesktopAuthState(authState, desktopAuthBoundary)
+			}
+			continue
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return 0, "", desktopAuthForeignBlocked, readErr
+		}
+		_, _ = hasher.Write(line)
+		completeBytes += int64(len(line))
+		if trimmed := trimDesktopLogLine(line); len(trimmed) > 0 {
+			authState = advanceDesktopAuthState(authState, classifyDesktopAuth(trimmed, login))
+		}
+	}
+	if completeBytes == 0 {
+		return 0, "", desktopAuthForeignBlocked, noEvidence
+	}
+	return completeBytes, hex.EncodeToString(hasher.Sum(nil)), authState, nil
+}
+
+// readDesktopLogDelta verifies that the first priorBytes bytes of path still
+// match priorPrefix (streaming SHA-256), replays the desktop auth state machine
+// across that prefix, and returns the newly appended complete lines (ending at
+// the last '\n'), bounded by maxDelta.
+func readDesktopLogDelta(path, login string, priorBytes int64, priorPrefix string, maxDelta int64) ([]byte, desktopAuthState, bool, error) {
+	login = normalize(login)
+	if login == "" {
+		return nil, desktopAuthForeignBlocked, false, nil
+	}
+	file, err := openRegularLogFile(path)
+	if err != nil {
+		return nil, desktopAuthForeignBlocked, false, err
+	}
+	defer file.Close()
+	if priorBytes <= 0 || priorBytes > maxDesktopLogBytes {
+		return nil, desktopAuthForeignBlocked, false, nil
+	}
+	hasher := sha256.New()
+	prefixReader := bufio.NewReaderSize(io.TeeReader(io.LimitReader(file, priorBytes), hasher), desktopLogBufBytes)
+	priorState := desktopAuthDefaultTrusted
+	var written int64
+	for {
+		line, readErr := prefixReader.ReadSlice('\n')
+		written += int64(len(line))
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			overlongForeign, overlongBoundary, overErr := scanOverlongDesktopLine(prefixReader, line, &written, priorBytes, nil)
+			if overErr != nil && !errors.Is(overErr, io.EOF) {
+				return nil, desktopAuthForeignBlocked, false, nil
+			}
+			if overlongForeign {
+				priorState = advanceDesktopAuthState(priorState, desktopAuthForeign)
+			} else if overlongBoundary {
+				priorState = advanceDesktopAuthState(priorState, desktopAuthBoundary)
+			}
+			if errors.Is(overErr, io.EOF) {
+				break
+			}
+			continue
+		}
+		if len(line) > 0 {
+			if trimmed := trimDesktopLogLine(line); len(trimmed) > 0 {
+				priorState = advanceDesktopAuthState(priorState, classifyDesktopAuth(trimmed, login))
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return nil, desktopAuthForeignBlocked, false, nil
+		}
+	}
+	if written != priorBytes || hex.EncodeToString(hasher.Sum(nil)) != priorPrefix {
+		return nil, desktopAuthForeignBlocked, false, nil
+	}
+	delta, err := io.ReadAll(io.LimitReader(file, maxDelta+1))
+	if err != nil || int64(len(delta)) > maxDelta {
+		return nil, desktopAuthForeignBlocked, false, nil
+	}
+	lastNL := bytes.LastIndexByte(delta, '\n')
+	if lastNL < 0 {
+		return nil, priorState, true, nil
+	}
+	return delta[:lastNL+1], priorState, true, nil
+}
+
 func (dirs paths) recordDesktop(login, conversation string, invocation, steps int, event string, at time.Time) error {
 	return dirs.recordDesktopAt(filepath.Join(dirs.roaming, "Antigravity"), login, conversation, invocation, steps, event, at)
 }
 
 func (dirs paths) recordDesktopAt(root, login, conversation string, invocation, steps int, event string, at time.Time) error {
+	return dirs.recordDesktopAtGuarded(context.Background(), root, nil, login, conversation, invocation, steps, event, at)
+}
+
+func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard func() error, login, conversation string, invocation, steps int, event string, at time.Time) error {
 	login = normalize(login)
 	if login == "" || conversation == "" || len(conversation) > 128 || invocation < 0 || steps < 0 {
 		return noEvidence
 	}
-	handle, err := dirs.lockNamed("desktop-evidence.lock")
+	unlock, err := dirs.lockExclusive(ctx, desktopEvidenceLockFile, desktopLockTimeout)
 	if err != nil {
 		return err
 	}
-	defer closeLock(handle)
+	defer unlock()
 	if desktopProfileEmail(root) != login {
 		return identityMissing
 	}
-	log, err := readFile(filepath.Join(root, "logs", "language_server.log"), maxDesktopLogBytes)
-	if err != nil || len(log) == 0 || log[len(log)-1] != '\n' || dirs.login() != login {
+	if dirs.login() != login {
 		return noEvidence
 	}
-	book := dirs.loadAnchors()
+	logPath := filepath.Join(root, "logs", "language_server.log")
+	book, _ := dirs.loadAnchorsUnlocked()
 	binding := anchorBinding(login)
 	if book.Login != binding {
 		book = anchorBook{Login: binding}
@@ -1135,22 +1360,41 @@ func (dirs paths) recordDesktopAt(root, login, conversation string, invocation, 
 	}
 	key := digest(root + "\x00" + conversation + "\x00" + strconv.Itoa(invocation) + "\x00" + strconv.Itoa(steps))
 	if event == "PreInvocation" {
-		if scanDesktopAuthState(log, login) == desktopAuthForeignBlocked {
+		completeBytes, prefixDigest, prefixState, err := hashDesktopLogCompletePrefix(logPath, login)
+		if err != nil || completeBytes == 0 || dirs.login() != login {
+			return noEvidence
+		}
+		if prefixState == desktopAuthForeignBlocked {
 			delete(book.Pending, key)
 		} else if len(book.Pending) < 256 {
-			book.Pending[key] = desktopInvocation{Started: at.UnixNano(), Bytes: len(log), Prefix: digest(string(log))}
+			book.Pending[key] = desktopInvocation{Started: at.UnixNano(), Bytes: completeBytes, Prefix: prefixDigest}
 		}
 	} else if prior, found := book.Pending[key]; event == "PostInvocation" && found {
 		delete(book.Pending, key)
-		if prior.Bytes > 0 && prior.Bytes <= len(log) && digest(string(log[:prior.Bytes])) == prior.Prefix {
-			priorState := scanDesktopAuthState(log[:prior.Bytes], login)
-			book.addDesktop(log[prior.Bytes:], login, priorState, prior.Started, at)
+		delta, priorState, matched, err := readDesktopLogDelta(logPath, login, prior.Bytes, prior.Prefix, maxDesktopLogDelta)
+		if err != nil || dirs.login() != login {
+			return noEvidence
 		}
+		if matched && len(delta) > 0 {
+			book.addDesktop(delta, login, priorState, prior.Started, at)
+		}
+	}
+	if guard != nil {
+		if err := guard(); err != nil {
+			return err
+		}
+	}
+	if os.MkdirAll(dirs.data, 0700) != nil {
+		return invalidStorage
 	}
 	return dirs.save(anchorFile, book)
 }
 
 func (dirs paths) persistDesktopProofs(login string, calls map[string]call, at time.Time) error {
+	return dirs.persistDesktopProofsContext(context.Background(), login, calls, at)
+}
+
+func (dirs paths) persistDesktopProofsContext(ctx context.Context, login string, calls map[string]call, at time.Time) error {
 	login = normalize(login)
 	if login == "" || len(calls) == 0 {
 		return nil
@@ -1164,11 +1408,11 @@ func (dirs paths) persistDesktopProofs(login string, calls map[string]call, at t
 	if len(desktopCalls) == 0 {
 		return nil
 	}
-	handle, err := dirs.lockNamed("desktop-evidence.lock")
+	unlock, err := dirs.lockExclusive(ctx, desktopEvidenceLockFile, stateLockTimeout)
 	if err != nil {
 		return err
 	}
-	defer closeLock(handle)
+	defer unlock()
 	if dirs.login() != login {
 		return identityMissing
 	}
@@ -1187,9 +1431,9 @@ func (dirs paths) persistDesktopProofs(login string, calls map[string]call, at t
 	if len(allowed) == 0 {
 		return identityMissing
 	}
-	book := dirs.loadAnchors()
+	book, migrated := dirs.loadAnchorsUnlocked()
 	binding := anchorBinding(login)
-	dirty := false
+	dirty := migrated
 	if book.Login != binding {
 		book = anchorBook{Login: binding}
 		dirty = true
@@ -1437,7 +1681,7 @@ func advanceDesktopAuthState(state desktopAuthState, ev desktopAuthEvent) deskto
 // log bytes (bounded by maxDesktopLogBytes) and returns the resulting state.
 func scanDesktopAuthState(raw []byte, login string) desktopAuthState {
 	login = normalize(login)
-	if login == "" || len(raw) > maxDesktopLogBytes {
+	if login == "" || int64(len(raw)) > maxDesktopLogBytes {
 		return desktopAuthForeignBlocked
 	}
 	state := desktopAuthDefaultTrusted
@@ -1534,6 +1778,69 @@ type desktopLogResult struct {
 	verified map[string]time.Time
 }
 
+func checkDesktopOverlongChunk(data []byte, overlongForeign, overlongBoundary, isAuthModule, hasSignOut *bool) {
+	if bytes.Contains(data, []byte("applyAuthResult:")) {
+		*overlongForeign = true
+	}
+	if bytes.Contains(data, []byte("[auth-login]")) ||
+		bytes.Contains(data, []byte("has_token=false")) ||
+		bytes.Contains(data, []byte("valid=false")) ||
+		bytes.Contains(data, []byte("[auth-status]")) {
+		*overlongBoundary = true
+	}
+	if bytes.Contains(data, []byte("[auth-")) {
+		*isAuthModule = true
+	}
+	if desktopSignOutPattern.Match(data) {
+		*hasSignOut = true
+	}
+}
+
+func scanOverlongDesktopLine(reader *bufio.Reader, firstChunk []byte, scanned *int64, maxBytes int64, onChunk func([]byte)) (overlongForeign, overlongBoundary bool, readErr error) {
+	isAuthModule := false
+	hasSignOut := false
+	if trimmed := trimDesktopLogLine(firstChunk); len(trimmed) > 0 {
+		if isDesktopAuthModuleLine(trimmed) {
+			isAuthModule = true
+		}
+		checkDesktopOverlongChunk(trimmed, &overlongForeign, &overlongBoundary, &isAuthModule, &hasSignOut)
+	}
+	var overlap [desktopLogOverlap]byte
+	var bridge [desktopLogOverlap * 2]byte
+	overlapLen := min(len(firstChunk), desktopLogOverlap)
+	copy(overlap[:overlapLen], firstChunk[len(firstChunk)-overlapLen:])
+	readErr = bufio.ErrBufferFull
+	for errors.Is(readErr, bufio.ErrBufferFull) {
+		var chunk []byte
+		chunk, readErr = reader.ReadSlice('\n')
+		*scanned += int64(len(chunk))
+		if *scanned > maxBytes {
+			return false, false, noEvidence
+		}
+		if len(chunk) > 0 {
+			if onChunk != nil {
+				onChunk(chunk)
+			}
+			headLen := min(len(chunk), desktopLogOverlap)
+			n := copy(bridge[:], overlap[:overlapLen])
+			n += copy(bridge[n:], chunk[:headLen])
+			checkDesktopOverlongChunk(bridge[:n], &overlongForeign, &overlongBoundary, &isAuthModule, &hasSignOut)
+			checkDesktopOverlongChunk(chunk, &overlongForeign, &overlongBoundary, &isAuthModule, &hasSignOut)
+			if len(chunk) >= desktopLogOverlap {
+				overlapLen = desktopLogOverlap
+				copy(overlap[:overlapLen], chunk[len(chunk)-desktopLogOverlap:])
+			} else {
+				tailStart := max(0, n-desktopLogOverlap)
+				overlapLen = copy(overlap[:], bridge[tailStart:n])
+			}
+		}
+	}
+	if isAuthModule && hasSignOut {
+		overlongBoundary = true
+	}
+	return overlongForeign, overlongBoundary, readErr
+}
+
 // desktopLogOwnership returns desktop ResponseIDs recorded in language_server.log
 // after the most recent account-continuity boundary (login/logout/switch) while
 // app_storage.json stays bound to login. Fail-closed on missing or mismatched
@@ -1544,64 +1851,84 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 		return desktopLogResult{}
 	}
 	logPath := filepath.Join(root, "logs", "language_server.log")
-	info, err := os.Lstat(logPath)
-	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxDesktopLogBytes {
+	info, err := lstatFile(logPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 		return desktopLogResult{}
 	}
-	file, err := os.Open(logPath)
+	file, err := openFile(logPath)
 	if err != nil {
 		return desktopLogResult{}
 	}
 	defer file.Close()
 
-	reader := bufio.NewReaderSize(io.LimitReader(file, maxDesktopLogBytes+1), 128<<10)
+	reader := bufio.NewReaderSize(file, desktopLogBufBytes)
 	seen := map[string]time.Time{}
 	authState := desktopAuthDefaultTrusted
 	minEvent := since.Add(-desktopLogSkew)
 	maxEvent := now.Add(desktopLogSkew)
-	var total int64
+	var scanned int64
 
 	for {
-		line, readErr := reader.ReadBytes('\n')
-		total += int64(len(line))
-		if total > maxDesktopLogBytes {
+		line, readErr := reader.ReadSlice('\n')
+		scanned += int64(len(line))
+		if scanned > maxDesktopLogBytes {
 			return desktopLogResult{}
 		}
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			overlongForeign, overlongBoundary, overErr := scanOverlongDesktopLine(reader, line, &scanned, maxDesktopLogBytes, nil)
+			if overlongForeign {
+				authState = advanceDesktopAuthState(authState, desktopAuthForeign)
+				clear(seen)
+			} else if overlongBoundary {
+				// advanceDesktopAuthState keeps desktopAuthForeignBlocked sticky across
+				// overlong boundary lines so we stay fail-closed.
+				authState = advanceDesktopAuthState(authState, desktopAuthBoundary)
+				clear(seen)
+			}
+			if errors.Is(overErr, io.EOF) {
+				break
+			}
+			if overErr != nil {
+				return desktopLogResult{}
+			}
+			continue
+		}
+		if errors.Is(readErr, io.EOF) {
+			// Safely ignore any trailing partial line not terminated by '\n'.
+			break
+		}
+		if readErr != nil {
 			return desktopLogResult{}
 		}
-		complete := len(line) > 0 && line[len(line)-1] == '\n'
 		trimmed := trimDesktopLogLine(line)
-		if len(trimmed) > 0 {
-			ev := classifyDesktopAuth(trimmed, login)
-			authState = advanceDesktopAuthState(authState, ev)
-			switch ev {
-			case desktopAuthBoundary:
-				clear(seen)
-			case desktopAuthForeign:
-				clear(seen)
-			case desktopAuthSame:
-			case desktopAuthNone:
-				if complete && authState != desktopAuthForeignBlocked && bytes.Contains(trimmed, []byte(" ResponseID: ")) {
-					response := direct.FindSubmatch(trimmed)
-					stamp := desktopTime.FindSubmatch(trimmed)
-					if response != nil && stamp != nil {
-						if event, ok := parseDesktopTime(stamp[1], now); ok {
-							id := string(response[1])
-							if prev, exists := seen[id]; exists {
-								if !prev.Equal(event) {
-									seen[id] = time.Time{}
-								}
-							} else if !event.Before(minEvent) && !event.After(maxEvent) && len(seen) < maxDesktopLogEntries {
-								seen[id] = event
+		if len(trimmed) == 0 {
+			continue
+		}
+		ev := classifyDesktopAuth(trimmed, login)
+		authState = advanceDesktopAuthState(authState, ev)
+		switch ev {
+		case desktopAuthBoundary:
+			clear(seen)
+		case desktopAuthForeign:
+			clear(seen)
+		case desktopAuthSame:
+		case desktopAuthNone:
+			if authState != desktopAuthForeignBlocked && bytes.Contains(trimmed, []byte(" ResponseID: ")) {
+				response := direct.FindSubmatch(trimmed)
+				stamp := desktopTime.FindSubmatch(trimmed)
+				if response != nil && stamp != nil {
+					if event, ok := parseDesktopTime(stamp[1], now); ok {
+						id := string(response[1])
+						if prev, exists := seen[id]; exists {
+							if !prev.Equal(event) {
+								seen[id] = time.Time{}
 							}
+						} else if !event.Before(minEvent) && !event.After(maxEvent) && len(seen) < maxDesktopLogEntries {
+							seen[id] = event
 						}
 					}
 				}
 			}
-		}
-		if errors.Is(readErr, io.EOF) {
-			break
 		}
 	}
 
@@ -1960,17 +2287,25 @@ func filterRejectedLiveCalls(live map[string]call, rejectedIDs map[string]bool) 
 }
 
 func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]call, rejectedIDs map[string]bool, since, now time.Time) map[string]call {
+	merged, err := dirs.mergeAndPersistVerifiedCallsWithErr(context.Background(), login, live, rejectedIDs, since, now)
+	if err != nil {
+		return nil
+	}
+	return merged
+}
+
+func (dirs paths) mergeAndPersistVerifiedCallsWithErr(ctx context.Context, login string, live map[string]call, rejectedIDs map[string]bool, since, now time.Time) (map[string]call, error) {
 	login = normalize(login)
 	if login == "" {
-		return filterRejectedLiveCalls(live, rejectedIDs)
+		return filterRejectedLiveCalls(live, rejectedIDs), nil
 	}
-	handle, err := dirs.lockNamed("verified-calls.lock")
+	unlock, err := dirs.lockExclusive(ctx, verifiedCallsLockFile, stateLockTimeout)
 	if err != nil {
-		return filterRejectedLiveCalls(live, rejectedIDs)
+		return nil, err
 	}
-	defer closeLock(handle)
+	defer unlock()
 	if dirs.login() != login {
-		return filterRejectedLiveCalls(live, rejectedIDs)
+		return filterRejectedLiveCalls(live, rejectedIDs), nil
 	}
 	binding := verifiedCallsBinding(login)
 	path := filepath.Join(dirs.data, verifiedCallsFile)
@@ -2046,14 +2381,23 @@ func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]cal
 	if dirty && dirs.login() == login {
 		_ = dirs.save(verifiedCallsFile, book)
 	}
-	return merged
+	return merged, nil
 }
 
 func (dirs paths) mergeVerifiedCallsReadOnly(login string, live map[string]call, rejectedIDs map[string]bool, since, now time.Time) map[string]call {
+	return dirs.mergeVerifiedCallsReadOnlyContext(context.Background(), login, live, rejectedIDs, since, now)
+}
+
+func (dirs paths) mergeVerifiedCallsReadOnlyContext(ctx context.Context, login string, live map[string]call, rejectedIDs map[string]bool, since, now time.Time) map[string]call {
 	login = normalize(login)
 	if login == "" || dirs.login() != login {
 		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
+	unlock, err := dirs.lockShared(ctx, verifiedCallsLockFile, stateLockTimeout)
+	if err != nil {
+		return filterRejectedLiveCalls(live, rejectedIDs)
+	}
+	defer unlock()
 	book, loaded := dirs.loadVerifiedCalls()
 	if !loaded || book.Login != verifiedCallsBinding(login) || len(book.Calls) == 0 {
 		return filterRejectedLiveCalls(live, rejectedIDs)
@@ -2083,19 +2427,27 @@ func (dirs paths) mergeVerifiedCallsReadOnly(login string, live map[string]call,
 	return merged
 }
 
-func (dirs paths) pruneForeignVerifiedCalls(login string) {
+func (dirs paths) pruneForeignVerifiedCallsUnlocked(login string) {
 	login = normalize(login)
 	path := filepath.Join(dirs.data, verifiedCallsFile)
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	handle, err := dirs.lockNamed("verified-calls.lock")
-	if err != nil {
-		return
-	}
-	defer closeLock(handle)
 	book, loaded := dirs.loadVerifiedCalls()
 	if login == "" || !loaded || book.Login != verifiedCallsBinding(login) {
 		_ = os.Remove(path)
 	}
+}
+
+func (dirs paths) pruneForeignVerifiedCalls(login string) {
+	path := filepath.Join(dirs.data, verifiedCallsFile)
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	unlock, err := dirs.lockExclusive(context.Background(), verifiedCallsLockFile, stateLockTimeout)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	dirs.pruneForeignVerifiedCallsUnlocked(login)
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1073,6 +1074,244 @@ func TestDesktopPersistLogProofsViewOnlyMemberSurvivesRestart(t *testing.T) {
 	}
 }
 
+func TestDesktopLogOwnershipTrailingPartialLineAndOverlongLines(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	t1 := now.Add(-10 * time.Minute)
+	rootFor := func(t *testing.T) (paths, string) {
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+		return dirs, filepath.Join(dirs.roaming, "Antigravity")
+	}
+
+	// 1. Trailing partial applyAuthResult: or [auth-status] without '\n' must NOT wipe seen.
+	for _, tc := range []struct {
+		name string
+		tail string
+	}{
+		{"partial-applyAuthResult", fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server_oauth.go:215] applyAuthResult: email=other", desktopStamp(now.Add(-time.Minute)))},
+		{"partial-auth-status", fmt.Sprintf("ERROR: logging before google.Init: I%s 1 auth_status_telemetry.go:59] [auth-status] rpc=has_auth_token", desktopStamp(now.Add(-time.Minute)))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs, root := rootFor(t)
+			logText := desktopResponseLine(t1.Add(100*time.Millisecond), "resp-desk-partial-001") + tc.tail
+			writeDesktopLog(t, dirs, logText)
+			res := desktopLogOwnership(root, account, now.Add(-time.Hour), now)
+			if _, ok := res.verified["resp-desk-partial-001"]; !ok {
+				t.Fatalf("trailing partial %s wiped verified response: %+v", tc.name, res)
+			}
+		})
+	}
+
+	// 2. Overlong (>128 KiB) non-auth line does not wipe seen.
+	t.Run("overlong-non-auth-line", func(t *testing.T) {
+		dirs, root := rootFor(t)
+		longNonAuth := fmt.Sprintf("ERROR: logging before google.Init: I%s 1 dump.go:1] %s\r\n", desktopStamp(t1.Add(time.Minute)), strings.Repeat("a", 200<<10))
+		writeDesktopLog(t, dirs, desktopResponseLine(t1.Add(100*time.Millisecond), "resp-desk-long-ok-001")+longNonAuth)
+		res := desktopLogOwnership(root, account, now.Add(-time.Hour), now)
+		if _, ok := res.verified["resp-desk-long-ok-001"]; !ok {
+			t.Fatalf("overlong non-auth line wrongly affected ownership: %+v", res)
+		}
+	})
+
+	// 3. Overlong (>128 KiB) auth-sensitive line conservatively clears seen.
+	t.Run("overlong-auth-line-fail-closed", func(t *testing.T) {
+		dirs, root := rootFor(t)
+		longAuth := fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server_oauth.go:215] applyAuthResult: %s\r\n", desktopStamp(t1.Add(time.Minute)), strings.Repeat("x", 200<<10))
+		writeDesktopLog(t, dirs, desktopResponseLine(t1.Add(100*time.Millisecond), "resp-desk-long-bad001")+longAuth)
+		res := desktopLogOwnership(root, account, now.Add(-time.Hour), now)
+		if len(res.verified) != 0 {
+			t.Fatalf("overlong auth line must fail closed: %+v", res)
+		}
+	})
+
+	// 4. Overlong (>128 KiB) lines with auth markers AFTER 128 KiB or straddling 128 KiB boundary must fail closed.
+	overlongAfterCases := []struct {
+		name string
+		line string
+	}{
+		{
+			name: "applyAuthResult-after-128k",
+			line: fmt.Sprintf("ERROR: logging before google.Init: I%s 1 dump.go:1] %s applyAuthResult: email=other@example.invalid\r\n", desktopStamp(t1.Add(time.Minute)), strings.Repeat("a", 160<<10)),
+		},
+		{
+			name: "applyAuthResult-straddle-128k",
+			line: func() string {
+				prefix := fmt.Sprintf("ERROR: logging before google.Init: I%s 1 dump.go:1] ", desktopStamp(t1.Add(time.Minute)))
+				pad := desktopLogBufBytes - len(prefix) - 6
+				return prefix + strings.Repeat("b", pad) + "applyAuthResult: email=other@example.invalid" + strings.Repeat("c", 1024) + "\r\n"
+			}(),
+		},
+		{
+			name: "auth-login-after-128k",
+			line: fmt.Sprintf("ERROR: logging before google.Init: I%s 1 dump.go:1] %s [auth-login] step=started\r\n", desktopStamp(t1.Add(time.Minute)), strings.Repeat("d", 160<<10)),
+		},
+		{
+			name: "has-token-false-straddle-128k",
+			line: func() string {
+				prefix := fmt.Sprintf("ERROR: logging before google.Init: I%s 1 dump.go:1] ", desktopStamp(t1.Add(time.Minute)))
+				pad := desktopLogBufBytes - len(prefix) - 7
+				return prefix + strings.Repeat("e", pad) + "has_token=false" + strings.Repeat("f", 1024) + "\r\n"
+			}(),
+		},
+		{
+			name: "auth-module-signout-after-128k",
+			line: fmt.Sprintf("ERROR: logging before google.Init: I%s 1 session_auth.go:42] %s sign_out completed\r\n", desktopStamp(t1.Add(time.Minute)), strings.Repeat("g", 160<<10)),
+		},
+	}
+	for _, tc := range overlongAfterCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs, root := rootFor(t)
+			writeDesktopLog(t, dirs, desktopResponseLine(t1.Add(100*time.Millisecond), "resp-desk-long-late01")+tc.line)
+			res := desktopLogOwnership(root, account, now.Add(-time.Hour), now)
+			if len(res.verified) != 0 {
+				t.Fatalf("case %s failed open: %+v", tc.name, res)
+			}
+		})
+	}
+
+	// 5. Overlong (>128 KiB) [auth-status] or transient valid=false line after foreign applyAuthResult
+	// must NOT reset foreignAuth=false (stay fail-closed for subsequent foreign calls).
+	foreignOverlongCases := []struct {
+		name string
+		line string
+	}{
+		{
+			name: "foreign-kept-across-overlong-auth-status-has-token-true",
+			line: fmt.Sprintf("ERROR: logging before google.Init: I%s 1 auth_status_telemetry.go:59] [auth-status] rpc=has_auth_token has_token=true %s\r\n", desktopStamp(t1.Add(2*time.Minute)), strings.Repeat("h", 160<<10)),
+		},
+		{
+			name: "foreign-kept-across-overlong-transient-valid-false",
+			line: fmt.Sprintf("ERROR: logging before google.Init: I%s 1 auth_status_telemetry.go:82] [auth-status] ms=9517 net_error=timeout reason=transient rpc=get_auth_status valid=false %s\r\n", desktopStamp(t1.Add(2*time.Minute)), strings.Repeat("v", 160<<10)),
+		},
+		{
+			name: "foreign-kept-across-overlong-auth-status-after-128k",
+			line: fmt.Sprintf("ERROR: logging before google.Init: I%s 1 dump.go:1] %s [auth-status] rpc=get_auth_status valid=true\r\n", desktopStamp(t1.Add(2*time.Minute)), strings.Repeat("s", 160<<10)),
+		},
+	}
+	for _, tc := range foreignOverlongCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs, root := rootFor(t)
+			tAfter := t1.Add(3 * time.Minute)
+			logText := strings.Join([]string{
+				fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server_oauth.go:215] applyAuthResult: email=other@example.invalid, authMethod=consumer, quotaProject=\r\n", desktopStamp(t1.Add(time.Minute))),
+				tc.line,
+				desktopResponseLine(tAfter.Add(100*time.Millisecond), "resp-foreign-after-ol"),
+			}, "")
+			writeDesktopLog(t, dirs, logText)
+			res := desktopLogOwnership(root, account, now.Add(-time.Hour), now)
+			if len(res.verified) != 0 {
+				t.Fatalf("case %s cleared foreignAuth on overlong boundary line: %+v", tc.name, res)
+			}
+			desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
+			writeStep(t, desktop, "conv-foreign-ol", "resp-foreign-after-ol", "gemini-4-neon-d", tAfter, tokens{Input: 10000, Output: 1000})
+			calls, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+			if len(calls) != 0 {
+				t.Fatalf("case %s attributed foreign call after overlong line: %+v", tc.name, calls)
+			}
+		})
+	}
+
+	// 6. Total scan byte budget exceeded must fail closed (empty verified).
+	t.Run("scan-byte-budget-fail-closed", func(t *testing.T) {
+		origBytes := maxDesktopLogBytes
+		maxDesktopLogBytes = 1024
+		t.Cleanup(func() { maxDesktopLogBytes = origBytes })
+		dirs, root := rootFor(t)
+		filler := strings.Repeat(fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server.go:1] %s\r\n", desktopStamp(t1.Add(time.Minute)), strings.Repeat("z", 120)), 16)
+		writeDesktopLog(t, dirs, desktopResponseLine(t1.Add(100*time.Millisecond), "resp-desk-budget-0001")+filler)
+		res := desktopLogOwnership(root, account, now.Add(-time.Hour), now)
+		if len(res.verified) != 0 {
+			t.Fatalf("desktopLogOwnership exceeding byte budget must fail closed: %+v", res)
+		}
+	})
+}
+
+func TestRecordDesktopAtTrailingPartialLineRotationAndConcurrency(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	writeDesktopProfile(t, dirs, account)
+	root := filepath.Join(dirs.roaming, "Antigravity")
+	logPath := filepath.Join(root, "logs", "language_server.log")
+
+	// 1. PreInvocation on active log ending with trailing partial line, followed by append + new partial tail.
+	preTime := now.Add(-2 * time.Minute)
+	respTime := now.Add(-time.Minute)
+	postTime := now
+	writeDesktopLog(t, dirs, fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server.go:1] booted\r\npartial-prefix", desktopStamp(preTime.Add(-time.Minute))))
+	if err := dirs.recordDesktopAt(root, account, "conv-stream", 1, 0, "PreInvocation", preTime); err != nil {
+		t.Fatalf("PreInvocation on partial-tail log failed: %v", err)
+	}
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("-completed\r\n" + desktopResponseLine(respTime, "resp-hook-stream-0001") + "trailing-half-line")
+	_ = f.Close()
+
+	if err := dirs.recordDesktopAt(root, account, "conv-stream", 1, 0, "PostInvocation", postTime); err != nil {
+		t.Fatalf("PostInvocation on partial-tail log failed: %v", err)
+	}
+	book := dirs.loadAnchors()
+	if _, ok := book.Proofs[digest("resp-hook-stream-0001")]; !ok {
+		t.Fatalf("expected proof for resp-hook-stream-0001, got proofs=%+v", book.Proofs)
+	}
+
+	// 2. Log rotation/truncation between PreInvocation and PostInvocation must not record false proof.
+	if err := dirs.recordDesktopAt(root, account, "conv-rot", 2, 0, "PreInvocation", preTime); err != nil {
+		t.Fatalf("PreInvocation before rotation failed: %v", err)
+	}
+	writeDesktopLog(t, dirs, desktopResponseLine(respTime, "resp-after-rotate-001"))
+	if err := dirs.recordDesktopAt(root, account, "conv-rot", 2, 0, "PostInvocation", postTime); err != nil {
+		t.Fatalf("PostInvocation after rotation failed: %v", err)
+	}
+	if _, leaked := dirs.loadAnchors().Proofs[digest("resp-after-rotate-001")]; leaked {
+		t.Fatal("rotated log produced false desktop proof")
+	}
+
+	// 3. Concurrent recordDesktopAt and persistDesktopProofs under desktop-evidence.lock lose zero proofs.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := range 4 {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id := fmt.Sprintf("resp-conc-proof-%06d", i)
+			row := call{
+				ID:          id,
+				Model:       "gemini-4-neon-d",
+				Began:       now.Add(-30 * time.Second),
+				At:          now.Add(-20 * time.Second),
+				End:         now.Add(-10 * time.Second),
+				DesktopRoot: root,
+				tokens:      tokens{Input: 1000, Output: 200},
+			}
+			errs <- dirs.persistDesktopProofs(account, map[string]call{id: row}, now)
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- dirs.recordDesktopAt(root, account, fmt.Sprintf("conv-conc-%d", i), i, 0, "PreInvocation", now)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent desktop evidence op failed: %v", err)
+		}
+	}
+	finalBook := dirs.loadAnchors()
+	for i := range 4 {
+		id := fmt.Sprintf("resp-conc-proof-%06d", i)
+		if _, ok := finalBook.Proofs[digest(id)]; !ok {
+			t.Fatalf("lost concurrent proof %s", id)
+		}
+	}
+}
+
 func TestDesktopLogStickyForeignAuthAcrossBoundariesUntilSame(t *testing.T) {
 	boundaries := []struct {
 		name string
@@ -1179,7 +1418,7 @@ func TestRecordDesktopAtRejectsForeignPrefixAndBoundaries(t *testing.T) {
 		seed := anchorBook{
 			Login: anchorBinding(account),
 			Pending: map[string]desktopInvocation{
-				key: {Started: preAt.UnixNano(), Bytes: len(prefix), Prefix: digest(prefix)},
+				key: {Started: preAt.UnixNano(), Bytes: int64(len(prefix)), Prefix: digest(prefix)},
 			},
 			Proofs: map[string]desktopProof{},
 		}

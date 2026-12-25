@@ -1,14 +1,18 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	familyupdate "github.com/RprPayador/agy-family-usage/internal/update"
 )
@@ -189,6 +193,270 @@ func TestIntegrityValidAndTampered(t *testing.T) {
 	noBorrow := assessIntegrityAt(perVerBin, dir2, dataDir, "0.4.16", pubHex)
 	if noBorrow.ManifestOK || noBorrow.ManifestSig != "" {
 		t.Fatalf("expected mismatched agy.json signature NOT to be borrowed, got %+v", noBorrow)
+	}
+}
+
+func TestLayeredFileLocksExclusiveSharedTimeoutAndCancel(t *testing.T) {
+	dirs := testPaths(t)
+
+	// 1. tryLockNamed is non-blocking.
+	unlockWatch, err := dirs.tryLockNamed(watchLockFile)
+	if err != nil {
+		t.Fatalf("initial tryLockNamed failed: %v", err)
+	}
+	if _, err := dirs.tryLockNamed(watchLockFile); !errors.Is(err, errLockTimeout) {
+		t.Fatalf("second tryLockNamed should fail immediately with errLockTimeout, got %v", err)
+	}
+	unlockWatch()
+
+	// 2. Multiple shared locks succeed concurrently.
+	u1, err := dirs.lockShared(context.Background(), desktopEvidenceLockFile, time.Second)
+	if err != nil {
+		t.Fatalf("first lockShared failed: %v", err)
+	}
+	u2, err := dirs.lockShared(context.Background(), desktopEvidenceLockFile, time.Second)
+	if err != nil {
+		u1()
+		t.Fatalf("second concurrent lockShared failed: %v", err)
+	}
+
+	// 3. Exclusive lock blocks while shared locks are held, then acquires once released.
+	done := make(chan error, 1)
+	go func() {
+		uEx, exErr := dirs.lockExclusive(context.Background(), desktopEvidenceLockFile, 2*time.Second)
+		if exErr == nil {
+			uEx()
+		}
+		done <- exErr
+	}()
+	time.Sleep(30 * time.Millisecond)
+	u1()
+	u2()
+	if err := <-done; err != nil {
+		t.Fatalf("lockExclusive failed after shared locks released: %v", err)
+	}
+
+	// 4. Exclusive lock times out and respects context cancellation.
+	uHeld, err := dirs.lockExclusive(context.Background(), quotaLockFile, time.Second)
+	if err != nil {
+		t.Fatalf("lockExclusive failed: %v", err)
+	}
+	defer uHeld()
+
+	if _, err := dirs.lockExclusive(context.Background(), quotaLockFile, 25*time.Millisecond); !errors.Is(err, errLockTimeout) {
+		t.Fatalf("expected errLockTimeout, got %v", err)
+	}
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := dirs.lockExclusive(cancelCtx, quotaLockFile, time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestStopWithConsentPreventsPostStopWriteBack(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	writeDesktopProfile(t, dirs, account)
+	writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-time.Minute), "resp-stop-race-000001"))
+
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	t.Cleanup(server.Close)
+	invite := server.URL + "#" + family.secret + family.permit.Code
+	if st, err := dirs.join(invite, scope{CLI: true, Desktop: true}); err != nil || st.State != "waiting" {
+		t.Fatalf("join failed: %v %+v", err, st)
+	}
+	var member membership
+	if err := dirs.load(authorizationFile, &member); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dirs.roaming, "Antigravity")
+	guard := func() error { return dirs.guard(member, account, time.Now()) }
+	if err := dirs.recordDesktopAtGuarded(context.Background(), root, guard, account, "conv-stop", 1, 1, "PreInvocation", now); err != nil {
+		t.Fatalf("PreInvocation failed: %v", err)
+	}
+
+	// Execute stopWithConsent(true): must remove all state files and keep lock files.
+	if st := dirs.stopWithConsent(true); st.State != "off" {
+		t.Fatalf("stopWithConsent failed: %+v", st)
+	}
+	for _, stateName := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile} {
+		if _, err := os.Stat(filepath.Join(dirs.data, stateName)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("state file %s still exists after stop: %v", stateName, err)
+		}
+	}
+	// Lock files must not be deleted by stop.
+	if _, err := os.Stat(filepath.Join(dirs.data, desktopEvidenceLockFile)); err != nil {
+		t.Fatalf("lock file %s should remain after stop: %v", desktopEvidenceLockFile, err)
+	}
+
+	// A stale hook attempting to write after stop must fail guard and not recreate anchors.json.
+	if err := dirs.recordDesktopAtGuarded(context.Background(), root, guard, account, "conv-stop", 1, 1, "PostInvocation", now.Add(time.Second)); err == nil {
+		t.Fatal("expected guarded hook write to fail after stop")
+	}
+	if _, err := os.Stat(filepath.Join(dirs.data, anchorFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("anchors.json was recreated after stop: %v", err)
+	}
+}
+
+func TestStopAndJoinHistoryRefuseLocklessDeletionWhenLocked(t *testing.T) {
+	origTimeout := stateLockTimeout
+	stateLockTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { stateLockTimeout = origTimeout })
+
+	stateFiles := []string{
+		authorizationFile,
+		stateFile,
+		anchorFile,
+		verifiedCallsFile,
+		historyFile,
+		quotaCacheFile,
+		personalFile,
+		personalViewFile,
+	}
+
+	// 1. stopWithConsent must refuse deletion and return busy when any layered lock is held.
+	for _, lockName := range []string{desktopEvidenceLockFile, verifiedCallsLockFile, quotaLockFile, personalViewLockFile} {
+		t.Run("stop-blocked-by-"+lockName, func(t *testing.T) {
+			dirs := testPaths(t)
+			if err := os.MkdirAll(dirs.data, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range stateFiles {
+				if err := os.WriteFile(filepath.Join(dirs.data, name), []byte("keep"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			unlockHeld, err := dirs.lockExclusive(context.Background(), lockName, time.Second)
+			if err != nil {
+				t.Fatalf("failed to hold %s: %v", lockName, err)
+			}
+			defer unlockHeld()
+
+			st := dirs.stopWithConsent(true)
+			if st.State != "busy" {
+				t.Fatalf("expected busy when %s is held, got %+v", lockName, st)
+			}
+			for _, name := range stateFiles {
+				if _, statErr := os.Stat(filepath.Join(dirs.data, name)); statErr != nil {
+					t.Fatalf("file %s was deleted despite %s lock failure: %v", name, lockName, statErr)
+				}
+			}
+			// Verify earlier locks (e.g. sync.lock) were released on failure.
+			uSync, syncErr := dirs.lockExclusive(context.Background(), syncLockFile, 100*time.Millisecond)
+			if syncErr != nil {
+				t.Fatalf("sync.lock leaked after failed stop: %v", syncErr)
+			}
+			uSync()
+		})
+	}
+
+	// 2. joinHistory must refuse deletion and return busy when personal-view.lock or verified-calls.lock is held.
+	for _, lockName := range []string{verifiedCallsLockFile, personalViewLockFile} {
+		t.Run("joinHistory-blocked-by-"+lockName, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			dirs := testPaths(t)
+			stubIdentity(t, account)
+			if err := os.MkdirAll(dirs.data, 0700); err != nil {
+				t.Fatal(err)
+			}
+			preserved := []string{stateFile, personalFile, verifiedCallsFile, personalViewFile}
+			for _, name := range preserved {
+				if err := os.WriteFile(filepath.Join(dirs.data, name), []byte("keep"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			family := newFakeFamily(now)
+			server := httptest.NewServer(family)
+			t.Cleanup(server.Close)
+			invite := server.URL + "#" + family.secret + family.permit.Code
+
+			unlockHeld, err := dirs.lockExclusive(context.Background(), lockName, time.Second)
+			if err != nil {
+				t.Fatalf("failed to hold %s: %v", lockName, err)
+			}
+			defer unlockHeld()
+
+			st, joinErr := dirs.joinHistory(invite, scope{CLI: true, Desktop: true}, true)
+			if joinErr == nil || !errors.Is(joinErr, errLockTimeout) || st.State != "busy" {
+				t.Fatalf("expected busy/errLockTimeout when %s is held, got st=%+v err=%v", lockName, st, joinErr)
+			}
+			for _, name := range preserved {
+				if _, statErr := os.Stat(filepath.Join(dirs.data, name)); statErr != nil {
+					t.Fatalf("file %s was deleted despite %s lock failure in joinHistory: %v", name, lockName, statErr)
+				}
+			}
+			// Verify sync.lock was released on failure.
+			uSync, syncErr := dirs.lockExclusive(context.Background(), syncLockFile, 100*time.Millisecond)
+			if syncErr != nil {
+				t.Fatalf("sync.lock leaked after failed joinHistory: %v", syncErr)
+			}
+			uSync()
+		})
+	}
+}
+
+func TestFailPreservesPendingOnStateWriteFailureAndCleansStaleTemps(t *testing.T) {
+	origRename := renameFile
+	origSleep := sleepRetry
+	origNow := ioNow
+	t.Cleanup(func() {
+		renameFile = origRename
+		sleepRetry = origSleep
+		ioNow = origNow
+	})
+	sleepRetry = func(time.Duration) {}
+	now := time.Now().Truncate(time.Second)
+	ioNow = func() time.Time { return now }
+
+	dirs := testPaths(t)
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pendingSnap := &snapshot{Basis: basis, At: now.UnixMilli()}
+	initial := stateData{LastState: "offline", Pending: pendingSnap}
+	if err := dirs.save(stateFile, initial); err != nil {
+		t.Fatalf("initial save failed: %v", err)
+	}
+
+	// Plant a stale temp file and a fresh temp file to verify failure path cleans only stale temps.
+	stale := filepath.Join(dirs.data, ".agy-usage-stale-fail")
+	fresh := filepath.Join(dirs.data, ".agy-usage-fresh-fail")
+	for _, p := range []string{stale, fresh} {
+		if err := os.WriteFile(p, []byte("tmp"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.Chtimes(stale, now.Add(-15*time.Minute), now.Add(-15*time.Minute))
+	_ = os.Chtimes(fresh, now.Add(-1*time.Minute), now.Add(-1*time.Minute))
+
+	// Inject persistent rename failure.
+	renameFile = func(oldpath, newpath string) error { return os.ErrPermission }
+
+	saved := initial
+	st := dirs.fail(&saved, reportStatus{State: "waiting", Pending: true}, offline, now)
+	if st.State != "offline" {
+		t.Fatalf("transient save failure escalated offline to %q", st.State)
+	}
+	if !st.Pending || saved.Pending == nil {
+		t.Fatalf("transient save failure dropped Pending snapshot: st=%+v saved.Pending=%v", st, saved.Pending)
+	}
+
+	// Existing on-disk state.dat with Pending must remain intact.
+	renameFile = origRename
+	var onDisk stateData
+	if err := dirs.load(stateFile, &onDisk); err != nil || onDisk.Pending == nil {
+		t.Fatalf("on-disk Pending lost after failed save: err=%v onDisk=%+v", err, onDisk)
+	}
+
+	// Stale temp file must have been cleaned on the failure exit path, while fresh temp stays.
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale temp file was not cleaned on failure exit path: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("fresh temp file should remain after failure exit path: %v", err)
 	}
 }
 

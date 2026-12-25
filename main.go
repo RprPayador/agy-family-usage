@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -184,7 +185,8 @@ func (dirs paths) handleHookPayload(raw []byte, now time.Time) {
 				// anchors so personal breakdown covers Antigravity Desktop calls;
 				// view-only mode never uploads to /v1/usage.
 				if member.Scope == (scope{}) || dirs.currentStatus().State != readOnly.Error() {
-					_ = dirs.recordDesktopAt(desktopRoot, login, payload.ConversationID, *payload.Invocation, *payload.Steps, payload.Event, now)
+					guard := func() error { return dirs.guard(member, login, now) }
+					_ = dirs.recordDesktopAtGuarded(context.Background(), desktopRoot, guard, login, payload.ConversationID, *payload.Invocation, *payload.Steps, payload.Event, now)
 				}
 			}
 		}

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,9 +12,14 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 )
 
 type lockHandle = *os.File
+
+func isTransientIOConflict(error) bool { return false }
+
+func isPathNotFound(error) bool { return false }
 
 // currentUIDFunc returns the effective user ID; overridable in unit tests.
 var currentUIDFunc = os.Getuid
@@ -470,12 +476,6 @@ func (dirs paths) unseal(name string, raw []byte) ([]byte, error) {
 func (dirs paths) clearStorageKey() {
 	deleteMasterKey(dirs.data)
 }
-
-// lock takes an exclusive per-user lock so only one sync runs at a time.
-func (dirs paths) lock() (lockHandle, error) {
-	return dirs.lockNamed("sync.lock")
-}
-
 func closeLock(handle lockHandle) {
 	if handle == nil {
 		return
@@ -484,7 +484,7 @@ func closeLock(handle lockHandle) {
 	_ = handle.Close()
 }
 
-func (dirs paths) lockNamed(file string) (lockHandle, error) {
+func (dirs paths) openLockHandle(file string) (*os.File, error) {
 	if err := ensureDataDir(dirs.data); err != nil {
 		return nil, err
 	}
@@ -492,13 +492,74 @@ func (dirs paths) lockNamed(file string) (lockHandle, error) {
 	if err := rejectSymlinkFile(path); err != nil {
 		return nil, err
 	}
-	handle, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+}
+
+func tryFlock(handle *os.File, exclusive bool) (bool, error) {
+	how := syscall.LOCK_SH | syscall.LOCK_NB
+	if exclusive {
+		how = syscall.LOCK_EX | syscall.LOCK_NB
+	}
+	err := syscall.Flock(int(handle.Fd()), how)
+	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (dirs paths) lockNamed(file string) (lockHandle, error) {
+	handle, err := dirs.openLockHandle(file)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(handle.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	acquired, err := tryFlock(handle, true)
+	if err != nil {
 		_ = handle.Close()
 		return nil, err
 	}
+	if !acquired {
+		_ = handle.Close()
+		return nil, errLockTimeout
+	}
 	return handle, nil
+}
+
+// lockFile acquires a blocking exclusive or shared lock using flock
+// with bounded polling timeout and context cancellation.
+func (dirs paths) lockFile(ctx context.Context, file string, exclusive bool, timeout time.Duration) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	handle, err := dirs.openLockHandle(file)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		acquired, err := tryFlock(handle, exclusive)
+		if err != nil {
+			_ = handle.Close()
+			return nil, err
+		}
+		if acquired {
+			return func() { closeLock(handle) }, nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			_ = handle.Close()
+			return nil, errLockTimeout
+		}
+		wait := min(lockPollInterval, remaining)
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = handle.Close()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
 }

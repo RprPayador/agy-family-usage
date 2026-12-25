@@ -540,6 +540,7 @@ func TestActiveCLILogValidFalseDoesNotEvictVerifiedCalls(t *testing.T) {
 	cases := []struct {
 		name           string
 		logBody        string
+		expectLive     bool
 		expectEviction bool
 	}{
 		{
@@ -547,11 +548,13 @@ func TestActiveCLILogValidFalseDoesNotEvictVerifiedCalls(t *testing.T) {
 			logBody: "I1218 09:05:22.100000 100 server_oauth.go:1] applyAuthResult: email=" + account + ", authMethod=consumer, quotaProject=\n" +
 				"I1218 09:05:23.100000 100 http_helpers.go:1] URL: https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: t1 ResponseID: resp-active-keep-0001\n" +
 				"I1218 09:05:24.100000 100 http_helpers.go:1] partial-write-in-progress",
+			expectLive:     true,
 			expectEviction: false,
 		},
 		{
 			name:           "missing applyAuthResult line",
 			logBody:        "I1218 09:05:23.100000 100 http_helpers.go:1] URL: https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: t1 ResponseID: resp-active-keep-0001\n",
+			expectLive:     false,
 			expectEviction: false,
 		},
 		{
@@ -559,6 +562,7 @@ func TestActiveCLILogValidFalseDoesNotEvictVerifiedCalls(t *testing.T) {
 			logBody: "I1218 09:05:22.100000 100 server_oauth.go:1] applyAuthResult: email=other@example.invalid, authMethod=consumer, quotaProject=\n" +
 				"I1218 09:05:23.100000 100 http_helpers.go:1] URL: https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: t1 ResponseID: resp-active-keep-0001\n" +
 				"I1218 09:05:24.100000 100 partial-line",
+			expectLive:     false,
 			expectEviction: true,
 		},
 	}
@@ -596,8 +600,8 @@ func TestActiveCLILogValidFalseDoesNotEvictVerifiedCalls(t *testing.T) {
 
 			since := now.Add(-time.Hour)
 			live, _, rejectedIDs := dirs.evidenceWithConflicts(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
-			if len(live) != 0 {
-				t.Fatalf("invalid/incomplete log should not yield live calls: %+v", live)
+			if (len(live) > 0) != tc.expectLive {
+				t.Fatalf("live calls count=%d, want expectLive=%v: %+v", len(live), tc.expectLive, live)
 			}
 			if rejectedIDs[targetID] != tc.expectEviction {
 				t.Fatalf("rejectedIDs[%s] = %v, want %v", targetID, rejectedIDs[targetID], tc.expectEviction)

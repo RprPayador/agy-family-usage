@@ -2,17 +2,33 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 type lockHandle = windows.Handle
+
+func isTransientIOConflict(err error) bool {
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+		errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION) ||
+		errors.Is(err, os.ErrPermission)
+}
+
+func isPathNotFound(err error) bool {
+	return errors.Is(err, windows.ERROR_PATH_NOT_FOUND)
+}
 
 func localPath(path string) bool {
 	return filepath.IsAbs(path) && len(filepath.VolumeName(path)) == 2
@@ -179,26 +195,114 @@ func (dirs paths) unseal(_ string, raw []byte) ([]byte, error) {
 	return storageSealer(raw, false)
 }
 
-// lock takes an exclusive per-user lock so only one sync runs at a time.
-func (dirs paths) lock() (lockHandle, error) {
-	return dirs.lockNamed("sync.lock")
-}
-
-func closeLock(handle lockHandle) {
-	_ = windows.CloseHandle(handle)
-}
-
-func (dirs paths) lockNamed(file string) (lockHandle, error) {
+func (dirs paths) openLockHandle(file string) (windows.Handle, error) {
 	if ensureDataDir(dirs.data) != nil {
 		return 0, invalidStorage
 	}
-	name, err := windows.UTF16PtrFromString(filepath.Join(dirs.data, file))
+	fullPath := filepath.Join(dirs.data, file)
+	name, err := windows.UTF16PtrFromString(fullPath)
 	if err != nil {
 		return 0, invalidStorage
 	}
-	handle, err := windows.CreateFile(name, windows.GENERIC_WRITE, 0, nil, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	open := func() (windows.Handle, error) {
+		return windows.CreateFile(
+			name,
+			windows.GENERIC_READ|windows.GENERIC_WRITE,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+			nil,
+			windows.OPEN_ALWAYS,
+			windows.FILE_ATTRIBUTE_NORMAL,
+			0,
+		)
+	}
+	handle, err := open()
+	if errors.Is(err, windows.ERROR_PATH_NOT_FOUND) || errors.Is(err, os.ErrNotExist) {
+		if ensureDataDir(dirs.data) != nil {
+			return 0, invalidStorage
+		}
+		handle, err = open()
+	}
 	if err != nil {
 		return 0, err
 	}
 	return handle, nil
+}
+
+func closeLock(handle lockHandle) {
+	if handle == 0 {
+		return
+	}
+	_ = windows.UnlockFileEx(handle, 0, 1, 0, new(windows.Overlapped))
+	_ = windows.CloseHandle(handle)
+}
+
+func tryLockFileEx(handle windows.Handle, exclusive bool) (bool, error) {
+	flags := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
+	if exclusive {
+		flags |= windows.LOCKFILE_EXCLUSIVE_LOCK
+	}
+	err := windows.LockFileEx(handle, flags, 0, 1, 0, new(windows.Overlapped))
+	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// lockNamed acquires a non-blocking exclusive file lock immediately.
+// Used by watch.lock singleton detection and syncRun deduplication.
+func (dirs paths) lockNamed(file string) (lockHandle, error) {
+	handle, err := dirs.openLockHandle(file)
+	if err != nil {
+		return 0, err
+	}
+	acquired, err := tryLockFileEx(handle, true)
+	if err != nil {
+		_ = windows.CloseHandle(handle)
+		return 0, err
+	}
+	if !acquired {
+		_ = windows.CloseHandle(handle)
+		return 0, errLockTimeout
+	}
+	return handle, nil
+}
+
+// lockFile acquires a blocking exclusive or shared lock using windows.LockFileEx
+// with bounded polling timeout and context cancellation.
+func (dirs paths) lockFile(ctx context.Context, file string, exclusive bool, timeout time.Duration) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	handle, err := dirs.openLockHandle(file)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		acquired, err := tryLockFileEx(handle, exclusive)
+		if err != nil {
+			_ = windows.CloseHandle(handle)
+			return nil, err
+		}
+		if acquired {
+			return func() { closeLock(handle) }, nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			_ = windows.CloseHandle(handle)
+			return nil, errLockTimeout
+		}
+		wait := min(lockPollInterval, remaining)
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = windows.CloseHandle(handle)
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
 }

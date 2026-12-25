@@ -2,14 +2,82 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+const (
+	ioRetryTries = 50
+	ioRetryPause = 10 * time.Millisecond
+	ioGoneTries  = 15
+	ioGonePause  = time.Millisecond
+	staleTempAge = 10 * time.Minute
+
+	desktopLockTimeout = 3 * time.Second
+	lockPollInterval   = 5 * time.Millisecond
+
+	// Global lock order: sync.lock -> desktop-evidence.lock -> verified-calls.lock -> quota.lock -> personal-view.lock.
+	syncLockFile            = "sync.lock"
+	desktopEvidenceLockFile = "desktop-evidence.lock"
+	verifiedCallsLockFile   = "verified-calls.lock"
+	quotaLockFile           = "quota.lock"
+	personalViewLockFile    = "personal-view.lock"
+	watchLockFile           = "watch.lock"
+)
+
+var (
+	stateLockTimeout = 10 * time.Second
+	errLockTimeout   = errors.New("busy")
+
+	renameFile = os.Rename
+	lstatFile  = os.Lstat
+	openFile   = os.Open
+	sleepRetry = time.Sleep
+	ioNow      = time.Now
+)
+
+func retryIOConflict(fn func() error) error {
+	err := fn()
+	for i := 0; err != nil && isTransientIOConflict(err) && i < ioRetryTries; i++ {
+		sleepRetry(ioRetryPause)
+		err = fn()
+	}
+	return err
+}
+
+func retryIOGone(fn func() error) error {
+	err := retryIOConflict(fn)
+	for i := 0; err != nil && errors.Is(err, os.ErrNotExist) && !isPathNotFound(err) && i < ioGoneTries; i++ {
+		sleepRetry(ioGonePause)
+		err = retryIOConflict(fn)
+	}
+	return err
+}
+
+func removeStaleTemps(dir, prefix string, maxAge time.Duration) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	now := ioNow()
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err == nil && info.Mode().IsRegular() && now.Sub(info.ModTime()) > maxAge {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
+}
 
 type paths struct {
 	home, roaming, local, data, defaultData, cache, config string
@@ -44,20 +112,30 @@ func decodeLegacyJSON(data []byte, target any) bool {
 }
 
 func readFile(path string, limit int64) ([]byte, error) {
-	info, err := os.Lstat(path)
+	var info os.FileInfo
+	err := retryIOConflict(func() error {
+		var statErr error
+		info, statErr = lstatFile(path)
+		return statErr
+	})
 	if err != nil {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() || info.Size() > limit {
 		return nil, invalidStorage
 	}
-	file, err := os.Open(path)
+	var file *os.File
+	err = retryIOGone(func() error {
+		var openErr error
+		file, openErr = openFile(path)
+		return openErr
+	})
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil || int64(len(data)) != info.Size() {
+	if err != nil || int64(len(data)) > limit {
 		return nil, invalidStorage
 	}
 	return data, nil
@@ -73,11 +151,20 @@ func writeAtomic(path string, data []byte) error {
 }
 
 func writeAtomicMode(path string, data []byte, mode os.FileMode) error {
-	temp, err := os.CreateTemp(filepath.Dir(path), ".agy-usage-*")
+	dir := filepath.Dir(path)
+	temp, err := os.CreateTemp(dir, ".agy-usage-*")
 	if err != nil {
+		removeStaleTemps(dir, ".agy-usage-", staleTempAge)
 		return invalidStorage
 	}
-	defer os.Remove(temp.Name())
+	tempPath := temp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tempPath)
+		}
+		removeStaleTemps(dir, ".agy-usage-", staleTempAge)
+	}()
 	_, err = temp.Write(data)
 	if err == nil {
 		err = temp.Chmod(mode)
@@ -85,10 +172,40 @@ func writeAtomicMode(path string, data []byte, mode os.FileMode) error {
 	if err == nil {
 		err = temp.Sync()
 	}
-	if temp.Close() != nil || err != nil || os.Rename(temp.Name(), path) != nil {
+	if closeErr := temp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		return invalidStorage
 	}
+	if err := retryIOConflict(func() error { return renameFile(tempPath, path) }); err != nil {
+		return invalidStorage
+	}
+	renamed = true
 	return nil
+}
+
+// lock takes a non-blocking exclusive per-user lock so only one sync runs at a time.
+func (dirs paths) lock() (func(), error) {
+	return dirs.tryLockNamed(syncLockFile)
+}
+
+// tryLockNamed acquires a non-blocking exclusive file lock immediately.
+// Used by watch.lock singleton detection and syncRun deduplication.
+func (dirs paths) tryLockNamed(file string) (func(), error) {
+	handle, err := dirs.lockNamed(file)
+	if err != nil {
+		return nil, err
+	}
+	return func() { closeLock(handle) }, nil
+}
+
+func (dirs paths) lockExclusive(ctx context.Context, file string, timeout time.Duration) (func(), error) {
+	return dirs.lockFile(ctx, file, true, timeout)
+}
+
+func (dirs paths) lockShared(ctx context.Context, file string, timeout time.Duration) (func(), error) {
+	return dirs.lockFile(ctx, file, false, timeout)
 }
 
 func writeJSON(path string, value any) error {
