@@ -105,8 +105,8 @@ func TestStorageAEADEncryptAllStateFilesAndPermissions(t *testing.T) {
 		t.Fatalf("load(personal-view.dat) failed: %+v, err=%v", gotPersonalView, err)
 	}
 
-	if store.createCalls != 1 || store.loadCalls != 1 {
-		t.Fatalf("expected process-wide key cache (1 load + 1 create), got loadCalls=%d createCalls=%d", store.loadCalls, store.createCalls)
+	if store.createCalls != 1 || store.loadCalls > 2 {
+		t.Fatalf("expected process-wide key cache (<=2 loads + 1 create), got loadCalls=%d createCalls=%d", store.loadCalls, store.createCalls)
 	}
 }
 
@@ -325,7 +325,8 @@ func TestStorageDataDirHardeningAndEnvValidation(t *testing.T) {
 		}
 	}
 
-	// 3. Reject symlink target and symlink parent.
+	// 3. Reject symlink target, reject symlinked ancestor into /tmp, but allow
+	// legitimate system/distro/Nix-style symlinked ancestors (e.g. /home -> /var/home).
 	symlinkTarget := filepath.Join(privateBase, "link-data")
 	if err := os.Symlink(validDir, symlinkTarget); err != nil {
 		t.Fatal(err)
@@ -334,9 +335,61 @@ func TestStorageDataDirHardeningAndEnvValidation(t *testing.T) {
 	if _, err := layout(); !errors.Is(err, invalidStorage) {
 		t.Fatalf("expected layout() to reject symlink target, got %v", err)
 	}
-	t.Setenv("AGY_FAMILY_USAGE_DATA", filepath.Join(symlinkTarget, "child"))
+
+	// Symlinked ancestor into a private real directory (simulating Fedora Silverblue / Nix / Stow) must succeed.
+	ancestorChild := filepath.Join(symlinkTarget, "child-data")
+	t.Setenv("AGY_FAMILY_USAGE_DATA", ancestorChild)
+	ancestorDirs, err := layout()
+	if err != nil || ancestorDirs.data != ancestorChild {
+		t.Fatalf("expected layout() to allow private symlinked ancestor, got dirs=%+v err=%v", ancestorDirs, err)
+	}
+	if err := ancestorDirs.save(stateFile, stateData{LastState: "sent"}); err != nil {
+		t.Fatalf("save() under symlinked ancestor failed: %v", err)
+	}
+	lockH, err := ancestorDirs.lockNamed("sync.lock")
+	if err != nil {
+		t.Fatalf("lockNamed() under symlinked ancestor failed: %v", err)
+	}
+	closeLock(lockH)
+	var ancestorState stateData
+	if err := ancestorDirs.load(stateFile, &ancestorState); err != nil || ancestorState.LastState != "sent" {
+		t.Fatalf("load() under symlinked ancestor failed: %+v err=%v", ancestorState, err)
+	}
+
+	// Symlinked ancestor pointing into /tmp must still be rejected.
+	tmpLink := filepath.Join(privateBase, "link-to-tmp")
+	if err := os.Symlink("/tmp", tmpLink); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGY_FAMILY_USAGE_DATA", filepath.Join(tmpLink, "agy-child"))
 	if _, err := layout(); !errors.Is(err, invalidStorage) {
-		t.Fatalf("expected layout() to reject symlink parent, got %v", err)
+		t.Fatalf("expected layout() to reject symlinked ancestor into /tmp, got %v", err)
+	}
+
+	// Symlink state files and lock files inside dataDir must be rejected.
+	symFileDir := paths{data: filepath.Join(privateBase, "sym-file-dir")}
+	if err := os.Mkdir(symFileDir.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	decoyFile := filepath.Join(privateBase, "decoy.json")
+	if err := os.WriteFile(decoyFile, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(decoyFile, filepath.Join(symFileDir.data, authorizationFile)); err != nil {
+		t.Fatal(err)
+	}
+	var symMember membership
+	if err := symFileDir.load(authorizationFile, &symMember); !errors.Is(err, invalidStorage) {
+		t.Fatalf("expected load() to reject symlink state file, got %v", err)
+	}
+	if err := symFileDir.save(authorizationFile, sampleMembership("tok-sym")); !errors.Is(err, invalidStorage) {
+		t.Fatalf("expected save() to reject symlink state file, got %v", err)
+	}
+	if err := os.Symlink(decoyFile, filepath.Join(symFileDir.data, "sync.lock")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := symFileDir.lockNamed("sync.lock"); !errors.Is(err, invalidStorage) {
+		t.Fatalf("expected lockNamed() to reject symlink lock file, got %v", err)
 	}
 
 	// 4. Reject overly broad custom directory permissions (0755).

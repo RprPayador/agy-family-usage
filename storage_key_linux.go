@@ -22,11 +22,9 @@ import (
 
 const (
 	linuxKeystoreEnv       = "AGY_FAMILY_USAGE_KEYSTORE"
+	linuxKeystoreAuto      = "auto"
 	linuxKeystoreSecretSvc = "secret-service"
 	linuxKeystoreMachine   = "machine"
-	linuxStorageKeyService = "agy-family-usage"
-	linuxStorageKeyAccount = "storage-master-key"
-	linuxStorageKeyLabel   = "agy-family-usage-master-key"
 	linuxMachineSaltFile   = ".master.salt"
 	linuxMachineSaltLen    = 32
 	linuxMachineKDFDomain  = "agy-family-usage-machine-key-v1"
@@ -68,12 +66,14 @@ func newPlatformKeyStore() storageKeyStore {
 func linuxKeystoreMode() (string, error) {
 	mode := strings.ToLower(strings.TrimSpace(os.Getenv(linuxKeystoreEnv)))
 	switch mode {
-	case "", linuxKeystoreSecretSvc:
+	case "", linuxKeystoreAuto:
+		return linuxKeystoreAuto, nil
+	case linuxKeystoreSecretSvc:
 		return linuxKeystoreSecretSvc, nil
 	case linuxKeystoreMachine:
 		return linuxKeystoreMachine, nil
 	default:
-		return "", fmt.Errorf("%w: unsupported %s mode %q (expected %q or %q)", invalidStorage, linuxKeystoreEnv, mode, linuxKeystoreSecretSvc, linuxKeystoreMachine)
+		return "", fmt.Errorf("%w: unsupported %s mode %q (expected %q, %q, or %q)", invalidStorage, linuxKeystoreEnv, mode, linuxKeystoreAuto, linuxKeystoreSecretSvc, linuxKeystoreMachine)
 	}
 }
 
@@ -82,10 +82,32 @@ func (linuxKeyStore) loadKey(dataDir string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if mode == linuxKeystoreMachine {
+	switch mode {
+	case linuxKeystoreMachine:
 		return loadMachineBoundKey(dataDir)
+	case linuxKeystoreSecretSvc:
+		return loadSecretServiceKey(dataDir)
+	default:
+		// Auto mode: prefer Secret Service when available, and seamlessly fall
+		// back to 0600 machine-bound encryption when headless/SSH/no-D-Bus or
+		// when this dataDir was previously initialized in headless mode.
+		key, ssErr := loadSecretServiceKey(dataDir)
+		if ssErr == nil {
+			return key, nil
+		}
+		if errors.Is(ssErr, errKeyNotFound) {
+			mKey, mErr := loadMachineBoundKey(dataDir)
+			if mErr == nil {
+				return mKey, nil
+			}
+			return nil, errKeyNotFound
+		}
+		mKey, mErr := loadMachineBoundKey(dataDir)
+		if mErr == nil || errors.Is(mErr, errKeyNotFound) {
+			return mKey, mErr
+		}
+		return nil, ssErr
 	}
-	return loadSecretServiceKey()
 }
 
 func (linuxKeyStore) createKey(dataDir string) ([]byte, error) {
@@ -93,10 +115,31 @@ func (linuxKeyStore) createKey(dataDir string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if mode == linuxKeystoreMachine {
+	switch mode {
+	case linuxKeystoreMachine:
 		return createMachineBoundKey(dataDir)
+	case linuxKeystoreSecretSvc:
+		return createSecretServiceKey(dataDir)
+	default:
+		// If a machine-bound salt already exists for this dataDir, keep using
+		// it rather than generating a conflicting Secret Service key.
+		if existing, mErr := loadMachineBoundKey(dataDir); mErr == nil {
+			zeroBytes(existing)
+			return nil, errKeyExists
+		}
+		key, ssErr := createSecretServiceKey(dataDir)
+		if ssErr == nil || errors.Is(ssErr, errKeyExists) {
+			return key, ssErr
+		}
+		// Headless / SSH / no D-Bus fallback: use 0600 machine-bound AEAD
+		// encryption so existing plaintext users upgrade smoothly without
+		// reporting interruptions or plaintext fallback.
+		mKey, mErr := createMachineBoundKey(dataDir)
+		if mErr == nil || errors.Is(mErr, errKeyExists) {
+			return mKey, mErr
+		}
+		return nil, ssErr
 	}
-	return createSecretServiceKey()
 }
 
 func (linuxKeyStore) deleteKey(dataDir string) error {
@@ -104,16 +147,21 @@ func (linuxKeyStore) deleteKey(dataDir string) error {
 	if err != nil {
 		return err
 	}
-	if mode == linuxKeystoreMachine {
+	switch mode {
+	case linuxKeystoreMachine:
 		_ = os.Remove(filepath.Join(dataDir, linuxMachineSaltFile))
 		return nil
+	case linuxKeystoreSecretSvc:
+		return deleteSecretServiceKey(dataDir)
+	default:
+		_ = os.Remove(filepath.Join(dataDir, linuxMachineSaltFile))
+		return deleteSecretServiceKey(dataDir)
 	}
-	return deleteSecretServiceKey()
 }
 
 func secretServiceUnavailableError(reason string) error {
 	return fmt.Errorf(
-		"%w: Linux Secret Service unavailable (%s); refusing plaintext fallback (unlock a desktop keyring or explicitly opt in with %s=%s for headless machine-bound encryption)",
+		"%w: Linux Secret Service unavailable (%s); refusing plaintext fallback (unlock a desktop keyring or configure %s=%s for headless machine-bound encryption)",
 		invalidStorage,
 		reason,
 		linuxKeystoreEnv,
@@ -132,11 +180,7 @@ func resolveSecretTool() (string, error) {
 	return bin, nil
 }
 
-func loadSecretServiceKey() ([]byte, error) {
-	bin, err := resolveSecretTool()
-	if err != nil {
-		return nil, err
-	}
+func lookupSecretServiceAccount(bin, account string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	stdout, stderr, _, runErr := linuxSecretToolRunner(
@@ -144,8 +188,8 @@ func loadSecretServiceKey() ([]byte, error) {
 		bin,
 		nil,
 		"lookup",
-		"service", linuxStorageKeyService,
-		"account", linuxStorageKeyAccount,
+		"service", storageKeyService,
+		"account", account,
 	)
 	if runErr != nil {
 		errText := strings.TrimSpace(string(stderr))
@@ -168,11 +212,35 @@ func loadSecretServiceKey() ([]byte, error) {
 	return key, nil
 }
 
-func createSecretServiceKey() ([]byte, error) {
+func loadSecretServiceKey(dataDir string) ([]byte, error) {
 	bin, err := resolveSecretTool()
 	if err != nil {
 		return nil, err
 	}
+	account := storageKeyAccount(dataDir)
+	key, err := lookupSecretServiceAccount(bin, account)
+	if errors.Is(err, errKeyNotFound) && account != storageKeyLegacyAccount && isDefaultDataDir(dataDir) {
+		return lookupSecretServiceAccount(bin, storageKeyLegacyAccount)
+	}
+	return key, err
+}
+
+func createSecretServiceKey(dataDir string) ([]byte, error) {
+	bin, err := resolveSecretTool()
+	if err != nil {
+		return nil, err
+	}
+	// Double-check before calling `secret-tool store` because secret-tool
+	// silently overwrites existing items with matching attributes.
+	existing, lookupErr := loadSecretServiceKey(dataDir)
+	if lookupErr == nil {
+		zeroBytes(existing)
+		return nil, errKeyExists
+	}
+	if !errors.Is(lookupErr, errKeyNotFound) {
+		return nil, lookupErr
+	}
+
 	key, err := generateRandomKey()
 	if err != nil {
 		return nil, err
@@ -180,6 +248,7 @@ func createSecretServiceKey() ([]byte, error) {
 	hexBytes := []byte(hex.EncodeToString(key))
 	defer zeroBytes(hexBytes)
 
+	account := storageKeyAccount(dataDir)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_, _, _, runErr := linuxSecretToolRunner(
@@ -187,9 +256,9 @@ func createSecretServiceKey() ([]byte, error) {
 		bin,
 		hexBytes,
 		"store",
-		"--label="+linuxStorageKeyLabel,
-		"service", linuxStorageKeyService,
-		"account", linuxStorageKeyAccount,
+		"--label="+storageKeyLabel,
+		"service", storageKeyService,
+		"account", account,
 	)
 	if runErr != nil {
 		zeroBytes(key)
@@ -198,11 +267,7 @@ func createSecretServiceKey() ([]byte, error) {
 	return key, nil
 }
 
-func deleteSecretServiceKey() error {
-	bin, err := resolveSecretTool()
-	if err != nil {
-		return nil
-	}
+func clearSecretServiceAccount(bin, account string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_, _, _, _ = linuxSecretToolRunner(
@@ -210,9 +275,21 @@ func deleteSecretServiceKey() error {
 		bin,
 		nil,
 		"clear",
-		"service", linuxStorageKeyService,
-		"account", linuxStorageKeyAccount,
+		"service", storageKeyService,
+		"account", account,
 	)
+}
+
+func deleteSecretServiceKey(dataDir string) error {
+	bin, err := resolveSecretTool()
+	if err != nil {
+		return nil
+	}
+	account := storageKeyAccount(dataDir)
+	clearSecretServiceAccount(bin, account)
+	if account != storageKeyLegacyAccount && isDefaultDataDir(dataDir) {
+		clearSecretServiceAccount(bin, storageKeyLegacyAccount)
+	}
 	return nil
 }
 

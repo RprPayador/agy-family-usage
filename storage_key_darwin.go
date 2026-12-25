@@ -14,10 +14,7 @@ import (
 )
 
 const (
-	darwinStorageKeyService = "agy-family-usage"
-	darwinStorageKeyAccount = "storage-master-key"
-	darwinStorageKeyLabel   = "agy-family-usage-master-key"
-	darwinSecurityBinary    = "/usr/bin/security"
+	darwinSecurityBinary = "/usr/bin/security"
 )
 
 // darwinSecurityRunner executes `/usr/bin/security` commands; overridable in tests.
@@ -49,15 +46,15 @@ func newPlatformKeyStore() storageKeyStore {
 	return darwinKeyStore{}
 }
 
-func (darwinKeyStore) loadKey(_ string) ([]byte, error) {
+func findDarwinKeychainAccount(account string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	stdout, stderr, exitCode, err := darwinSecurityRunner(
 		ctx,
 		nil,
 		"find-generic-password",
-		"-s", darwinStorageKeyService,
-		"-a", darwinStorageKeyAccount,
+		"-s", storageKeyService,
+		"-a", account,
 		"-w",
 	)
 	if err != nil {
@@ -70,12 +67,22 @@ func (darwinKeyStore) loadKey(_ string) ([]byte, error) {
 	return parseHexMasterKey(stdout)
 }
 
-func (darwinKeyStore) createKey(_ string) ([]byte, error) {
+func (darwinKeyStore) loadKey(dataDir string) ([]byte, error) {
+	account := storageKeyAccount(dataDir)
+	key, err := findDarwinKeychainAccount(account)
+	if errors.Is(err, errKeyNotFound) && account != storageKeyLegacyAccount && isDefaultDataDir(dataDir) {
+		return findDarwinKeychainAccount(storageKeyLegacyAccount)
+	}
+	return key, err
+}
+
+func (darwinKeyStore) createKey(dataDir string) ([]byte, error) {
 	key, err := generateRandomKey()
 	if err != nil {
 		return nil, err
 	}
 	hexKey := hex.EncodeToString(key)
+	account := storageKeyAccount(dataDir)
 	// Pipe the add-generic-password command via `security -i` stdin so the
 	// master key never appears in process command-line arguments (`ps`).
 	// `-T /usr/bin/security` trusts `/usr/bin/security` non-interactively,
@@ -83,9 +90,9 @@ func (darwinKeyStore) createKey(_ string) ([]byte, error) {
 	// binary into `plugin-updates/`.
 	script := fmt.Sprintf(
 		"add-generic-password -s %s -a %s -l %s -T %s -w %s\n",
-		darwinStorageKeyService,
-		darwinStorageKeyAccount,
-		darwinStorageKeyLabel,
+		storageKeyService,
+		account,
+		storageKeyLabel,
 		darwinSecurityBinary,
 		hexKey,
 	)
@@ -106,16 +113,24 @@ func (darwinKeyStore) createKey(_ string) ([]byte, error) {
 	return key, nil
 }
 
-func (darwinKeyStore) deleteKey(_ string) error {
+func deleteDarwinKeychainAccount(account string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_, _, _, _ = darwinSecurityRunner(
 		ctx,
 		nil,
 		"delete-generic-password",
-		"-s", darwinStorageKeyService,
-		"-a", darwinStorageKeyAccount,
+		"-s", storageKeyService,
+		"-a", account,
 	)
+}
+
+func (darwinKeyStore) deleteKey(dataDir string) error {
+	account := storageKeyAccount(dataDir)
+	deleteDarwinKeychainAccount(account)
+	if account != storageKeyLegacyAccount && isDefaultDataDir(dataDir) {
+		deleteDarwinKeychainAccount(storageKeyLegacyAccount)
+	}
 	return nil
 }
 

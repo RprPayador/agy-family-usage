@@ -7,17 +7,28 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
+	"syscall"
 )
 
 const (
-	masterKeySize   = 32
-	envelopeVersion = byte(1)
-	envelopeNonce   = 12
+	masterKeySize           = 32
+	envelopeVersion         = byte(1)
+	envelopeNonce           = 12
+	storageKeyService       = "agy-family-usage"
+	storageKeyLegacyAccount = "storage-master-key"
+	storageKeyAccountPrefix = "storage-master-key:"
+	storageKeyLabel         = "agy-family-usage-master-key"
+	storageKeyLockFile      = ".storage-key.lock"
 )
 
 var (
@@ -35,10 +46,110 @@ type storageKeyStore interface {
 }
 
 var (
-	unixKeyStoreMu sync.RWMutex
-	unixKeyStore   storageKeyStore = newPlatformKeyStore()
-	masterKeyCache                 = map[string][]byte{}
+	unixKeyStoreMu     sync.RWMutex
+	storageKeyCreateMu sync.Mutex
+	unixKeyStore       storageKeyStore = newPlatformKeyStore()
+	masterKeyCache                     = map[string][]byte{}
 )
+
+// canonicalDataDir normalizes dataDir by resolving symlinks along the longest
+// existing ancestor prefix so the fingerprint is identical before and after
+// the leaf directory is created.
+func canonicalDataDir(dataDir string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(dataDir))
+	if cleaned == "" || cleaned == "." {
+		return ""
+	}
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	cur := cleaned
+	var suffix []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			cleaned = filepath.Clean(resolved)
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+	if runtime.GOOS == "darwin" {
+		cleaned = strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+func defaultUnixDataDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || !localPath(home) {
+		return ""
+	}
+	if runtime.GOOS == "darwin" {
+		return filepath.Join(home, "Library", "Application Support", "agy-family-usage")
+	}
+	local := filepath.Join(home, ".local", "share")
+	if custom := os.Getenv("XDG_DATA_HOME"); localPath(custom) {
+		local = custom
+	}
+	return filepath.Join(local, "agy-family-usage")
+}
+
+func isDefaultDataDir(dataDir string) bool {
+	def := defaultUnixDataDir()
+	if def == "" {
+		return false
+	}
+	return canonicalDataDir(dataDir) == canonicalDataDir(def)
+}
+
+// storageKeyAccount scopes each keystore entry to the canonicalized dataDir so
+// multiple instances or tests never collide or delete each other's master key.
+func storageKeyAccount(dataDir string) string {
+	canon := canonicalDataDir(dataDir)
+	if canon == "" {
+		return storageKeyLegacyAccount
+	}
+	sum := sha256.Sum256([]byte(canon))
+	return storageKeyAccountPrefix + hex.EncodeToString(sum[:8])
+}
+
+// acquireStorageKeyLock takes both an in-process mutex and a blocking
+// cross-process flock inside dataDir to serialize first-time master key
+// creation and in-place legacy plaintext migration.
+func acquireStorageKeyLock(dataDir string) (func(), error) {
+	storageKeyCreateMu.Lock()
+	if err := ensureDataDir(dataDir); err != nil {
+		storageKeyCreateMu.Unlock()
+		return nil, err
+	}
+	lockPath := filepath.Join(dataDir, storageKeyLockFile)
+	if err := rejectSymlinkFile(lockPath); err != nil {
+		storageKeyCreateMu.Unlock()
+		return nil, err
+	}
+	handle, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		storageKeyCreateMu.Unlock()
+		return nil, invalidStorage
+	}
+	if err := syscall.Flock(int(handle.Fd()), syscall.LOCK_EX); err != nil {
+		_ = handle.Close()
+		storageKeyCreateMu.Unlock()
+		return nil, invalidStorage
+	}
+	return func() {
+		_ = syscall.Flock(int(handle.Fd()), syscall.LOCK_UN)
+		_ = handle.Close()
+		storageKeyCreateMu.Unlock()
+	}, nil
+}
 
 func setUnixKeyStore(store storageKeyStore) func() {
 	unixKeyStoreMu.Lock()
@@ -151,7 +262,7 @@ func generateRandomKey() ([]byte, error) {
 }
 
 func getMasterKey(dataDir string) ([]byte, error) {
-	cacheKey := filepath.Clean(dataDir)
+	cacheKey := canonicalDataDir(dataDir)
 	unixKeyStoreMu.RLock()
 	if cached, ok := masterKeyCache[cacheKey]; ok && len(cached) == masterKeySize {
 		keyCopy := bytes.Clone(cached)
@@ -191,7 +302,56 @@ func getMasterKey(dataDir string) ([]byte, error) {
 }
 
 func getOrCreateMasterKey(dataDir string) ([]byte, error) {
-	cacheKey := filepath.Clean(dataDir)
+	cacheKey := canonicalDataDir(dataDir)
+	unixKeyStoreMu.RLock()
+	if cached, ok := masterKeyCache[cacheKey]; ok && len(cached) == masterKeySize {
+		keyCopy := bytes.Clone(cached)
+		unixKeyStoreMu.RUnlock()
+		return keyCopy, nil
+	}
+	store := unixKeyStore
+	unixKeyStoreMu.RUnlock()
+
+	if store == nil {
+		return nil, invalidStorage
+	}
+	key, err := store.loadKey(dataDir)
+	if err == nil {
+		if len(key) != masterKeySize {
+			zeroBytes(key)
+			return nil, invalidStorage
+		}
+		unixKeyStoreMu.Lock()
+		if unixKeyStore == store {
+			if old, ok := masterKeyCache[cacheKey]; ok {
+				zeroBytes(old)
+			}
+			masterKeyCache[cacheKey] = bytes.Clone(key)
+		}
+		unixKeyStoreMu.Unlock()
+		return key, nil
+	}
+	if !errors.Is(err, errKeyNotFound) {
+		if errors.Is(err, invalidStorage) {
+			return nil, err
+		}
+		return nil, invalidStorage
+	}
+
+	unlock, lockErr := acquireStorageKeyLock(dataDir)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlock()
+	return getOrCreateMasterKeyLocked(dataDir)
+}
+
+// getOrCreateMasterKeyLocked requires the caller to hold acquireStorageKeyLock(dataDir).
+// It double-checks both the in-process cache and backing keystore before
+// creating a new master key so concurrent processes can never overwrite an
+// already-created key.
+func getOrCreateMasterKeyLocked(dataDir string) ([]byte, error) {
+	cacheKey := canonicalDataDir(dataDir)
 	unixKeyStoreMu.RLock()
 	if cached, ok := masterKeyCache[cacheKey]; ok && len(cached) == masterKeySize {
 		keyCopy := bytes.Clone(cached)
@@ -234,7 +394,7 @@ func getOrCreateMasterKey(dataDir string) ([]byte, error) {
 }
 
 func deleteMasterKey(dataDir string) {
-	cacheKey := filepath.Clean(dataDir)
+	cacheKey := canonicalDataDir(dataDir)
 	unixKeyStoreMu.Lock()
 	store := unixKeyStore
 	if old, ok := masterKeyCache[cacheKey]; ok {

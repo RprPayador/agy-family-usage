@@ -117,35 +117,18 @@ func statUID(info os.FileInfo) (uint32, bool) {
 	return st.Uid, true
 }
 
-func checkSymlinkAncestors(cleaned string) (lastPath string, lastInfo os.FileInfo, err error) {
-	parts := strings.Split(cleaned, string(filepath.Separator))
-	cur := string(filepath.Separator)
-	for _, part := range parts {
-		if part == "" {
-			continue
-		}
-		cur = filepath.Join(cur, part)
-		info, statErr := os.Lstat(cur)
-		if errors.Is(statErr, os.ErrNotExist) {
-			return lastPath, lastInfo, nil
-		}
-		if statErr != nil {
-			return "", nil, fmt.Errorf("%w: failed to inspect data directory path", invalidStorage)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			// On macOS, /var is a system symlink to private/var (e.g. /var/folders).
-			if runtime.GOOS == "darwin" && cur == "/var" {
-				lastPath, lastInfo = cur, info
-				continue
-			}
-			return "", nil, fmt.Errorf("%w: symlink not allowed in data directory path", invalidStorage)
-		}
-		if cur != cleaned && !info.IsDir() {
-			return "", nil, fmt.Errorf("%w: non-directory component in data directory path", invalidStorage)
-		}
-		lastPath, lastInfo = cur, info
+func rejectSymlinkFile(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	return lastPath, lastInfo, nil
+	if err != nil {
+		return invalidStorage
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: state file cannot be a symlink or non-regular file", invalidStorage)
+	}
+	return nil
 }
 
 func validateCustomDataDir(raw string) (string, error) {
@@ -156,33 +139,57 @@ func validateCustomDataDir(raw string) (string, error) {
 	if cleaned == string(filepath.Separator) {
 		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot be root directory", invalidStorage)
 	}
-	if isGlobalSharedPath(cleaned) {
+	canon := canonicalDataDir(cleaned)
+	if isGlobalSharedPath(cleaned) || (canon != "" && isGlobalSharedPath(canon)) {
 		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot point to a shared directory", invalidStorage)
 	}
-	if isCloudSyncPath(cleaned) {
+	if isCloudSyncPath(cleaned) || (canon != "" && isCloudSyncPath(canon)) {
 		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot point to a cloud-synced directory", invalidStorage)
 	}
-	lastPath, lastInfo, err := checkSymlinkAncestors(cleaned)
-	if err != nil {
-		return "", err
-	}
 	uid := uint32(currentUIDFunc())
-	if lastPath == cleaned && lastInfo != nil {
-		if !lastInfo.IsDir() {
+	info, err := os.Lstat(cleaned)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot be a symlink", invalidStorage)
+		}
+		if !info.IsDir() {
 			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA must be a directory", invalidStorage)
 		}
-		owner, ok := statUID(lastInfo)
+		owner, ok := statUID(info)
 		if !ok || owner != uid {
 			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA must be owned by current user", invalidStorage)
 		}
-		if lastInfo.Mode().Perm()&0077 != 0 {
+		if info.Mode().Perm()&0077 != 0 {
 			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA permissions are too broad (require 0700)", invalidStorage)
 		}
-	} else if lastInfo != nil {
-		owner, ok := statUID(lastInfo)
-		if !ok || (owner != uid && owner != 0) {
-			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA parent directory is owned by another user", invalidStorage)
+		return cleaned, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("%w: failed to inspect data directory path", invalidStorage)
+	}
+	// Target does not exist yet: inspect nearest existing ancestor (following
+	// legitimate system/distro ancestor symlinks such as /home -> /var/home).
+	cur := filepath.Dir(cleaned)
+	for {
+		pInfo, pErr := os.Stat(cur)
+		if pErr == nil {
+			if !pInfo.IsDir() {
+				return "", fmt.Errorf("%w: non-directory component in data directory path", invalidStorage)
+			}
+			owner, ok := statUID(pInfo)
+			if !ok || (owner != uid && owner != 0) {
+				return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA parent directory is owned by another user", invalidStorage)
+			}
+			break
 		}
+		if !errors.Is(pErr, os.ErrNotExist) {
+			return "", fmt.Errorf("%w: failed to inspect data directory path", invalidStorage)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
 	}
 	return cleaned, nil
 }
@@ -192,11 +199,11 @@ func ensureDataDir(dir string) error {
 		return invalidStorage
 	}
 	cleaned := filepath.Clean(dir)
-	if cleaned == string(filepath.Separator) || isDirectGlobalSharedDir(cleaned) || isCloudSyncPath(cleaned) {
+	canon := canonicalDataDir(cleaned)
+	if cleaned == string(filepath.Separator) ||
+		isDirectGlobalSharedDir(cleaned) || (canon != "" && isDirectGlobalSharedDir(canon)) ||
+		isCloudSyncPath(cleaned) || (canon != "" && isCloudSyncPath(canon)) {
 		return invalidStorage
-	}
-	if _, _, err := checkSymlinkAncestors(cleaned); err != nil {
-		return err
 	}
 	info, err := os.Lstat(cleaned)
 	if errors.Is(err, os.ErrNotExist) {
@@ -283,10 +290,28 @@ func layout() (paths, error) {
 }
 
 // save encrypts state files using a versioned AES-256-GCM envelope backed by
-// the platform keystore (macOS Keychain or Linux Secret Service) and writes
-// them atomically with 0600 permissions inside a validated 0700 directory.
+// the platform keystore (macOS Keychain or Linux Secret Service / machine-bound
+// fallback) and writes them atomically with 0600 permissions inside a validated
+// 0700 directory.
 func (dirs paths) save(name string, value any) error {
 	if err := ensureDataDir(dirs.data); err != nil {
+		return err
+	}
+	target := filepath.Join(dirs.data, name)
+	if err := rejectSymlinkFile(target); err != nil {
+		return err
+	}
+	key, err := getOrCreateMasterKey(dirs.data)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(key)
+	return dirs.saveWithKey(name, value, key)
+}
+
+func (dirs paths) saveWithKey(name string, value any, key []byte) error {
+	target := filepath.Join(dirs.data, name)
+	if err := rejectSymlinkFile(target); err != nil {
 		return err
 	}
 	plain, err := json.Marshal(value)
@@ -295,17 +320,40 @@ func (dirs paths) save(name string, value any) error {
 	}
 	defer zeroBytes(plain)
 
-	key, err := getOrCreateMasterKey(dirs.data)
-	if err != nil {
-		return err
-	}
-	defer zeroBytes(key)
-
 	sealed, err := sealEnvelope(key, name, plain)
 	if err != nil {
 		return err
 	}
-	return writeAtomicMode(filepath.Join(dirs.data, name), sealed, 0600)
+	return writeAtomicMode(target, sealed, 0600)
+}
+
+// migrateLegacyFile upgrades a validated legacy v0.4.17 plaintext file in place
+// under a cross-process exclusive lock, double-checking that another process
+// has not already migrated it before creating or using the master key.
+func (dirs paths) migrateLegacyFile(name string, value any) error {
+	unlock, err := acquireStorageKeyLock(dirs.data)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	current, readErr := readFile(filepath.Join(dirs.data, name), 16<<20)
+	if errors.Is(readErr, os.ErrNotExist) {
+		return nil
+	}
+	if readErr != nil {
+		return invalidStorage
+	}
+	if hasEnvelopeMagic(current) {
+		// Another process already migrated this file while we waited for the lock.
+		return nil
+	}
+	key, err := getOrCreateMasterKeyLocked(dirs.data)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(key)
+	return dirs.saveWithKey(name, value, key)
 }
 
 // load decrypts AEAD-protected state files and transparently upgrades legacy
@@ -340,14 +388,11 @@ func (dirs paths) load(name string, value any) error {
 		return nil
 	}
 	// Legacy v0.4.17 plaintext JSON: strictly validate, then atomically migrate
-	// to an AEAD envelope on disk.
+	// to an AEAD envelope on disk under a cross-process exclusive lock.
 	if !strict(raw, value) {
 		return invalidStorage
 	}
-	if err := dirs.save(name, value); err != nil {
-		return err
-	}
-	return nil
+	return dirs.migrateLegacyFile(name, value)
 }
 
 func (dirs paths) clearStorageKey() {
@@ -372,6 +417,9 @@ func (dirs paths) lockNamed(file string) (lockHandle, error) {
 		return nil, err
 	}
 	path := filepath.Join(dirs.data, file)
+	if err := rejectSymlinkFile(path); err != nil {
+		return nil, err
+	}
 	handle, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
