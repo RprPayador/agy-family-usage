@@ -121,8 +121,15 @@ func parseLogin(raw []byte) string {
 var identitySource = readIdentity
 
 func (dirs paths) login() string {
+	return identitySource()
+}
+
+// cliLogin returns the active AGY CLI sign-in email, or "" when a CLI-only
+// environment sign-in override (agyEnvSignIns) supersedes the system keyring.
+// Antigravity Desktop continues to use the system keyring via dirs.login().
+func (dirs paths) cliLogin() string {
 	if detectEnvSignInOverride(environSource()) != "" {
 		return ""
 	}
-	return identitySource()
+	return dirs.login()
 }

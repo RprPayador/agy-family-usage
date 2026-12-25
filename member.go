@@ -198,6 +198,9 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	if login == "" || !member.Permit.matches(login, now.UnixMilli()) {
 		return dirs.fail(&saved, st, identityMissing, now)
 	}
+	if member.Scope.CLI && !member.Scope.Desktop && dirs.cliLogin() == "" {
+		return dirs.fail(&saved, st, identityMissing, now)
+	}
 	audit := runEnvAudit()
 	saved.Audit = audit.diagnosticSummary()
 	st.Audit = saved.Audit
@@ -205,9 +208,6 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		skips := map[string]int{proxyEnvBlocked.Error(): 1}
 		if len(audit.EndpointVars) > 0 {
 			skips["env-endpoint-override"] = len(audit.EndpointVars)
-		}
-		if len(audit.CustomCAVars) > 0 {
-			skips["env-custom-ca"] = len(audit.CustomCAVars)
 		}
 		if len(audit.HostsHijacks) > 0 {
 			skips["hosts-hijack"] = len(audit.HostsHijacks)

@@ -18,8 +18,9 @@ var proxyEnvBlocked = errors.New("proxy-env-blocked")
 
 // agyEnvSignIns mirrors magpie-plus/internal/provider/agy_keyring.go.
 // When any of these environment variables is non-empty (ignoring surrounding
-// whitespace), AGY does not run on the system keyring/credential manager
-// sign-in, so family usage attribution must treat the active identity as empty.
+// whitespace), AGY CLI does not run on the system keyring/credential manager
+// sign-in (while Antigravity Desktop still uses the system keyring), so CLI
+// attribution must treat the active CLI identity as empty.
 var agyEnvSignIns = []string{
 	"GEMINI_API_KEY",
 	"GOOGLE_API_KEY",
@@ -27,13 +28,16 @@ var agyEnvSignIns = []string{
 	"GOOGLE_GENAI_USE_VERTEXAI",
 }
 
-// High-risk reverse-proxy / MITM environment overrides.
+// High-risk reverse-proxy / MITM API endpoint environment overrides (blocking).
 var endpointOverrideEnvVars = []string{
 	"CODE_ASSIST_ENDPOINT",
 	"GOOGLE_GEMINI_BASE_URL",
 	"GEMINI_API_BASE_URL",
 }
 
+// Custom CA trust environment variables recorded as non-blocking audit signals
+// so legitimate developer/enterprise CA bundles (Conda, Python, curl, corp CA)
+// are not blocked while remaining visible for diagnostics.
 var customCAEnvVars = []string{
 	"SSL_CERT_FILE",
 	"NODE_EXTRA_CA_CERTS",
@@ -167,6 +171,7 @@ func auditEnvironment(in envAuditInput) envAuditResult {
 	for _, name := range agyEnvSignIns {
 		if strings.TrimSpace(env[name]) != "" {
 			res.EnvSignInVars = append(res.EnvSignInVars, name)
+			res.Signals = append(res.Signals, "env-signin:"+name)
 		}
 	}
 
@@ -181,8 +186,7 @@ func auditEnvironment(in envAuditInput) envAuditResult {
 	for _, name := range customCAEnvVars {
 		if strings.TrimSpace(env[name]) != "" {
 			res.CustomCAVars = append(res.CustomCAVars, name)
-			res.Reasons = append(res.Reasons, "custom-ca:"+name)
-			res.Blocked = true
+			res.Signals = append(res.Signals, "custom-ca:"+name)
 		}
 	}
 

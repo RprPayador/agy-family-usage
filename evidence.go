@@ -1408,7 +1408,11 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 	owners := map[string]string{}
 	var sources []string
 	if selected.CLI {
-		sources = dirs.cliDirs()
+		if detectEnvSignInOverride(environSource()) != "" {
+			skips["env-signin-override"]++
+		} else {
+			sources = dirs.cliDirs()
+		}
 	}
 	for _, dir := range sources {
 		folder := filepath.Join(dir, "log")

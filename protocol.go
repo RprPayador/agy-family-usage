@@ -730,7 +730,7 @@ func (member membership) policy(ctx context.Context, client, version, state stri
 	if response.StatusCode == http.StatusBadRequest && strings.HasPrefix(state, "quota:") {
 		return member.policy(ctx, client, version, noQuota.Error())
 	}
-	if response.StatusCode == http.StatusBadRequest && state == rejected.Error() {
+	if response.StatusCode == http.StatusBadRequest && (state == rejected.Error() || state == proxyEnvBlocked.Error()) {
 		return member.policy(ctx, client, version, "")
 	}
 	if response.StatusCode != http.StatusOK {
