@@ -4,8 +4,13 @@ import (
 	_ "embed"
 	"encoding/json"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
+
+// snapshotDateSuffix matches trailing -YYYYMMDD or -YYYY-MM-DD snapshot suffixes
+// used only as a pricing fallback when exact model keys miss.
+var snapshotDateSuffix = regexp.MustCompile(`-(?:\d{8}|\d{4}-\d{2}-\d{2})$`)
 
 //go:embed prices.json
 var bundledPrices []byte
@@ -19,7 +24,12 @@ type rate struct {
 
 type price struct {
 	rate
-	Tiers []json.RawMessage
+	Tiers           []json.RawMessage
+	ContextOver200k json.RawMessage `json:"context_over_200k"`
+}
+
+func isClaudeModel(id string) bool {
+	return strings.Contains(strings.ToLower(id), "claude")
 }
 
 type catalog map[string]price
@@ -61,8 +71,14 @@ func loadPrices(cache string) catalog {
 				if model.Cost.Write <= 0 && prev.Write > 0 {
 					model.Cost.Write = prev.Write
 				}
-				if model.Cost.Hour <= 0 && prev.Hour > 0 {
+				if model.Cost.Hour <= 0 && prev.Hour > 0 && (!isClaudeModel(id) || model.Cost.Input == prev.Input) {
 					model.Cost.Hour = prev.Hour
+				}
+				if len(model.Cost.Tiers) == 0 && len(prev.Tiers) > 0 {
+					model.Cost.Tiers = prev.Tiers
+				}
+				if len(model.Cost.ContextOver200k) == 0 && len(prev.ContextOver200k) > 0 {
+					model.Cost.ContextOver200k = prev.ContextOver200k
 				}
 			}
 			prices[id] = model.Cost
@@ -72,10 +88,16 @@ func loadPrices(cache string) catalog {
 }
 
 func (prices catalog) forCall(row call) rate {
+	raw := normalize(row.Model)
 	id := familyID(row.Model)
-	base, ok := prices[row.Model]
+	base, ok := prices[raw]
 	if !ok {
 		base, ok = prices[id]
+	}
+	if !ok {
+		if stripped := snapshotDateSuffix.ReplaceAllString(id, ""); stripped != id {
+			base, ok = prices[stripped]
+		}
 	}
 	if !ok && strings.HasPrefix(id, "gemini-4-carbon-") {
 		base, ok = prices["gemini-4-carbon"]
@@ -93,7 +115,9 @@ func (prices catalog) forCall(row call) rate {
 		return rate{}
 	}
 	selected := base.rate
+	prompt := row.Input + row.Read + row.Write
 	var highest int64
+	hasValidTier := false
 	for _, raw := range base.Tiers {
 		var tier struct {
 			Above int64
@@ -108,12 +132,24 @@ func (prices catalog) forCall(row call) rate {
 		if tier.Tier.Size > 0 {
 			tier.Above = tier.Tier.Size
 		}
-		if tier.Above > highest && row.Input+row.Read+row.Write > tier.Above {
+		if tier.Above <= 0 {
+			continue
+		}
+		hasValidTier = true
+		if tier.Above > highest && prompt > tier.Above {
 			highest = tier.Above
 			selected = base.rate
+			selected.Hour = 0
 			if json.Unmarshal(raw, &selected) != nil {
 				return rate{}
 			}
+		}
+	}
+	if !hasValidTier && len(base.ContextOver200k) > 0 && strings.TrimSpace(string(base.ContextOver200k)) != "null" && prompt > 200_000 {
+		override := base.rate
+		override.Hour = 0
+		if json.Unmarshal(base.ContextOver200k, &override) == nil {
+			selected = override
 		}
 	}
 	if id == "gemini-4-carbon" || strings.HasPrefix(id, "gemini-4-carbon-") {
@@ -125,8 +161,12 @@ func (prices catalog) forCall(row call) rate {
 		selected.Output = max(20, selected.Output)
 		selected.Read = max(.2, selected.Read)
 	}
-	if selected.Hour == 0 {
-		selected.Hour = selected.Write
+	if selected.Hour <= 0 {
+		if (isClaudeModel(id) || isClaudeModel(row.Model)) && selected.Write > 0 && selected.Input > 0 {
+			selected.Hour = 2 * selected.Input
+		} else if selected.Hour == 0 {
+			selected.Hour = selected.Write
+		}
 	}
 	return selected
 }

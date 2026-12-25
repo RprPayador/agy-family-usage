@@ -37,6 +37,12 @@ func helper() {
 		time.Sleep(500 * time.Millisecond)
 		return
 	}
+	if len(os.Args) == 3 && os.Args[1] == "--dump-plugin-root" {
+		if err := os.WriteFile(os.Args[2], []byte(os.Getenv("AGY_USAGE_PLUGIN_ROOT")), 0600); err != nil {
+			os.Exit(2)
+		}
+		return
+	}
 	if len(os.Args) == 2 {
 		if err := os.WriteFile(os.Args[1], []byte("ran"), 0600); err != nil {
 			os.Exit(2)
@@ -164,5 +170,41 @@ func TestEngineInstallAndRunSignedReleases(t *testing.T) {
 	}
 	if code, running := engine.Run([]string{marker}); running || code != 0 {
 		t.Fatalf("Run with tampered descriptor = (%d, %v), want (0, false)", code, running)
+	}
+}
+
+func TestEngineRunStripsPresetPluginRootEnvWindows(t *testing.T) {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAMILY_TEST_HELPER", "1")
+	t.Setenv("FAMILY_TEST_REPORT_VERSION", "0.3.10")
+	t.Setenv("AGY_USAGE_PLUGIN_ROOT", `C:\fake\dir`)
+
+	dir := t.TempDir()
+	helper := helperBinary(t)
+	engine := Engine{Data: dir, Client: "agy", Version: "0.3.9", Key: hex.EncodeToString(pub)}
+	good, err := Describe("agy", "0.3.10", bytes.NewReader(helper), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Install(context.Background(), good, helper); err != nil {
+		t.Fatalf("install failed: %v", err)
+	}
+
+	outFile := filepath.Join(dir, "child-env.txt")
+	code, running := engine.Run([]string{"--dump-plugin-root", outFile})
+	if !running || code != 0 {
+		t.Fatalf("Run = (%d, %v), want (0, true)", code, running)
+	}
+	raw, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.TrimSpace(string(raw))
+	want := pluginRootFromExe()
+	if strings.EqualFold(got, `C:\fake\dir`) || !strings.EqualFold(got, want) {
+		t.Fatalf("child AGY_USAGE_PLUGIN_ROOT = %q, want %q (must not preserve fake dir)", got, want)
 	}
 }

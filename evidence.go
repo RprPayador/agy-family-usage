@@ -13,9 +13,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -53,6 +56,18 @@ const (
 	maxDesktopProofs     = 20000
 	verifiedCallMaxAge   = 14 * 24 * time.Hour
 	maxVerifiedCalls     = 100000
+	maxStepDBBytes            = 256 << 20
+	stepsMaxAttempts          = 3
+	maxStepDBCacheEntries     = 512
+	stepTempDirPrefix         = "agy-steps-"
+	stepTempRemoveMaxAttempts = 5
+	stepTempDirMaxAge         = 30 * time.Minute
+	stepTempCleanupInterval   = 10 * time.Minute
+)
+
+var (
+	errStepDBTooLarge   = errors.New("step database exceeds snapshot size limit")
+	errStepDBNotRegular = errors.New("step database path is not a regular file")
 )
 
 var (
@@ -131,11 +146,11 @@ func familyID(model string) string {
 			s = claudeDot.ReplaceAllString(s, "$1-$2")
 		}
 	}
-	s = deployment.ReplaceAllString(s, "$1")
 	for range 6 {
 		before := s
 		s = effort.ReplaceAllString(s, "")
 		if strings.HasPrefix(s, "gemini-") {
+			s = deployment.ReplaceAllString(s, "$1")
 			s = strings.TrimSuffix(s, "-tiered")
 			s = strings.TrimSuffix(s, "-trial")
 			s = geminiExperiment.ReplaceAllString(s, "$1")
@@ -149,6 +164,11 @@ func familyID(model string) string {
 	}
 	if mapped, ok := agyCanonicalAliases[s]; ok {
 		s = mapped
+	}
+	// Canonicalize claude-mythos-* to claude-fable-* so reported model names
+	// match server-side publicTokenRates.
+	if after, ok := strings.CutPrefix(s, "claude-mythos-"); ok && after != "" {
+		s = "claude-fable-" + after
 	}
 	return s
 }
@@ -193,6 +213,11 @@ func logIDs(path, login string) ([]string, bool) {
 	}
 }
 
+func isRegularDir(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0
+}
+
 func (dirs paths) cliDirs() []string {
 	gemini := filepath.Join(dirs.home, ".gemini")
 	all := []string{filepath.Join(gemini, "antigravity-cli"), filepath.Join(gemini, "antigravity-acp")}
@@ -202,7 +227,8 @@ func (dirs paths) cliDirs() []string {
 		}
 	}
 	roots := []string{filepath.Join(gemini, "sessions")}
-	for _, base := range []string{
+	var orcaBases []string
+	for _, raw := range []string{
 		filepath.Join(dirs.roaming, "orca"),
 		filepath.Join(dirs.roaming, "orca-dev"),
 		filepath.Join(dirs.home, ".orca"),
@@ -210,11 +236,33 @@ func (dirs paths) cliDirs() []string {
 		os.Getenv("ORCA_USER_DATA_PATH"),
 		os.Getenv("ORCA_DEV_USER_DATA_PATH"),
 	} {
-		if localPath(base) {
-			candidate := filepath.Join(base, "agy-sessions")
-			if !slices.ContainsFunc(roots, func(other string) bool { return pathEqual(candidate, other) }) {
-				roots = append(roots, candidate)
+		if !localPath(raw) {
+			continue
+		}
+		base := filepath.Clean(raw)
+		if !slices.ContainsFunc(orcaBases, func(other string) bool { return pathEqual(base, other) }) {
+			orcaBases = append(orcaBases, base)
+		}
+	}
+	for _, base := range orcaBases {
+		if !isRegularDir(base) {
+			continue
+		}
+		if sessionsRoot := filepath.Join(base, "agy-sessions"); isRegularDir(sessionsRoot) {
+			if !slices.ContainsFunc(roots, func(other string) bool { return pathEqual(sessionsRoot, other) }) {
+				roots = append(roots, sessionsRoot)
 			}
+		}
+		for _, parent := range []string{"antigravity-agy-chat", "antigravity-chat"} {
+			parentDir := filepath.Join(base, parent)
+			if !isRegularDir(parentDir) {
+				continue
+			}
+			acpDir := filepath.Join(parentDir, "antigravity-acp")
+			if !isRegularDir(acpDir) {
+				continue
+			}
+			addUnique(acpDir)
 		}
 	}
 	for index, root := range roots {
@@ -245,8 +293,7 @@ func (dirs paths) cliDirs() []string {
 					continue
 				}
 				slot := filepath.Join(provRoot, entry.Name(), "antigravity-acp")
-				info, err := os.Lstat(slot)
-				if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				if !isRegularDir(slot) {
 					continue
 				}
 				addUnique(slot)
@@ -380,53 +427,313 @@ func servedModel(raw []byte) string {
 	return ""
 }
 
-func steps(ctx context.Context, path string, since, now time.Time, accept func(call) bool) []call {
-	flags := "mode=ro&immutable=1"
-	wal, walErr := os.Lstat(path + "-wal")
-	if walErr == nil && wal.Size() > 0 {
-		shared, err := os.Lstat(path + "-shm")
-		if err != nil || !wal.Mode().IsRegular() || !shared.Mode().IsRegular() {
-			return nil
+type stepFileFingerprint struct {
+	exists bool
+	size   int64
+	mod    int64
+}
+
+type stepDBFingerprint struct {
+	db  stepFileFingerprint
+	wal stepFileFingerprint
+	shm stepFileFingerprint
+}
+
+type cachedStepRecord struct {
+	row         call
+	model       string
+	missingMeta bool
+}
+
+type stepDBCacheEntry struct {
+	fp       stepDBFingerprint
+	records  []cachedStepRecord
+	lastUsed time.Time
+}
+
+type stepDBCache struct {
+	mu      sync.Mutex
+	entries map[string]stepDBCacheEntry
+}
+
+var (
+	globalStepDBCache   stepDBCache
+	stepSnapshotCopies  atomic.Int64
+	stepTempCleanupMu   sync.Mutex
+	lastStepTempCleanup time.Time
+)
+
+func stepCacheKey(path string) string {
+	clean := filepath.Clean(path)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+func (c *stepDBCache) get(key string, fp stepDBFingerprint) ([]cachedStepRecord, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return nil, false
+	}
+	entry, ok := c.entries[key]
+	if !ok || entry.fp != fp {
+		return nil, false
+	}
+	entry.lastUsed = time.Now()
+	c.entries[key] = entry
+	return entry.records, true
+}
+
+func (c *stepDBCache) put(key string, fp stepDBFingerprint, records []cachedStepRecord) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]stepDBCacheEntry)
+	}
+	now := time.Now()
+	c.entries[key] = stepDBCacheEntry{
+		fp:       fp,
+		records:  records,
+		lastUsed: now,
+	}
+	if len(c.entries) <= maxStepDBCacheEntries {
+		return
+	}
+	var oldestKey string
+	var oldestAt time.Time
+	for k, v := range c.entries {
+		if k == key {
+			continue
 		}
-		flags = "mode=ro"
-	} else if walErr != nil && !errors.Is(walErr, os.ErrNotExist) {
-		return nil
-	} else {
-		info, err := os.Stat(path)
-		if err != nil {
-			return nil
-		}
-		latestMod := info.ModTime()
-		if walErr == nil && wal.Mode().IsRegular() && wal.ModTime().After(latestMod) {
-			latestMod = wal.ModTime()
-		}
-		if shm, err := os.Lstat(path + "-shm"); err == nil && shm.Mode().IsRegular() && shm.ModTime().After(latestMod) {
-			latestMod = shm.ModTime()
-		}
-		if latestMod.Before(since) {
-			return nil
+		if oldestKey == "" || v.lastUsed.Before(oldestAt) {
+			oldestKey = k
+			oldestAt = v.lastUsed
 		}
 	}
-	dsnPath := filepath.ToSlash(path)
-	if !strings.HasPrefix(dsnPath, "/") {
-		dsnPath = "/" + dsnPath
+	if oldestKey != "" {
+		delete(c.entries, oldestKey)
 	}
-	dsn := url.URL{Scheme: "file", Path: dsnPath, RawQuery: flags + "&_pragma=query_only(1)&_pragma=trusted_schema(0)"}
+}
+
+func (c *stepDBCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = nil
+}
+
+func statStepDB(path string) (stepDBFingerprint, time.Time, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return stepDBFingerprint{}, time.Time{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return stepDBFingerprint{}, time.Time{}, errStepDBNotRegular
+	}
+	fp := stepDBFingerprint{
+		db: stepFileFingerprint{
+			exists: true,
+			size:   info.Size(),
+			mod:    info.ModTime().UnixNano(),
+		},
+	}
+	latestMod := info.ModTime()
+	for _, side := range []struct {
+		suffix string
+		target *stepFileFingerprint
+	}{
+		{suffix: "-wal", target: &fp.wal},
+		{suffix: "-shm", target: &fp.shm},
+	} {
+		sidecar, sideErr := os.Lstat(path + side.suffix)
+		if sideErr != nil {
+			if errors.Is(sideErr, os.ErrNotExist) {
+				continue
+			}
+			return stepDBFingerprint{}, time.Time{}, sideErr
+		}
+		if !sidecar.Mode().IsRegular() {
+			return stepDBFingerprint{}, time.Time{}, errStepDBNotRegular
+		}
+		*side.target = stepFileFingerprint{
+			exists: true,
+			size:   sidecar.Size(),
+			mod:    sidecar.ModTime().UnixNano(),
+		}
+		if sidecar.ModTime().After(latestMod) {
+			latestMod = sidecar.ModTime()
+		}
+	}
+	return fp, latestMod, nil
+}
+
+func removeDirWithRetry(dir string, removeFn func(string) error, sleepFn func(time.Duration), maxAttempts int) error {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastErr error
+	backoff := 20 * time.Millisecond
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 && sleepFn != nil {
+			sleepFn(backoff)
+			backoff *= 2
+		}
+		err := removeFn(dir)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		lastErr = err
+	}
+	return lastErr
+}
+
+func removeStepTempDir(dir string) error {
+	return removeDirWithRetry(dir, os.RemoveAll, time.Sleep, stepTempRemoveMaxAttempts)
+}
+
+func cleanupStaleStepTempDirs(baseDir string, now time.Time, maxAge time.Duration) int {
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, stepTempDirPrefix) {
+			continue
+		}
+		fullPath := filepath.Join(baseDir, name)
+		info, statErr := os.Lstat(fullPath)
+		if statErr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if now.Sub(info.ModTime()) < maxAge {
+			continue
+		}
+		if removeStepTempDir(fullPath) == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
+func maybeCleanupStaleStepTempDirs(now time.Time) {
+	stepTempCleanupMu.Lock()
+	if !lastStepTempCleanup.IsZero() && now.Sub(lastStepTempCleanup) < stepTempCleanupInterval {
+		stepTempCleanupMu.Unlock()
+		return
+	}
+	lastStepTempCleanup = now
+	stepTempCleanupMu.Unlock()
+	cleanupStaleStepTempDirs(os.TempDir(), now, stepTempDirMaxAge)
+}
+
+func copyStepFile(src, dst string, remaining *int64, optional bool) (retryable bool, err error) {
+	info, err := os.Lstat(src)
+	if err != nil {
+		if optional && errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return !errors.Is(err, os.ErrNotExist), err
+	}
+	if !info.Mode().IsRegular() {
+		return false, errStepDBNotRegular
+	}
+	if info.Size() > *remaining {
+		return false, errStepDBTooLarge
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		if optional && errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return true, err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return false, err
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(in, *remaining+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		return true, copyErr
+	}
+	if closeErr != nil {
+		return false, closeErr
+	}
+	if n > *remaining {
+		return false, errStepDBTooLarge
+	}
+	*remaining -= n
+	return false, nil
+}
+
+func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, stepDBFingerprint, bool, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, stepDBFingerprint{}, false, false, err
+	}
+	maybeCleanupStaleStepTempDirs(time.Now())
+
+	beforeFP, _, err := statStepDB(path)
+	if err != nil {
+		retryable := !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errStepDBNotRegular)
+		return nil, stepDBFingerprint{}, false, retryable, err
+	}
+
+	tmpDir, err := os.MkdirTemp("", stepTempDirPrefix)
+	if err != nil {
+		return nil, stepDBFingerprint{}, false, false, err
+	}
+	defer func() {
+		_ = removeStepTempDir(tmpDir)
+	}()
+
+	stepSnapshotCopies.Add(1)
+	remaining := int64(maxStepDBBytes)
+	snapDB := filepath.Join(tmpDir, "conv.db")
+	if retryable, err := copyStepFile(path, snapDB, &remaining, false); err != nil {
+		return nil, stepDBFingerprint{}, false, retryable, err
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := ctx.Err(); err != nil {
+			return nil, stepDBFingerprint{}, false, false, err
+		}
+		if retryable, err := copyStepFile(path+suffix, snapDB+suffix, &remaining, true); err != nil {
+			return nil, stepDBFingerprint{}, false, retryable, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, stepDBFingerprint{}, false, false, err
+	}
+
+	afterFP, _, afterErr := statStepDB(path)
+	consistent := afterErr == nil && afterFP == beforeFP
+
+	dsn := url.URL{
+		Scheme:   "file",
+		Path:     "/" + strings.TrimPrefix(filepath.ToSlash(snapDB), "/"),
+		RawQuery: "mode=rw&_pragma=busy_timeout(5000)&_pragma=trusted_schema(0)&_pragma=query_only(1)",
+	}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
-		return nil
+		return nil, stepDBFingerprint{}, false, true, err
 	}
 	defer db.Close()
+
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil
+		return nil, stepDBFingerprint{}, false, ctx.Err() == nil, err
 	}
 	defer tx.Rollback()
+
 	rows, err := tx.QueryContext(ctx, "SELECT metadata FROM steps WHERE length(metadata) BETWEEN 1 AND 1048576 ORDER BY idx")
 	if err != nil {
-		return nil
+		return nil, stepDBFingerprint{}, false, ctx.Err() == nil, err
 	}
 	defer rows.Close()
+
 	type record struct {
 		row call
 		gen int64
@@ -434,8 +741,8 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 	final := map[string]record{}
 	for rows.Next() {
 		var raw []byte
-		if rows.Scan(&raw) != nil {
-			return nil
+		if err := rows.Scan(&raw); err != nil {
+			return nil, stepDBFingerprint{}, false, ctx.Err() == nil, err
 		}
 		row, gen, ok := step(raw)
 		if !ok {
@@ -446,24 +753,118 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 		}
 		final[row.ID] = record{row, gen}
 	}
-	if rows.Err() != nil {
-		return nil
+	if err := rows.Err(); err != nil {
+		return nil, stepDBFingerprint{}, false, ctx.Err() == nil, err
 	}
-	var calls []call
+
+	records := make([]cachedStepRecord, 0, len(final))
 	for _, last := range final {
 		row := last.row
-		if last.gen < 0 || row.Began.Before(since) || row.At.Before(row.Began) || row.End.Before(row.At) || row.End.After(now) || !accept(row) {
+		if last.gen < 0 || row.At.Before(row.Began) || row.End.Before(row.At) {
 			continue
 		}
 		var raw []byte
-		if tx.QueryRowContext(ctx, "SELECT data FROM gen_metadata WHERE idx = ? AND length(data) <= 33554432", last.gen).Scan(&raw) != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT data FROM gen_metadata WHERE idx = ? AND length(data) <= 33554432", last.gen).Scan(&raw); err != nil {
+			if ctx.Err() != nil {
+				return nil, stepDBFingerprint{}, false, false, ctx.Err()
+			}
+			records = append(records, cachedStepRecord{row: row, missingMeta: true})
 			continue
 		}
-		if row.Model = servedModel(raw); row.Model != "" {
+		records = append(records, cachedStepRecord{
+			row:   row,
+			model: servedModel(raw),
+		})
+	}
+	return records, afterFP, consistent, false, nil
+}
+
+func filterStepRecords(records []cachedStepRecord, since, now time.Time, accept func(call) bool) ([]call, int) {
+	var calls []call
+	var missingMeta int
+	for _, rec := range records {
+		row := rec.row
+		if row.Began.Before(since) || row.At.Before(row.Began) || row.End.Before(row.At) || row.End.After(now) || !accept(row) {
+			continue
+		}
+		if rec.missingMeta {
+			missingMeta++
+			continue
+		}
+		if rec.model != "" {
+			row.Model = rec.model
 			calls = append(calls, row)
 		}
 	}
-	return calls
+	return calls, missingMeta
+}
+
+func steps(ctx context.Context, path string, since, now time.Time, accept func(call) bool) ([]call, int, error) {
+	fp, latestMod, err := statStepDB(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	if latestMod.Before(since) {
+		return nil, 0, nil
+	}
+
+	type acceptKey struct {
+		id         string
+		began, end int64
+	}
+	acceptMemo := make(map[acceptKey]bool)
+	checkAccept := func(row call) bool {
+		key := acceptKey{id: row.ID, began: row.Began.UnixNano(), end: row.End.UnixNano()}
+		if ok, seen := acceptMemo[key]; seen {
+			return ok
+		}
+		ok := accept(row)
+		acceptMemo[key] = ok
+		return ok
+	}
+
+	cacheKey := stepCacheKey(path)
+	if cached, ok := globalStepDBCache.get(cacheKey, fp); ok {
+		calls, missingMeta := filterStepRecords(cached, since, now, checkAccept)
+		if missingMeta == 0 {
+			return calls, 0, nil
+		}
+	}
+
+	var lastErr error
+	backoff := 50 * time.Millisecond
+	for attempt := 0; attempt < stepsMaxAttempts; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, 0, ctx.Err()
+			case <-timer.C:
+			}
+			backoff *= 3
+		}
+		records, snapFP, consistent, retryable, err := readStepRecordsOnce(ctx, path)
+		if err != nil {
+			lastErr = err
+			if !retryable || ctx.Err() != nil {
+				return nil, 0, lastErr
+			}
+			continue
+		}
+		if !consistent && attempt < stepsMaxAttempts-1 && ctx.Err() == nil {
+			continue
+		}
+		calls, missingMeta := filterStepRecords(records, since, now, checkAccept)
+		if missingMeta > 0 && attempt < stepsMaxAttempts-1 && ctx.Err() == nil {
+			continue
+		}
+		if consistent && missingMeta == 0 {
+			globalStepDBCache.put(cacheKey, snapFP, records)
+		}
+		return calls, missingMeta, nil
+	}
+	return nil, 0, lastErr
 }
 
 type desktopProof struct {
@@ -552,6 +953,7 @@ func (dirs paths) recordDesktop(login, conversation string, invocation, steps in
 }
 
 func (dirs paths) recordDesktopAt(root, login, conversation string, invocation, steps int, event string, at time.Time) error {
+	login = normalize(login)
 	if login == "" || conversation == "" || len(conversation) > 128 || invocation < 0 || steps < 0 {
 		return noEvidence
 	}
@@ -590,13 +992,16 @@ func (dirs paths) recordDesktopAt(root, login, conversation string, invocation, 
 	}
 	key := digest(root + "\x00" + conversation + "\x00" + strconv.Itoa(invocation) + "\x00" + strconv.Itoa(steps))
 	if event == "PreInvocation" {
-		if len(book.Pending) < 256 {
+		if scanDesktopAuthState(log, login) == desktopAuthForeignBlocked {
+			delete(book.Pending, key)
+		} else if len(book.Pending) < 256 {
 			book.Pending[key] = desktopInvocation{Started: at.UnixNano(), Bytes: len(log), Prefix: digest(string(log))}
 		}
 	} else if prior, found := book.Pending[key]; event == "PostInvocation" && found {
 		delete(book.Pending, key)
 		if prior.Bytes > 0 && prior.Bytes <= len(log) && digest(string(log[:prior.Bytes])) == prior.Prefix {
-			book.addDesktop(log[prior.Bytes:], login, prior.Started, at)
+			priorState := scanDesktopAuthState(log[:prior.Bytes], login)
+			book.addDesktop(log[prior.Bytes:], login, priorState, prior.Started, at)
 		}
 	}
 	return writeJSON(filepath.Join(dirs.data, anchorFile), book)
@@ -729,6 +1134,52 @@ const (
 	desktopAuthForeign
 )
 
+// desktopAuthState models desktop log ownership as a 3-state machine:
+//   - desktopAuthDefaultTrusted: no foreign auth observed yet (default trusted)
+//   - desktopAuthConfirmedSelf: explicitly confirmed current login via applyAuthResult
+//   - desktopAuthForeignBlocked: sticky foreign-account block until desktopAuthSame
+type desktopAuthState int
+
+const (
+	desktopAuthDefaultTrusted desktopAuthState = iota
+	desktopAuthConfirmedSelf
+	desktopAuthForeignBlocked
+)
+
+func advanceDesktopAuthState(state desktopAuthState, ev desktopAuthEvent) desktopAuthState {
+	switch ev {
+	case desktopAuthForeign:
+		return desktopAuthForeignBlocked
+	case desktopAuthSame:
+		return desktopAuthConfirmedSelf
+	case desktopAuthBoundary:
+		if state == desktopAuthForeignBlocked {
+			return desktopAuthForeignBlocked
+		}
+		return desktopAuthDefaultTrusted
+	default:
+		return state
+	}
+}
+
+// scanDesktopAuthState replays the shared desktop auth state machine across raw
+// log bytes (bounded by maxDesktopLogBytes) and returns the resulting state.
+func scanDesktopAuthState(raw []byte, login string) desktopAuthState {
+	login = normalize(login)
+	if login == "" || len(raw) > maxDesktopLogBytes {
+		return desktopAuthForeignBlocked
+	}
+	state := desktopAuthDefaultTrusted
+	for line := range bytes.Lines(raw) {
+		trimmed := trimDesktopLogLine(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		state = advanceDesktopAuthState(state, classifyDesktopAuth(trimmed, login))
+	}
+	return state
+}
+
 func trimDesktopLogLine(line []byte) []byte {
 	line = bytes.TrimRight(line, "\r\n")
 	line = bytes.TrimPrefix(line, desktopLogPrefix)
@@ -838,7 +1289,7 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 
 	reader := bufio.NewReaderSize(io.LimitReader(file, maxDesktopLogBytes+1), 128<<10)
 	seen := map[string]time.Time{}
-	foreignAuth := false
+	authState := desktopAuthDefaultTrusted
 	hadBoundary := false
 	hadForeign := false
 	var logStart time.Time
@@ -867,19 +1318,18 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 					}
 				}
 			}
-			switch classifyDesktopAuth(trimmed, login) {
+			ev := classifyDesktopAuth(trimmed, login)
+			authState = advanceDesktopAuthState(authState, ev)
+			switch ev {
 			case desktopAuthBoundary:
 				clear(seen)
-				foreignAuth = false
 				hadBoundary = true
 			case desktopAuthForeign:
 				clear(seen)
-				foreignAuth = true
 				hadForeign = true
 			case desktopAuthSame:
-				foreignAuth = false
 			case desktopAuthNone:
-				if complete && !foreignAuth && bytes.Contains(trimmed, []byte(" ResponseID: ")) {
+				if complete && authState != desktopAuthForeignBlocked && bytes.Contains(trimmed, []byte(" ResponseID: ")) {
 					response := direct.FindSubmatch(trimmed)
 					stamp := desktopTime.FindSubmatch(trimmed)
 					if response != nil && stamp != nil {
@@ -912,7 +1362,11 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 	}
 }
 
-func (book anchorBook) addDesktop(raw []byte, login string, from int64, until time.Time) {
+func (book anchorBook) addDesktop(raw []byte, login string, priorState desktopAuthState, from int64, until time.Time) {
+	login = normalize(login)
+	if login == "" || priorState == desktopAuthForeignBlocked {
+		return
+	}
 	for line := range bytes.Lines(raw) {
 		trimmed := trimDesktopLogLine(line)
 		if len(trimmed) == 0 {
@@ -921,7 +1375,7 @@ func (book anchorBook) addDesktop(raw []byte, login string, from int64, until ti
 		if bytes.Contains(trimmed, []byte("applyAuthResult:")) {
 			return
 		}
-		if ev := classifyDesktopAuth(trimmed, login); ev == desktopAuthBoundary || ev == desktopAuthForeign {
+		if classifyDesktopAuth(trimmed, login) != desktopAuthNone {
 			return
 		}
 	}
@@ -1004,6 +1458,11 @@ func appDataDir(raw, home string) string {
 }
 
 func (dirs paths) evidence(ctx context.Context, selected scope, login string, book anchorBook, since, now time.Time) (map[string]call, map[string]int) {
+	found, skips, _ := dirs.evidenceWithConflicts(ctx, selected, login, book, since, now)
+	return found, skips
+}
+
+func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, login string, book anchorBook, since, now time.Time) (map[string]call, map[string]int, map[string]bool) {
 	skips := map[string]int{}
 	owners := map[string]string{}
 	var sources []string
@@ -1015,7 +1474,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 		logs, _ := os.ReadDir(folder)
 		for _, file := range logs {
 			if ctx.Err() != nil {
-				return nil, skips
+				return nil, skips, nil
 			}
 			if !file.Type().IsRegular() || !processName.MatchString(file.Name()) {
 				continue
@@ -1060,6 +1519,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 	}
 	bound := book.Login != "" && book.Login == anchorBinding(login)
 	found := map[string]call{}
+	conflictedIDs := map[string]bool{}
 	for _, dir := range sources {
 		desktopRoot, isDesktop := desktopRoots[dir]
 		dl := desktopLogs[dir]
@@ -1067,7 +1527,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 		files, _ := os.ReadDir(folder)
 		for _, file := range files {
 			if ctx.Err() != nil {
-				return nil, skips
+				return nil, skips, nil
 			}
 			if !file.Type().IsRegular() || !strings.HasSuffix(file.Name(), ".db") {
 				continue
@@ -1099,13 +1559,25 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 				skips["unverified-conversation"]++
 				return false
 			}
-			for _, row := range steps(ctx, filepath.Join(folder, file.Name()), since, now, accept) {
+			rows, missingMeta, err := steps(ctx, filepath.Join(folder, file.Name()), since, now, accept)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, skips, nil
+				}
+				skips["db-read-error"]++
+				continue
+			}
+			if missingMeta > 0 {
+				skips["gen-metadata-missing"] += missingMeta
+			}
+			for _, row := range rows {
 				if isDesktop {
 					row.DesktopRoot = desktopRoot
 				}
 				if prior, ok := found[row.ID]; ok && (prior.Model != row.Model || prior.tokens != row.tokens || !prior.At.Equal(row.At)) {
 					row.Model = ""
 					skips["conflicting-duplicate"]++
+					conflictedIDs[row.ID] = true
 				}
 				found[row.ID] = row
 			}
@@ -1116,7 +1588,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 			delete(found, id)
 		}
 	}
-	return found, skips
+	return found, skips, conflictedIDs
 }
 
 type verifiedCallBook struct {
@@ -1178,7 +1650,7 @@ func sanitizeVerifiedCall(id string, row call) (call, bool) {
 	}, true
 }
 
-func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]call, since, now time.Time) map[string]call {
+func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]call, conflictedIDs map[string]bool, since, now time.Time) map[string]call {
 	login = normalize(login)
 	if login == "" {
 		return live
@@ -1210,6 +1682,11 @@ func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]cal
 
 	merged := make(map[string]call, len(live))
 	for id, row := range book.Calls {
+		if conflictedIDs[id] {
+			delete(book.Calls, id)
+			dirty = true
+			continue
+		}
 		clean, ok := sanitizeVerifiedCall(id, row)
 		if !ok || (row.ID != "" && row.ID != id) {
 			delete(book.Calls, id)
@@ -1221,7 +1698,7 @@ func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]cal
 		}
 	}
 	for id, row := range live {
-		if id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
+		if conflictedIDs[id] || id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
 			continue
 		}
 		if row.ID == "" {
@@ -1238,6 +1715,9 @@ func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]cal
 		}
 	}
 	for id, row := range live {
+		if conflictedIDs[id] {
+			continue
+		}
 		clean, ok := sanitizeVerifiedCall(id, row)
 		if !ok || clean.At.Before(cutoff) {
 			continue
@@ -1262,17 +1742,29 @@ func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]cal
 	return merged
 }
 
-func (dirs paths) mergeVerifiedCallsReadOnly(login string, live map[string]call, since, now time.Time) map[string]call {
+func (dirs paths) mergeVerifiedCallsReadOnly(login string, live map[string]call, conflictedIDs map[string]bool, since, now time.Time) map[string]call {
 	login = normalize(login)
 	if login == "" || dirs.login() != login {
 		return live
 	}
 	book, loaded := dirs.loadVerifiedCalls()
 	if !loaded || book.Login != verifiedCallsBinding(login) || len(book.Calls) == 0 {
-		return live
+		if len(conflictedIDs) == 0 {
+			return live
+		}
+		filtered := make(map[string]call, len(live))
+		for id, row := range live {
+			if !conflictedIDs[id] {
+				filtered[id] = row
+			}
+		}
+		return filtered
 	}
 	merged := make(map[string]call, len(live))
 	for id, row := range book.Calls {
+		if conflictedIDs[id] {
+			continue
+		}
 		clean, ok := sanitizeVerifiedCall(id, row)
 		if !ok || (row.ID != "" && row.ID != id) {
 			continue
@@ -1282,7 +1774,7 @@ func (dirs paths) mergeVerifiedCallsReadOnly(login string, live map[string]call,
 		}
 	}
 	for id, row := range live {
-		if id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
+		if conflictedIDs[id] || id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
 			continue
 		}
 		if row.ID == "" {
