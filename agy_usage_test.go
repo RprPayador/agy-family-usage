@@ -1803,6 +1803,71 @@ func TestPolicyHelloRejectedFallback(t *testing.T) {
 	})
 }
 
+func TestParseUsageEmailValidation(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	grant := testPermit(now)
+	reset := now.Add(3 * 24 * time.Hour).UTC().Format(time.RFC3339)
+
+	buildDoc := func(topEmail, dataEmail string) []byte {
+		topField := ""
+		if topEmail != "" {
+			topField = `"email":"` + topEmail + `",`
+		}
+		dataField := ""
+		if dataEmail != "" {
+			dataField = `"email":"` + dataEmail + `",`
+		}
+		return []byte(`{"status":"SUCCESS",` + topField + `"command":{"name":"usage","data":{` + dataField + `"groups":[{"name":"Gemini Models","description":"Gemini Neon","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"` + reset + `"}]}]}}}`)
+	}
+
+	rejectCases := []struct {
+		name      string
+		topEmail  string
+		dataEmail string
+	}{
+		{name: "top_mismatch", topEmail: "other@example.invalid", dataEmail: ""},
+		{name: "data_mismatch", topEmail: "", dataEmail: "other@example.invalid"},
+		{name: "top_matches_data_mismatches", topEmail: account, dataEmail: "other@example.invalid"},
+		{name: "top_mismatches_data_matches", topEmail: "other@example.invalid", dataEmail: account},
+	}
+	for _, tc := range rejectCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			raw := buildDoc(tc.topEmail, tc.dataEmail)
+			if readings, err := parseUsageWithReason(raw, account, grant, now.UnixMilli()); !errors.Is(err, quotaEmailMismatch) || len(readings) != 0 {
+				t.Fatalf("parseUsageWithReason(%s) = (%+v, %v), want (nil, quotaEmailMismatch)", tc.name, readings, err)
+			}
+			if local := parseLocalUsage(raw, account, grant, now.UnixMilli()); local != nil {
+				t.Fatalf("parseLocalUsage(%s) = %+v, want nil", tc.name, local)
+			}
+		})
+	}
+
+	acceptCases := []struct {
+		name      string
+		topEmail  string
+		dataEmail string
+	}{
+		{name: "both_empty_real_agy_output", topEmail: "", dataEmail: ""},
+		{name: "both_whitespace", topEmail: "   ", dataEmail: `\t `},
+		{name: "top_only_matches", topEmail: account, dataEmail: ""},
+		{name: "data_only_matches", topEmail: "", dataEmail: account},
+		{name: "both_match_case_insensitive", topEmail: strings.ToUpper(account), dataEmail: " " + account + " "},
+	}
+	for _, tc := range acceptCases {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			raw := buildDoc(tc.topEmail, tc.dataEmail)
+			readings, err := parseUsageWithReason(raw, account, grant, now.UnixMilli())
+			if err != nil || len(readings) != 1 {
+				t.Fatalf("parseUsageWithReason(%s) = (%+v, %v), want 1 reading and nil err", tc.name, readings, err)
+			}
+			local := parseLocalUsage(raw, account, grant, now.UnixMilli())
+			if len(local) != 1 {
+				t.Fatalf("parseLocalUsage(%s) = %+v, want 1 local reading", tc.name, local)
+			}
+		})
+	}
+}
+
 func TestDecodeResponseForwardCompatAndRejectsMalformed(t *testing.T) {
 	type samplePayload struct {
 		Name  string `json:"name"`

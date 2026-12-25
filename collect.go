@@ -111,6 +111,23 @@ func extractPoolModels(description, fallback string) []string {
 	return models
 }
 
+func usageEmailMatches(login string, emails ...string) bool {
+	login = normalize(login)
+	if login == "" {
+		return false
+	}
+	for _, email := range emails {
+		normalized := normalize(email)
+		if normalized == "" {
+			continue
+		}
+		if normalized != login {
+			return false
+		}
+	}
+	return true
+}
+
 func parseUsage(raw []byte, login string, grant permit, now int64) []reading {
 	readings, _ := parseUsageWithReason(raw, login, grant, now)
 	return readings
@@ -137,10 +154,8 @@ func parseUsageWithReason(raw []byte, login string, grant permit, now int64) ([]
 	if json.Unmarshal(raw, &report) != nil || report.Status != "SUCCESS" || report.Command.Name != "usage" {
 		return nil, quotaParseErr
 	}
-	for _, email := range []string{report.Email, report.Command.Data.Email} {
-		if email != "" && normalize(email) != login {
-			return nil, quotaEmailMismatch
-		}
+	if !usageEmailMatches(login, report.Email, report.Command.Data.Email) {
+		return nil, quotaEmailMismatch
 	}
 	var result []reading
 	for _, group := range report.Command.Data.Groups {
@@ -214,10 +229,8 @@ func parseLocalUsage(raw []byte, login string, grant permit, now int64) []localQ
 	if json.Unmarshal(raw, &report) != nil || report.Status != "SUCCESS" || report.Command.Name != "usage" {
 		return nil
 	}
-	for _, email := range []string{report.Email, report.Command.Data.Email} {
-		if email != "" && normalize(email) != login {
-			return nil
-		}
+	if !usageEmailMatches(login, report.Email, report.Command.Data.Email) {
+		return nil
 	}
 	byPool := map[string]*localQuotaReading{}
 	for _, group := range report.Command.Data.Groups {
