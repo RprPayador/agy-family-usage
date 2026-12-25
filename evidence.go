@@ -53,6 +53,18 @@ const (
 	maxDesktopProofs     = 20000
 	verifiedCallMaxAge   = 14 * 24 * time.Hour
 	maxVerifiedCalls     = 100000
+	maxGenMetadataRow    = 33554432
+)
+
+// SQLite conversation scanning budgets (variables so unit tests can exercise
+// limits with small fixtures).
+var (
+	maxCLISessionDirs        = 256
+	maxConversationDBFiles   = 512
+	maxConversationDBBytes   = int64(512 << 20)
+	maxConversationStepsRows = 50000
+	maxGenMetadataTotalBytes = int64(64 << 20)
+	maxConversationDBTimeout = 10 * time.Second
 )
 
 var (
@@ -197,6 +209,9 @@ func (dirs paths) cliDirs() []string {
 	gemini := filepath.Join(dirs.home, ".gemini")
 	all := []string{filepath.Join(gemini, "antigravity-cli"), filepath.Join(gemini, "antigravity-acp")}
 	addUnique := func(slot string) {
+		if len(all) >= maxCLISessionDirs {
+			return
+		}
 		if !slices.ContainsFunc(all, func(other string) bool { return pathEqual(slot, other) }) {
 			all = append(all, slot)
 		}
@@ -381,21 +396,21 @@ func servedModel(raw []byte) string {
 }
 
 func steps(ctx context.Context, path string, since, now time.Time, accept func(call) bool) []call {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxConversationDBBytes {
+		return nil
+	}
 	flags := "mode=ro&immutable=1"
 	wal, walErr := os.Lstat(path + "-wal")
 	if walErr == nil && wal.Size() > 0 {
 		shared, err := os.Lstat(path + "-shm")
-		if err != nil || !wal.Mode().IsRegular() || !shared.Mode().IsRegular() {
+		if err != nil || !wal.Mode().IsRegular() || wal.Size() > maxConversationDBBytes || !shared.Mode().IsRegular() {
 			return nil
 		}
 		flags = "mode=ro"
 	} else if walErr != nil && !errors.Is(walErr, os.ErrNotExist) {
 		return nil
 	} else {
-		info, err := os.Stat(path)
-		if err != nil {
-			return nil
-		}
 		latestMod := info.ModTime()
 		if walErr == nil && wal.Mode().IsRegular() && wal.ModTime().After(latestMod) {
 			latestMod = wal.ModTime()
@@ -407,6 +422,12 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 			return nil
 		}
 	}
+	dbCtx := ctx
+	if maxConversationDBTimeout > 0 {
+		var cancel context.CancelFunc
+		dbCtx, cancel = context.WithTimeout(ctx, maxConversationDBTimeout)
+		defer cancel()
+	}
 	dsnPath := filepath.ToSlash(path)
 	if !strings.HasPrefix(dsnPath, "/") {
 		dsnPath = "/" + dsnPath
@@ -417,12 +438,16 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 		return nil
 	}
 	defer db.Close()
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := db.BeginTx(dbCtx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, "SELECT metadata FROM steps WHERE length(metadata) BETWEEN 1 AND 1048576 ORDER BY idx")
+	rowLimit := maxConversationStepsRows
+	if rowLimit <= 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(dbCtx, "SELECT metadata FROM steps WHERE length(metadata) BETWEEN 1 AND 1048576 ORDER BY idx LIMIT ?", rowLimit)
 	if err != nil {
 		return nil
 	}
@@ -432,7 +457,12 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 		gen int64
 	}
 	final := map[string]record{}
+	scannedRows := 0
 	for rows.Next() {
+		if scannedRows >= rowLimit || dbCtx.Err() != nil {
+			break
+		}
+		scannedRows++
 		var raw []byte
 		if rows.Scan(&raw) != nil {
 			return nil
@@ -449,15 +479,38 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 	if rows.Err() != nil {
 		return nil
 	}
-	var calls []call
+	ordered := make([]record, 0, len(final))
 	for _, last := range final {
+		ordered = append(ordered, last)
+	}
+	slices.SortFunc(ordered, func(a, b record) int {
+		if c := cmp.Compare(a.gen, b.gen); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.row.ID, b.row.ID)
+	})
+	var calls []call
+	var genBytes int64
+	for _, last := range ordered {
+		if dbCtx.Err() != nil {
+			break
+		}
 		row := last.row
 		if last.gen < 0 || row.Began.Before(since) || row.At.Before(row.Began) || row.End.Before(row.At) || row.End.After(now) || !accept(row) {
 			continue
 		}
+		remaining := maxGenMetadataTotalBytes - genBytes
+		if remaining <= 0 {
+			break
+		}
+		rowCap := min(int64(maxGenMetadataRow), remaining)
 		var raw []byte
-		if tx.QueryRowContext(ctx, "SELECT data FROM gen_metadata WHERE idx = ? AND length(data) <= 33554432", last.gen).Scan(&raw) != nil {
+		if tx.QueryRowContext(dbCtx, "SELECT data FROM gen_metadata WHERE idx = ? AND length(data) <= ?", last.gen, rowCap).Scan(&raw) != nil {
 			continue
+		}
+		genBytes += int64(len(raw))
+		if genBytes > maxGenMetadataTotalBytes {
+			break
 		}
 		if row.Model = servedModel(raw); row.Model != "" {
 			calls = append(calls, row)
@@ -1060,6 +1113,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 	}
 	bound := book.Login != "" && book.Login == anchorBinding(login)
 	found := map[string]call{}
+	dbFilesScanned := 0
 	for _, dir := range sources {
 		desktopRoot, isDesktop := desktopRoots[dir]
 		dl := desktopLogs[dir]
@@ -1072,6 +1126,11 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 			if !file.Type().IsRegular() || !strings.HasSuffix(file.Name(), ".db") {
 				continue
 			}
+			if dbFilesScanned >= maxConversationDBFiles {
+				skips["db-limit"]++
+				continue
+			}
+			dbFilesScanned++
 			accept := func(row call) bool {
 				if owner, exists := owners[row.ID]; exists {
 					if owner == dir {
