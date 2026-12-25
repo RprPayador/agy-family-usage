@@ -77,6 +77,9 @@ func (prices catalog) forCall(row call) rate {
 	if !ok {
 		base, ok = prices[id]
 	}
+	if !ok && strings.HasPrefix(id, "gemini-4-carbon-") {
+		base, ok = prices["gemini-4-carbon"]
+	}
 	if !ok && id == "gemini-4-helium" {
 		base, ok = prices["gemini-helium"]
 	}
@@ -113,10 +116,10 @@ func (prices catalog) forCall(row call) rate {
 			}
 		}
 	}
-	if id == "gemini-4-carbon" {
-		selected.Input = max(12, selected.Input)
-		selected.Output = max(60, selected.Output)
-		selected.Read = max(.6, selected.Read)
+	if id == "gemini-4-carbon" || strings.HasPrefix(id, "gemini-4-carbon-") {
+		selected.Input = max(10, selected.Input)
+		selected.Output = max(50, selected.Output)
+		selected.Read = max(.5, selected.Read)
 	} else if id == "gemini-4-argon" {
 		selected.Input = max(4, selected.Input)
 		selected.Output = max(20, selected.Output)

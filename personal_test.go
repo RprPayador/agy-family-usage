@@ -515,3 +515,418 @@ func TestViewOnlyReadOnlyPersonalScan(test *testing.T) {
 		test.Fatalf("revoked view-only membership leaked personal data: %+v", revoked)
 	}
 }
+
+func TestScanPersonalReadOnlyEarlyReset(test *testing.T) {
+	now := time.Now().Truncate(5 * time.Minute)
+	dirs := testPaths(test)
+	stubIdentity(test, account)
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	test.Cleanup(server.Close)
+	if _, err := dirs.join(server.URL+"#"+family.secret+family.permit.Code, scope{}); err != nil {
+		test.Fatal(err)
+	}
+	var member membership
+	if err := dirs.load(authorizationFile, &member); err != nil {
+		test.Fatal(err)
+	}
+
+	reset := now.Add(53 * time.Hour).Truncate(time.Second)
+	earlyStart := now.Add(-4 * time.Hour).Truncate(5 * time.Minute)
+	if earlyStart.UnixMilli() <= reset.UnixMilli()-week {
+		test.Fatal("test fixture requires earlyStart > reset - week")
+	}
+
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(test, cli, account, "resp-pre-early", "resp-post-neon", "resp-post-helium")
+	// Pre-early-reset call: MUST be excluded even though it is within reset - week.
+	writeStep(test, cli, "conv-pre", "resp-pre-early", "gemini-4-neon-d", earlyStart.Add(-30*time.Minute), tokens{Input: 999999, Output: 88888, Read: 777777})
+	// Post-early-reset calls: MUST be included.
+	writeStep(test, cli, "conv-post", "resp-post-neon", "gemini-4-neon-d", earlyStart.Add(15*time.Minute), tokens{Input: 1000, Output: 200, Read: 5000})
+	writeStep(test, cli, "conv-post", "resp-post-helium", "gemini-4-helium", earlyStart.Add(30*time.Minute), tokens{Input: 400, Output: 50, Read: 1000})
+
+	// Seed a stale personal-view.dat from the pre-reset window (Start = reset - week)
+	// to verify early-reset invalidates old cache immediately.
+	staleCache := personalCache{
+		Binding: member.localBinding(account),
+		At:      now.Add(-30 * time.Second).UnixMilli(),
+		Samples: []personalSample{{
+			personalWindow: personalWindow{
+				Pool:  "Gemini",
+				Start: reset.UnixMilli() - week,
+				Reset: reset.UnixMilli(),
+				Buckets: []personalBucket{{
+					At: earlyStart.Add(-30 * time.Minute).UnixMilli(), Model: "gemini-4-neon",
+					Input: 999999, Output: 88888, Cache: 777777, Requests: 1, USD: 99.9,
+				}},
+			},
+		}},
+	}
+	if err := dirs.save(personalViewFile, staleCache); err != nil {
+		test.Fatal(err)
+	}
+
+	used := 4.92
+	report := &familyReport{
+		Group:         "Ultra-EarlyReset",
+		Now:           now.UnixMilli(),
+		UploadAllowed: true,
+		Pools: []memberPool{{
+			Name:  "Gemini",
+			Start: earlyStart.UnixMilli(),
+			Reset: reset.UnixMilli(),
+			Read:  now.Add(-time.Minute).UnixMilli(),
+			Used:  &used,
+		}},
+		Members: []memberRow{{Name: "Owner", You: true}},
+	}
+	localPools := []localQuotaReading{{
+		Pool:   "Gemini",
+		Read:   now.UnixMilli(),
+		Reset:  reset.UnixMilli(),
+		Used:   used,
+		Models: []string{"gemini-4-neon", "gemini-4-helium"},
+	}}
+
+	// Verify overlayLocalQuota preserves server early-reset pool.Start.
+	overlayLocalQuota(report, localPools, member, now.UnixMilli(), now.UnixMilli())
+	if report.Pools[0].Start != earlyStart.UnixMilli() {
+		test.Fatalf("overlayLocalQuota clobbered early-reset Start: got %d want %d", report.Pools[0].Start, earlyStart.UnixMilli())
+	}
+
+	got := dirs.scanPersonalReadOnly(test.Context(), member, account, report, localPools, now.UnixMilli())
+	if len(got) != 1 {
+		test.Fatalf("expected 1 personal window for early-reset Gemini pool, got %+v", got)
+	}
+	win := got[0]
+	if win.Pool != "Gemini" || win.Start != earlyStart.UnixMilli() || win.Reset != reset.UnixMilli() {
+		test.Fatalf("unexpected early-reset window bounds: %+v", win)
+	}
+	if len(win.Buckets) != 2 {
+		test.Fatalf("expected exactly 2 post-reset buckets (excluding pre-reset call), got %+v", win.Buckets)
+	}
+	var totalIn, totalOut, totalCache int64
+	for _, b := range win.Buckets {
+		if b.At < earlyStart.UnixMilli() {
+			test.Fatalf("pre-reset bucket leaked into early-reset scan: %+v", b)
+		}
+		totalIn += b.Input
+		totalOut += b.Output
+		totalCache += b.Cache
+	}
+	if totalIn != 1400 || totalOut != 250 || totalCache != 6000 {
+		test.Fatalf("unexpected post-reset token totals: in=%d out=%d cache=%d", totalIn, totalOut, totalCache)
+	}
+
+	// Invalid Start bounds MUST be rejected cleanly.
+	for name, badStart := range map[string]int64{
+		"before_week": reset.UnixMilli() - week - 1,
+		"future_now":  now.UnixMilli() + 1000,
+		"at_reset":    reset.UnixMilli(),
+	} {
+		test.Run("invalid_"+name, func(test *testing.T) {
+			badReport := *report
+			badReport.Pools = []memberPool{{
+				Name: "Gemini", Start: badStart, Reset: reset.UnixMilli(),
+				Read: now.UnixMilli(), Used: &used,
+			}}
+			if res := dirs.scanPersonalReadOnly(test.Context(), member, account, &badReport, localPools, now.UnixMilli()); len(res) != 0 {
+				test.Fatalf("invalid pool.Start (%s) was not rejected: %+v", name, res)
+			}
+		})
+	}
+}
+
+func TestPersonalEarlyResetSlicesBuckets(test *testing.T) {
+	now := time.Now()
+	base := now.Truncate(5 * time.Minute)
+	dirs := testPaths(test)
+	stubIdentity(test, account)
+	family := newFakeFamily(now)
+	family.permit.HistoryFrom = base.Add(-6 * time.Hour).UnixMilli()
+	server := httptest.NewServer(family)
+	test.Cleanup(server.Close)
+	if _, err := dirs.join(server.URL+"#"+family.secret+family.permit.Code, scope{CLI: true}); err != nil {
+		test.Fatal(err)
+	}
+	var member membership
+	if err := dirs.load(authorizationFile, &member); err != nil {
+		test.Fatal(err)
+	}
+	cacheQuota(test, dirs, now)
+
+	earlyStart := base.Add(-20 * time.Minute)
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(test, cli, account, "resp-before-slice", "resp-after-slice")
+	writeStep(test, cli, "conv-slice", "resp-before-slice", "gemini-4-neon-d", earlyStart.Add(-15*time.Minute), tokens{Input: 5000, Output: 500, Read: 10000})
+	writeStep(test, cli, "conv-slice", "resp-after-slice", "gemini-4-helium", earlyStart.Add(10*time.Minute), tokens{Input: 300, Output: 40, Read: 600})
+
+	if st := dirs.syncRun(false); st.State != "sent" {
+		test.Fatalf("sync failed: %+v", st)
+	}
+
+	// 1. Non-early-reset baseline (pool.Start == 0): both buckets remain visible.
+	baseReport := dirs.readReport(false).Report
+	baseGot := dirs.personal(member, account, baseReport, time.Now().UnixMilli(), 300)
+	if len(baseGot) != 1 || len(baseGot[0].Buckets) != 2 {
+		test.Fatalf("baseline personal expected 2 buckets, got %+v", baseGot)
+	}
+
+	// 2. Early-reset window (pool.Start == earlyStart): slices personal.dat to only >= earlyStart.
+	earlyReport := dirs.readReport(false).Report
+	earlyReport.Pools[0].Start = earlyStart.UnixMilli()
+	earlyGot := dirs.personal(member, account, earlyReport, time.Now().UnixMilli(), 300)
+	if len(earlyGot) != 1 {
+		test.Fatalf("expected 1 sliced personal window, got %+v", earlyGot)
+	}
+	if earlyGot[0].Start != earlyStart.UnixMilli() || len(earlyGot[0].Buckets) != 1 {
+		test.Fatalf("expected Start=%d with 1 post-reset bucket, got %+v", earlyStart.UnixMilli(), earlyGot[0])
+	}
+	b := earlyGot[0].Buckets[0]
+	if b.At < earlyStart.UnixMilli() || b.Model != "gemini-4-helium" || b.Input != 300 || b.Output != 40 || b.Cache != 600 {
+		test.Fatalf("sliced bucket mismatch: %+v", b)
+	}
+
+	// 3. Early-reset after all local buckets: returns empty post-reset bucket slice, never leaks pre-reset data.
+	emptyReport := dirs.readReport(false).Report
+	emptyReport.Pools[0].Start = base.UnixMilli()
+	emptyGot := dirs.personal(member, account, emptyReport, time.Now().UnixMilli(), 300)
+	if len(emptyGot) != 1 || emptyGot[0].Start != emptyReport.Pools[0].Start || len(emptyGot[0].Buckets) != 0 {
+		test.Fatalf("expected empty post-reset bucket slice without leakage, got %+v", emptyGot)
+	}
+}
+
+func TestCarbonUltraPoolMatchingPricingAndViewOnlyPersonal(test *testing.T) {
+	now := time.Now().Truncate(5 * time.Minute)
+	dirs := testPaths(test)
+	stubIdentity(test, account)
+
+	// 1. familyID preserves gemini-4-carbon-ultra while stripping deployment/effort suffixes.
+	for in, want := range map[string]string{
+		"gemini-4-carbon-ultra":      "gemini-4-carbon-ultra",
+		"gemini-4-carbon-ultra-a":    "gemini-4-carbon-ultra",
+		"gemini-4-carbon-ultra-high": "gemini-4-carbon-ultra",
+		"gemini-4-carbon-ultra-d":    "gemini-4-carbon-ultra",
+	} {
+		if got := familyID(in); got != want {
+			test.Fatalf("familyID(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	// 2. Pricing guarantees 10/50/0.5 for gemini-4-carbon-ultra and future gemini-4-carbon-* variants
+	// even if models.json has stale lower rates or omits the variant.
+	staleCache := test.TempDir()
+	staleModels := `{"google":{"models":{"gemini-4-carbon-ultra":{"cost":{"input":4,"output":20,"cache_read":0.2}}}}}`
+	if err := os.WriteFile(filepath.Join(staleCache, "models.json"), []byte(staleModels), 0600); err != nil {
+		test.Fatal(err)
+	}
+	prices := loadPrices(staleCache)
+	for _, model := range []string{"gemini-4-carbon-ultra", "gemini-4-carbon-ultra-a", "gemini-4-carbon-future"} {
+		r := prices.forCall(call{Model: model, tokens: tokens{Input: 1000, Output: 100, Read: 2000}})
+		if r.Input != 10 || r.Output != 50 || r.Read != 0.5 {
+			test.Fatalf("pricing for %q = %+v, want 10/50/0.5", model, r)
+		}
+	}
+
+	// 3. Both readingAcceptsModel (collect.go) and poolAcceptsModel (personal.go) accept
+	// gemini-4-carbon-ultra under Gemini when `agy usage` only lists "Gemini Carbon" -> "gemini-4-carbon".
+	reset := now.Add(3 * 24 * time.Hour).Truncate(time.Second)
+	rawUsage := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[` +
+		`{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)","buckets":[` +
+		`{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.85,"reset_time":"` + reset.UTC().Format(time.RFC3339) + `"}]},` +
+		`{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5","buckets":[` +
+		`{"id":"3p-weekly","window":"weekly","remaining_fraction":0.9,"reset_time":"` + reset.UTC().Format(time.RFC3339) + `"}]}]}}}`)
+	grant := testPermit(now)
+	readings := parseUsage(rawUsage, account, grant, now.UnixMilli())
+	if len(readings) != 2 {
+		test.Fatalf("expected 2 readings, got %+v", readings)
+	}
+	if !readingAcceptsModel(readings[0], readings, "gemini-4-carbon-ultra") {
+		test.Fatalf("Gemini reading rejected gemini-4-carbon-ultra (models=%v)", readings[0].Models)
+	}
+	if readingAcceptsModel(readings[1], readings, "gemini-4-carbon-ultra") {
+		test.Fatal("Claude & GPT reading accepted gemini-4-carbon-ultra")
+	}
+
+	localPools := parseLocalUsage(rawUsage, account, grant, now.UnixMilli())
+	var geminiPool localQuotaReading
+	for _, lp := range localPools {
+		if lp.Pool == "Gemini" {
+			geminiPool = lp
+		}
+	}
+	if !poolAcceptsModel("Gemini", geminiPool.Models, localPools, "gemini-4-carbon-ultra") {
+		test.Fatalf("poolAcceptsModel rejected gemini-4-carbon-ultra (models=%v)", geminiPool.Models)
+	}
+	if poolAcceptsModel("Claude & GPT", []string{"claude-opus-5-5", "claude-sonnet-5-5"}, localPools, "gemini-4-carbon-ultra") {
+		test.Fatal("Claude & GPT poolAcceptsModel accepted gemini-4-carbon-ultra")
+	}
+
+	// Exact match must beat prefix match across distinct pools without ambiguity.
+	splitPools := []localQuotaReading{
+		{Pool: "GPT Base", Models: []string{"gpt-5"}},
+		{Pool: "GPT Mini", Models: []string{"gpt-5-mini"}},
+	}
+	if !poolAcceptsModel("GPT Mini", splitPools[1].Models, splitPools, "gpt-5-mini") {
+		test.Fatal("exact match failed to win over prefix match")
+	}
+	if poolAcceptsModel("GPT Base", splitPools[0].Models, splitPools, "gpt-5-mini") {
+		test.Fatal("prefix match should yield to exact match in another pool")
+	}
+
+	// 4. Upload collect() accepts and prices gemini-4-carbon-ultra-a with zero unpriced calls.
+	memberUpload := membership{redemption: redemption{Permit: grant}, Scope: scope{CLI: true, Desktop: true}}
+	calls := map[string]call{
+		"resp-cu-1": {
+			ID:     "resp-cu-1",
+			Model:  "gemini-4-carbon-ultra-a",
+			At:     now.Add(-10 * time.Minute),
+			tokens: tokens{Input: 100000, Output: 50000, Read: 260000}, // $1.00 + $2.50 + $0.13 = $3.63
+		},
+	}
+	snap, personalSaved, err := dirs.collect(memberUpload, account, readings, calls, dirs.loadBook(memberUpload), now)
+	if err != nil || len(snap.Windows) != 1 || snap.Windows[0].Pool != "Gemini" || snap.Windows[0].Unpriced != 0 {
+		test.Fatalf("collect failed for gemini-4-carbon-ultra: err=%v snap=%+v", err, snap)
+	}
+	if math.Abs(snap.Windows[0].total()-3.63) > 1e-9 {
+		test.Fatalf("collect USD = %.6f, want 3.63", snap.Windows[0].total())
+	}
+	if len(snap.Windows[0].Models) != 1 || snap.Windows[0].Models[0].Model != "gemini-4-carbon-ultra" {
+		test.Fatalf("collect models mismatch: %+v", snap.Windows[0].Models)
+	}
+	if len(personalSaved.Samples) == 0 || len(personalSaved.Samples[0].Buckets) != 1 || personalSaved.Samples[0].Buckets[0].Model != "gemini-4-carbon-ultra" {
+		test.Fatalf("personal sample missing gemini-4-carbon-ultra: %+v", personalSaved.Samples)
+	}
+
+	// 5. View-only scanPersonalReadOnly surfaces desktop gemini-4-carbon-ultra-a via desktop log ownership
+	// AND bypasses pre-schema personal-view.dat from v0.4.19 immediately.
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	test.Cleanup(server.Close)
+	if _, err := dirs.join(server.URL+"#"+family.secret+family.permit.Code, scope{}); err != nil {
+		test.Fatal(err)
+	}
+	var viewMember membership
+	if err := dirs.load(authorizationFile, &viewMember); err != nil {
+		test.Fatal(err)
+	}
+	desktopRoot := filepath.Join(dirs.roaming, "Antigravity")
+	desktopDir := filepath.Join(dirs.home, ".gemini", "antigravity")
+	if err := os.MkdirAll(filepath.Join(desktopRoot, "logs"), 0700); err != nil {
+		test.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(desktopRoot, "app_storage.json"), []byte(`{"agy.onboarding.lastLoginUsername":"`+account+`"}`), 0600); err != nil {
+		test.Fatal(err)
+	}
+	callAt := now.Add(-15 * time.Minute)
+	logLine := "ERROR: logging before google.Init: I" + callAt.Format("0102 15:04:05.000000") +
+		" 1234 http_helpers.go:850] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: abc12345 ResponseID: resp-desktop-cu-0001\n"
+	if err := os.WriteFile(filepath.Join(desktopRoot, "logs", "language_server.log"), []byte(logLine), 0600); err != nil {
+		test.Fatal(err)
+	}
+	writeStep(test, desktopDir, "desk-cu", "resp-desktop-cu-0001", "gemini-4-carbon-ultra-a", callAt, tokens{Input: 100000, Output: 50000, Read: 260000})
+
+	// Seed an old v0.4.19 personal-view.dat (Schema: 0) missing gemini-4-carbon-ultra.
+	oldCache := personalCache{
+		Binding: viewMember.localBinding(account),
+		At:      now.Add(-10 * time.Second).UnixMilli(),
+		Samples: []personalSample{{
+			personalWindow: personalWindow{
+				Pool:    "Gemini",
+				Start:   reset.UnixMilli() - week,
+				Reset:   reset.UnixMilli(),
+				Buckets: []personalBucket{{At: callAt.UnixMilli(), Model: "gemini-4-neon", Input: 10, Requests: 1, USD: 0.01}},
+			},
+		}},
+	}
+	if err := dirs.save(personalViewFile, oldCache); err != nil {
+		test.Fatal(err)
+	}
+
+	used := 15.0
+	rep := &familyReport{
+		Group:         "Ultra",
+		Now:           now.UnixMilli(),
+		UploadAllowed: true,
+		Pools:         []memberPool{{Name: "Gemini", Start: reset.UnixMilli() - week, Reset: reset.UnixMilli(), Read: now.UnixMilli(), Used: &used}},
+		Members:       []memberRow{{Name: "Owner", You: true}},
+	}
+	got := dirs.scanPersonalReadOnly(test.Context(), viewMember, account, rep, localPools, now.UnixMilli())
+	if len(got) != 1 || len(got[0].Buckets) != 1 {
+		test.Fatalf("expected 1 Gemini bucket with gemini-4-carbon-ultra, got %+v", got)
+	}
+	b := got[0].Buckets[0]
+	if b.Model != "gemini-4-carbon-ultra" || b.Requests != 1 || math.Abs(b.USD-3.63) > 1e-9 {
+		test.Fatalf("unexpected desktop carbon-ultra bucket: %+v", b)
+	}
+}
+
+func TestViewOnlyHookRecordsLocalDesktopAnchorsWithoutUploading(test *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(test)
+	stubIdentity(test, account)
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	test.Cleanup(server.Close)
+	if _, err := dirs.join(server.URL+"#"+family.secret+family.permit.Code, scope{}); err != nil {
+		test.Fatal(err)
+	}
+	desktopRoot := filepath.Join(dirs.roaming, "Antigravity")
+	if err := os.MkdirAll(filepath.Join(desktopRoot, "logs"), 0700); err != nil {
+		test.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(desktopRoot, "app_storage.json"), []byte(`{"agy.onboarding.lastLoginUsername":"`+account+`"}`), 0600); err != nil {
+		test.Fatal(err)
+	}
+	logPath := filepath.Join(desktopRoot, "logs", "language_server.log")
+	prefixLine := "ERROR: logging before google.Init: I" + now.Add(-2*time.Minute).Format("0102 15:04:05.000000") + " 1 server.go:1] ready\n"
+	if err := os.WriteFile(logPath, []byte(prefixLine), 0600); err != nil {
+		test.Fatal(err)
+	}
+	transcript := filepath.Join(dirs.home, ".gemini", "antigravity", "brain", "conv-hook-1", ".system_generated", "logs", "transcript.jsonl")
+	prePayload, _ := json.Marshal(map[string]any{
+		"conversationId":  "conv-hook-1",
+		"transcriptPath":  transcript,
+		"hookEventName":   "PreInvocation",
+		"invocationNum":   1,
+		"initialNumSteps": 0,
+	})
+	dirs.handleHookPayload(prePayload, now.Add(-10*time.Second))
+
+	respLine := "ERROR: logging before google.Init: I" + now.Add(-5*time.Second).Format("0102 15:04:05.000000") +
+		" 2 http_helpers.go:850] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: t123 ResponseID: resp-hook-viewonly-01\n"
+	if err := os.WriteFile(logPath, []byte(prefixLine+respLine), 0600); err != nil {
+		test.Fatal(err)
+	}
+	postPayload, _ := json.Marshal(map[string]any{
+		"conversationId":  "conv-hook-1",
+		"transcriptPath":  transcript,
+		"hookEventName":   "PostInvocation",
+		"invocationNum":   1,
+		"initialNumSteps": 0,
+	})
+	dirs.handleHookPayload(postPayload, now)
+
+	book := dirs.loadAnchors()
+	respHash := digest("resp-hook-viewonly-01")
+	if book.Login != anchorBinding(account) {
+		test.Fatalf("view-only hook did not bind anchors.json to login: %+v", book)
+	}
+	if _, ok := book.Proofs[respHash]; !ok {
+		test.Fatalf("view-only hook did not record desktop proof in anchors.json: %+v", book.Proofs)
+	}
+	// View-only mode MUST still never upload.
+	if st := dirs.syncRun(true); st.State != readOnly.Error() || len(family.uploads) != 0 {
+		test.Fatalf("view-only sync uploaded unexpectedly: st=%+v uploads=%d", st, len(family.uploads))
+	}
+
+	// CLI-only scope (explicitly excluding desktop) must NOT record desktop anchors.
+	dirsCLI := testPaths(test)
+	if _, err := dirsCLI.join(server.URL+"#"+family.secret+family.permit.Code, scope{CLI: true}); err != nil {
+		test.Fatal(err)
+	}
+	dirsCLI.handleHookPayload(prePayload, now.Add(-10*time.Second))
+	if got := dirsCLI.loadAnchors(); len(got.Pending) != 0 || len(got.Proofs) != 0 {
+		test.Fatalf("CLI-only hook unexpectedly recorded desktop anchors: %+v", got)
+	}
+}

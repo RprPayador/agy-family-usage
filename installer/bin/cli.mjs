@@ -19,8 +19,8 @@ import { createInterface } from 'node:readline/promises';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-const INSTALLER_VERSION = '0.4.15';
-const DEFAULT_VERSION = '0.4.15';
+const INSTALLER_VERSION = '0.4.20';
+const DEFAULT_VERSION = '0.4.20';
 const DEFAULT_MIRROR_URL = (process.env.AGY_USAGE_MIRROR_URL || '').trim();
 const GITHUB_RELEASE_BASE =
   'https://github.com/RprPayador/agy-family-usage/releases/download';
@@ -30,6 +30,66 @@ const GITHUB_RELEASE_BASE =
 // nest per-platform digests under keys such as "windows-amd64", "darwin-arm64",
 // and "darwin-amd64".
 const KNOWN_RELEASES = Object.freeze({
+  '0.4.20': {
+    'windows-amd64': {
+      sha256: '4372e67783ac1c83df6519c6b88669f35211101a0c09f17fb780b179c7eb7abe',
+      size: 4933239,
+    },
+    'darwin-arm64': {
+      sha256: 'c55f15488bd8eeac39ef6046307de2879d4dcb0052f66c87046e907462fb89c0',
+      size: 4638998,
+    },
+    'darwin-amd64': {
+      sha256: 'f5892348b4f1a739e993bf7e43a1460d69395d1016da8c758fe38ff92b25c81c',
+      size: 4884145,
+    },
+  },
+  '0.4.19': {
+    'windows-amd64': {
+      sha256: 'e1b495c7eccf67dddde07818ba5fbac8eb3adfe687402d432f3551ca86304b2d',
+      size: 4921975,
+    },
+    'darwin-arm64': {
+      sha256: '7f8726b08a86c8340a2fde4f1bf4be30444e951ebeeaae202d060b6c6c997857',
+      size: 4627386,
+    },
+    'darwin-amd64': {
+      sha256: 'e31d48eb6771c63d50b1a7108c0692e2911e9d8668e18febd9a26d7df55d65c6',
+      size: 4872454,
+    },
+  },
+  '0.4.18': {
+    'windows-amd64': {
+      sha256: 'a0d137a093a57ca7b2319a214a3d4b32284bf9cfed2b3fd265d039158f42f92b',
+      size: 4920839,
+    },
+    'darwin-arm64': {
+      sha256: '3956d5dc502210d22b3dc43ad397ebc7c7faaca5c205eb672e7eb4032655767f',
+      size: 4626558,
+    },
+    'darwin-amd64': {
+      sha256: 'fcd645a9c18c181a175443a19435938206b960b38d6f8861d9407c1c8b588109',
+      size: 4871408,
+    },
+  },
+  '0.4.17': {
+    'windows-amd64': {
+      sha256: '31d2e1eca00327fd80ef50f940b8423bd352dd1ea36f3ac30d2908e0acf7757d',
+      size: 4856744,
+    },
+    'darwin-arm64': {
+      sha256: 'b03797c73184a39369eeecd6c8ae954fba4782ed9c4bba90807ada3ccdb8a282',
+      size: 4575700,
+    },
+    'darwin-amd64': {
+      sha256: 'f1ab2aaf16f211fa0bcbadb0296824d67b351f4a75d5747375dbbdefbb16cd9f',
+      size: 4813155,
+    },
+  },
+  '0.4.16': {
+    sha256: '3091ef53f4e2386f5189844b1e59eeef3d48b1960ad0c2f78e9b485622c15c59',
+    size: 4856832,
+  },
   '0.4.15': {
     sha256: '4cb8bbe4daf4dd319f19f5d36768fe487d302f4eca8be2391ce345f2910c6841',
     size: 4851941,
@@ -244,7 +304,7 @@ function parseArgs(argv) {
     throw new Error(`无效的 --source 值: ${opts.source}（仅支持 auto | github | mirror）`);
   }
   if (!/^\d+\.\d+\.\d+$/.test(opts.version)) {
-    throw new Error(`无效的版本号格式: ${opts.version}（应为如 0.4.15）`);
+    throw new Error(`无效的版本号格式: ${opts.version}（应为如 0.4.20）`);
   }
   opts.mirror = opts.mirror.trim().replace(/\/+$/, '');
   if (opts.source === 'mirror' && !opts.mirror) {

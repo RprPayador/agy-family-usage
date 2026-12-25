@@ -93,6 +93,13 @@ section {
 #state:empty { display: none }
 #state { color: var(--warn); font-size: 12px }
 #state.busy { color: var(--mute) }
+#state.stale-warn {
+  color: var(--warn);
+  background: var(--warm);
+  border: 1px solid color-mix(in srgb, var(--warn) 34%, transparent);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
 #subtitle { margin-top: 2px }
 #subtitle.sync::before {
   content: "";
@@ -1537,14 +1544,16 @@ function buildContinuousLineAndArea(pts, xOf, yOf, baseY) {
 
 function buildFamilyStackedData(family, pool, colorMap) {
   const members = list(family?.members).filter(m => !m.viewOnly);
+  const poolStart = validTime(pool?.start) ? pool.start : 0;
   const memberSpecs = [];
   for (const m of members) {
     const use = list(m.usage).find(u => u.pool === pool.name);
     if (!use) continue;
     const ev = pricedAmount(use);
     const totalUsd = Number.isFinite(ev.amount) && ev.amount > 0 ? ev.amount : 0;
+    if (totalUsd <= 0) continue;
     const rawPts = list(use.timeline)
-      .filter(p => validTime(p.at))
+      .filter(p => validTime(p.at) && (!poolStart || p.at >= poolStart))
       .sort((a, b) => a.at - b.at)
       .map(p => ({ at: p.at, usd: Math.max(0, numeric(p.usd) ? p.usd : 0), deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0 }));
     let run = 0;
@@ -1552,7 +1561,6 @@ function buildFamilyStackedData(family, pool, colorMap) {
       if (p.usd < run) p.usd = run;
       else run = p.usd;
     }
-    if (totalUsd <= 0 && rawPts.length === 0) continue;
     memberSpecs.push({
       member: m,
       name: m.name + (m.you ? " (我)" : ""),
@@ -1565,16 +1573,17 @@ function buildFamilyStackedData(family, pool, colorMap) {
     });
   }
   memberSpecs.sort((a, b) => b.totalUsd - a.totalUsd);
-  const obs = list(pool.observations).filter(r => validTime(r.at)).sort((a, b) => a.at - b.at);
+  const obs = list(pool.observations).filter(r => validTime(r.at) && (!poolStart || r.at >= poolStart)).sort((a, b) => a.at - b.at);
+  const poolTl = list(pool.usageTimeline).filter(p => validTime(p.at) && (!poolStart || p.at >= poolStart));
   const anyNative = memberSpecs.some(s => s.hasNativeTl);
-  if (!anyNative && obs.length < 2 && list(pool.usageTimeline).length < 2) return null;
+  if (!anyNative && obs.length < 2 && poolTl.length < 2) return null;
 
   const timeSet = new Set();
   for (const r of obs) timeSet.add(r.at);
   if (anyNative) {
     for (const s of memberSpecs) for (const p of s.pts) timeSet.add(p.at);
   } else {
-    for (const p of list(pool.usageTimeline)) if (validTime(p.at)) timeSet.add(p.at);
+    for (const p of poolTl) timeSet.add(p.at);
   }
   const times = [...timeSet].sort((a, b) => a - b);
   if (times.length < 2) return null;
@@ -1940,8 +1949,9 @@ function renderFamilyTrendChart(host, family, pool, colorMap) {
 
 /* ---- Per-Member 30m Bucketed Mini Timeline Chart ---- */
 function renderMemberMiniTimeline(host, use, pool, memberColor, softLimit, now) {
+  const poolStart = validTime(pool?.start) ? pool.start : 0;
   const pts = list(use?.timeline)
-    .filter(p => validTime(p.at))
+    .filter(p => validTime(p.at) && (!poolStart || p.at >= poolStart))
     .sort((a, b) => a.at - b.at);
   if (pts.length < 2) return;
 
@@ -1994,9 +2004,11 @@ function renderMemberMiniTimeline(host, use, pool, memberColor, softLimit, now) 
 
     const xWrap = make("div", "", "mem-tl-xwrap");
     const xAxis = make("div", "", "chart-x-axis");
+    const earlyReset = validTime(pool?.start) && validTime(pool?.reset) && (pool.reset - pool.start < week - hour);
     for (const f of [0, 0.5, 1]) {
       const t = cycleStart + span * f;
-      xAxis.append(make("span", f === 1 ? showDate(t) + " 重置" : showDate(t).slice(0, 5)));
+      const label = f === 1 ? showDate(t) + " 重置" : (f === 0 && earlyReset ? showDate(t) : showDate(t).slice(0, 5));
+      xAxis.append(make("span", label));
     }
     xWrap.append(xAxis);
     slot.append(xWrap);
@@ -2254,7 +2266,10 @@ function drawMember(member, family, pools, colorMap, activePoolName, now) {
   }
 
   // Per-Member 30m Bucketed Timeline Chart
-  if (!member.viewOnly && focusUse && list(focusUse.timeline).length >= 2) {
+  const focusEv = focusUse ? pricedAmount(focusUse) : null;
+  const focusHasSpend = !!(focusEv && Number.isFinite(focusEv.amount) && focusEv.amount > 0) ||
+    !!(focusUse && (focusUse.unpriced || 0) > 0 && usageTokens(focusUse).total > 0);
+  if (!member.viewOnly && focusUse && focusHasSpend && list(focusUse.timeline).length >= 2) {
     renderMemberMiniTimeline(row, focusUse, focusPool, mColor, softLimit, now);
   }
   return row;
@@ -2345,6 +2360,7 @@ function drawFamilyDashboard(family, pools, now) {
   return colorMap;
 }
 
+let hasRenderedReport = false;
 function draw(result) {
   const local = result.local;
   const family = result.report;
@@ -2352,6 +2368,19 @@ function draw(result) {
   const localAllowed = !!(local.scope?.cli || local.scope?.desktop);
   const status = result.reportState || local.state;
   const canJoin = !enrolled || ["denied", "expired", "identity"].includes(status);
+  if (!family && !canJoin && result.reportState === "offline" && hasRenderedReport) {
+    node("setup").hidden = true;
+    node("membership").hidden = !enrolled;
+    node("leaveConfirm").hidden = true;
+    node("state").className = "stale-warn";
+    node("state").textContent = "家庭服务暂时无法连接，当前保留上次已加载的数据，可稍后点击刷新重试。";
+    node("version").textContent = [
+      validTime(local.sent) && `上次同步 ${showDate(local.sent)}`, local.version && `插件 ${local.version}`,
+      local.update === "failed" ? "升级失败，将重试" : local.update && `已下载 ${local.update}`
+    ].filter(Boolean).join(" · ");
+    return;
+  }
+  hasRenderedReport = !!family && !canJoin;
   node("setup").hidden = !canJoin;
   node("membership").hidden = !enrolled;
   node("leaveConfirm").hidden = true;
@@ -2413,7 +2442,10 @@ function extractReportPersonal(family, pools, local, now) {
     if (pool && validTime(pool.reset) && pool.reset <= now) continue;
     const usd = knownAmount(use);
     const tk = usageTokens(use);
-    const hasRich = list(use.models).length > 0 || list(use.timeline).length >= 2 || tk.total > 0;
+    const hasSpend = (Number.isFinite(usd) && usd > 0) || tk.total > 0 || (use.unpriced || 0) > 0;
+    const hasTimelineSpend = list(use.timeline).length >= 2 &&
+      list(use.timeline).some(p => (p.usd || 0) > 0 || (p.deltaUsd || 0) > 0 || (p.totalTokens || 0) > 0);
+    const hasRich = list(use.models).length > 0 || (hasSpend && hasTimelineSpend) || tk.total > 0;
     const allowSummary = local?.state === "view-only" && Number.isFinite(usd) && usd > 0;
     if (!hasRich && !allowSummary) continue;
     items.push({ use, pool });
@@ -2511,7 +2543,7 @@ function drawReportPersonal() {
       cur.unpriced += m.unpriced || 0;
       modelMap.set(m.model, cur);
     }
-    const pts = list(use.timeline).filter(p => validTime(p.at)).sort((a, b) => a.at - b.at);
+    const pts = list(use.timeline).filter(p => validTime(p.at) && (!validTime(start) || p.at >= start)).sort((a, b) => a.at - b.at);
     for (let i = 1; i < pts.length; i++) {
       const prev = pts[i - 1], cur = pts[i];
       const dUsd = numeric(cur.deltaUsd) ? cur.deltaUsd : Math.max(0, (cur.usd || 0) - (prev.usd || 0));
@@ -2847,6 +2879,7 @@ async function act(op, extra = {}) {
     if (!data?.local) throw Error("没有收到报表");
     draw(data);
   } catch {
+    hasRenderedReport = false;
     node("family").hidden = node("personal").hidden = true;
     node("state").className = "";
     node("state").textContent = "无法读取插件。请确认 AGY Family Usage 已启用，再刷新。";
@@ -2882,7 +2915,7 @@ node("leaveNo").onclick = () => { node("leaveConfirm").hidden = true; };
 node("leaveYes").onclick = () => { node("leaveConfirm").hidden = true; act("leave", { consent: true }); };
 (async () => {
   try {
-    const host = await request("ui/initialize", { appInfo: { name: "家庭组用量", version: "0.4.15" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
+    const host = await request("ui/initialize", { appInfo: { name: "家庭组用量", version: "0.4.20" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
     theme(host?.hostContext?.theme);
     send({ method: "ui/notifications/initialized" });
     new ResizeObserver(() => send({ method: "ui/notifications/size-changed", params: { height: document.body.offsetHeight, width: document.documentElement.clientWidth } })).observe(document.body);

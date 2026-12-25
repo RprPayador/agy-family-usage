@@ -12,12 +12,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/mail"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	familyupdate "github.com/RprPayador/agy-family-usage/internal/update"
@@ -30,12 +33,12 @@ const (
 )
 
 var (
-	denied            = errors.New("denied")
-	integrityRejected = errors.New("integrity")
-	offline           = errors.New("offline")
-	identityMissing   = errors.New("identity")
-	invalidInvite     = errors.New("invite")
-	invalidStorage    = errors.New("storage")
+	denied             = errors.New("denied")
+	integrityRejected  = errors.New("integrity")
+	offline            = errors.New("offline")
+	identityMissing    = errors.New("identity")
+	invalidInvite      = errors.New("invite")
+	invalidStorage     = errors.New("storage")
 	noQuota            = errors.New("quota")
 	quotaNoExe         = errors.New("quota:no_exe")
 	quotaTimeout       = errors.New("quota:timeout")
@@ -44,10 +47,10 @@ var (
 	quotaEmailMismatch = errors.New("quota:email_mismatch")
 	quotaNoReset       = errors.New("quota:no_reset")
 	noEvidence         = errors.New("evidence")
-	refreshFailed     = errors.New("refresh")
-	readOnly          = errors.New("view-only")
-	reportUnavailable = errors.New("report-unavailable")
-	hostName          = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$`)
+	refreshFailed      = errors.New("refresh")
+	readOnly           = errors.New("view-only")
+	reportUnavailable  = errors.New("report-unavailable")
+	hostName           = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$`)
 )
 
 const reportMediaType = "application/vnd.magpie.family-report+json"
@@ -354,7 +357,128 @@ func strict(data []byte, target any) bool {
 	return decoder.Decode(target) == nil && decoder.Decode(new(any)) == io.EOF
 }
 
-func (member membership) transport() (*http.Transport, error) {
+const (
+	checkAttemptTimeout = 8 * time.Second
+	checkRetryDelay     = 200 * time.Millisecond
+)
+
+type transportPair struct {
+	proxy     *http.Transport
+	direct    *http.Transport
+	notBefore time.Time
+	notAfter  time.Time
+	hasCert   bool
+}
+
+var (
+	transportMu   sync.Mutex
+	transportPool = map[string]*transportPair{}
+)
+
+func firstNonEmptyEnv(keys ...string) string {
+	for _, key := range keys {
+		if val := strings.TrimSpace(os.Getenv(key)); val != "" {
+			return val
+		}
+	}
+	return ""
+}
+
+func matchesNoProxy(host, port, noProxy string) bool {
+	if strings.TrimSpace(noProxy) == "" {
+		return false
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	ip := net.ParseIP(host)
+	for _, raw := range strings.Split(noProxy, ",") {
+		entry := strings.ToLower(strings.TrimSpace(raw))
+		if entry == "" {
+			continue
+		}
+		if entry == "*" {
+			return true
+		}
+		if strings.Contains(entry, "/") {
+			if ip != nil {
+				if _, cidr, err := net.ParseCIDR(entry); err == nil && cidr.Contains(ip) {
+					return true
+				}
+			}
+			continue
+		}
+		entryHost, entryPort := entry, ""
+		if h, p, err := net.SplitHostPort(entry); err == nil {
+			entryHost, entryPort = h, p
+		}
+		if entryPort != "" && entryPort != port {
+			continue
+		}
+		entryHost = strings.TrimSuffix(entryHost, ".")
+		if entryHost == "" {
+			continue
+		}
+		if strings.HasPrefix(entryHost, ".") {
+			if host == entryHost[1:] || strings.HasSuffix(host, entryHost) {
+				return true
+			}
+			continue
+		}
+		if host == entryHost || (ip == nil && strings.HasSuffix(host, "."+entryHost)) {
+			return true
+		}
+	}
+	return false
+}
+
+// envProxyURL resolves HTTP_PROXY/HTTPS_PROXY/NO_PROXY dynamically per request
+// (matching http.ProxyFromEnvironment semantics while reacting to runtime/test env changes).
+func envProxyURL(req *http.Request) (*url.URL, error) {
+	if req == nil || req.URL == nil {
+		return nil, nil
+	}
+	host := strings.ToLower(req.URL.Hostname())
+	if host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return nil, nil
+	}
+	if matchesNoProxy(host, req.URL.Port(), firstNonEmptyEnv("NO_PROXY", "no_proxy")) {
+		return nil, nil
+	}
+	var raw string
+	if strings.EqualFold(req.URL.Scheme, "https") {
+		raw = firstNonEmptyEnv("HTTPS_PROXY", "https_proxy")
+	} else {
+		raw = firstNonEmptyEnv("HTTP_PROXY", "http_proxy")
+	}
+	if raw == "" {
+		return nil, nil
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return nil, nil
+	}
+	return parsed, nil
+}
+
+var proxyResolver = envProxyURL
+
+func newPooledTransport(tlsCfg *tls.Config, proxyFn func(*http.Request) (*url.URL, error), dialTimeout time.Duration) *http.Transport {
+	return &http.Transport{
+		Proxy:                 proxyFn,
+		DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		TLSClientConfig:       tlsCfg,
+		TLSHandshakeTimeout:   dialTimeout,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		ExpectContinueTimeout: time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+}
+
+func (member membership) transportPair() (*transportPair, error) {
 	base, err := url.Parse(member.Server)
 	if err != nil || !hostName.MatchString(base.Hostname()) || base.User != nil ||
 		base.Scheme+"://"+base.Host != member.Server || strings.HasSuffix(base.Host, ":") ||
@@ -366,7 +490,23 @@ func (member membership) transport() (*http.Transport, error) {
 			return nil, invalidInvite
 		}
 	}
+	now := time.Now()
+	key := member.Server + "\x00" + member.Cert
+	transportMu.Lock()
+	if cached, ok := transportPool[key]; ok {
+		if !cached.hasCert || (!now.Before(cached.notBefore) && !now.After(cached.notAfter)) {
+			transportMu.Unlock()
+			return cached, nil
+		}
+		cached.proxy.CloseIdleConnections()
+		cached.direct.CloseIdleConnections()
+		delete(transportPool, key)
+	}
+	transportMu.Unlock()
+
 	config := &tls.Config{MinVersion: tls.VersionTLS12}
+	var notBefore, notAfter time.Time
+	hasCert := false
 	if member.Cert != "" {
 		raw, err := base64.RawURLEncoding.DecodeString(member.Cert)
 		if err != nil || len(member.Cert) > 1400 || base.Scheme != "https" {
@@ -374,7 +514,7 @@ func (member membership) transport() (*http.Transport, error) {
 		}
 		leaf, err := x509.ParseCertificate(raw)
 		if err != nil || leaf.IsCA || leaf.VerifyHostname(base.Hostname()) != nil ||
-			time.Now().Before(leaf.NotBefore) || time.Now().After(leaf.NotAfter) {
+			now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
 			return nil, invalidInvite
 		}
 		config.RootCAs = x509.NewCertPool()
@@ -385,8 +525,34 @@ func (member membership) transport() (*http.Transport, error) {
 			}
 			return nil
 		}
+		notBefore, notAfter, hasCert = leaf.NotBefore, leaf.NotAfter, true
 	}
-	return &http.Transport{TLSClientConfig: config, DisableKeepAlives: true}, nil
+	pair := &transportPair{
+		proxy:     newPooledTransport(config.Clone(), func(req *http.Request) (*url.URL, error) { return proxyResolver(req) }, 4*time.Second),
+		direct:    newPooledTransport(config.Clone(), nil, 5*time.Second),
+		notBefore: notBefore,
+		notAfter:  notAfter,
+		hasCert:   hasCert,
+	}
+	transportMu.Lock()
+	if len(transportPool) >= 16 {
+		for k, old := range transportPool {
+			old.proxy.CloseIdleConnections()
+			old.direct.CloseIdleConnections()
+			delete(transportPool, k)
+		}
+	}
+	transportPool[key] = pair
+	transportMu.Unlock()
+	return pair, nil
+}
+
+func (member membership) transport() (*http.Transport, error) {
+	pair, err := member.transportPair()
+	if err != nil {
+		return nil, err
+	}
+	return pair.proxy, nil
 }
 
 func (member membership) post(ctx context.Context, path, token string, report *snapshot, result any) error {
@@ -441,28 +607,15 @@ func (member membership) request(ctx context.Context, path, token string, report
 }
 
 func (member membership) raw(ctx context.Context, method, path, token string, data []byte, headers map[string]string) (*http.Response, error) {
-	transport, err := member.transport()
+	pair, err := member.transportPair()
 	if err != nil || !isHex(token, 64) {
 		return nil, invalidInvite
 	}
-	client := http.Client{Transport: transport, Timeout: 12 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	timeout := 12 * time.Second
 	if path == "/v1/update" {
-		client.Timeout = time.Minute
+		timeout = time.Minute
 	}
-	request, err := http.NewRequestWithContext(ctx, method, member.Server+path, bytes.NewReader(data))
-	if err != nil {
-		return nil, invalidInvite
-	}
-	request.Header.Set("Authorization", "Bearer "+token)
-	for name, value := range headers {
-		request.Header.Set(name, value)
-	}
-	if path == "/v1/check" || path == "/v1/usage" {
-		if request.Header.Get(hdrEstimateMeta) == "" {
-			request.Header.Set(hdrEstimateMeta, "1")
-		}
-	}
+	var integrityHdrs map[string]string
 	if path == "/v1/policy" || path == "/v1/check" || path == "/v1/usage" {
 		var rep integrityReport
 		if dirs, err := layout(); err == nil {
@@ -470,13 +623,51 @@ func (member membership) raw(ctx context.Context, method, path, token string, da
 		} else {
 			rep = currentIntegrity(paths{})
 		}
-		for name, value := range rep.headers() {
-			if request.Header.Get(name) == "" {
-				request.Header.Set(name, value)
+		integrityHdrs = rep.headers()
+	}
+	buildReq := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, method, member.Server+path, bytes.NewReader(data))
+		if err != nil {
+			return nil, invalidInvite
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		for name, value := range headers {
+			req.Header.Set(name, value)
+		}
+		if path == "/v1/check" || path == "/v1/usage" {
+			if req.Header.Get(hdrEstimateMeta) == "" {
+				req.Header.Set(hdrEstimateMeta, "1")
 			}
 		}
+		for name, value := range integrityHdrs {
+			if req.Header.Get(name) == "" {
+				req.Header.Set(name, value)
+			}
+		}
+		return req, nil
 	}
-	response, err := client.Do(request)
+	request, err := buildReq()
+	if err != nil {
+		return nil, err
+	}
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	proxyURL, _ := proxyResolver(request)
+	var response *http.Response
+	if proxyURL != nil {
+		proxyClient := http.Client{Transport: pair.proxy, Timeout: timeout, CheckRedirect: noRedirect}
+		response, err = proxyClient.Do(request)
+		if err != nil && ctx.Err() == nil {
+			// Smart fallback to direct dial (with identical pinned TLS config) if the
+			// configured proxy is unreachable or drops the connection.
+			if directReq, reqErr := buildReq(); reqErr == nil {
+				directClient := http.Client{Transport: pair.direct, Timeout: timeout, CheckRedirect: noRedirect}
+				response, err = directClient.Do(directReq)
+			}
+		}
+	} else {
+		directClient := http.Client{Transport: pair.direct, Timeout: timeout, CheckRedirect: noRedirect}
+		response, err = directClient.Do(request)
+	}
 	if err != nil {
 		return nil, offline
 	}
@@ -540,7 +731,52 @@ func (member membership) installUpdate(ctx context.Context, engine familyupdate.
 	if !release.Trusted(engine.Client, engine.Version, engine.Key) {
 		return invalidStorage
 	}
-	response, err := member.raw(ctx, http.MethodGet, "/v1/update", member.Upload, nil, nil)
+	headers := map[string]string{
+		hdrClientPlatform: familyupdate.PlatformID(),
+		"Accept":          "application/zip, application/octet-stream",
+	}
+	response, err := member.raw(ctx, http.MethodGet, "/v1/update", member.Upload, nil, headers)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return offline
+	}
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]))
+	if ct == "application/zip" {
+		data, err := io.ReadAll(io.LimitReader(response.Body, familyupdate.Limit+(1<<20)+1))
+		if err != nil {
+			return offline
+		}
+		exePath, exeErr := os.Executable()
+		root := ""
+		if exeErr == nil {
+			root = pluginRootDir(exePath)
+		}
+		err = engine.InstallBundle(ctx, root, release, data)
+		if err == nil || !familyupdate.IsRootUnwritable(err) {
+			return err
+		}
+		// Plugin root wasn't writable (e.g., locked policy/permission); fall back to raw binary staging.
+		return member.installRawUpdate(ctx, engine, release)
+	}
+	if ct != "application/octet-stream" || response.ContentLength != -1 && response.ContentLength != release.Size {
+		return offline
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, release.Size+1))
+	if err != nil {
+		return offline
+	}
+	return engine.Install(ctx, release, data)
+}
+
+func (member membership) installRawUpdate(ctx context.Context, engine familyupdate.Engine, release familyupdate.Release) error {
+	headers := map[string]string{
+		hdrClientPlatform: familyupdate.PlatformID(),
+		"Accept":          "application/octet-stream",
+	}
+	response, err := member.raw(ctx, http.MethodGet, "/v1/update", member.Upload, nil, headers)
 	if err != nil {
 		return err
 	}
@@ -591,7 +827,36 @@ func (member *membership) redeemHistory(ctx context.Context, invite, login strin
 	return nil
 }
 
-func (member membership) report(ctx context.Context) (familyReport, error) {
+func runReadOnlyCheckWithRetry(ctx context.Context, attempt func(context.Context) (familyReport, error)) (familyReport, error) {
+	var lastErr error
+	for i := range 2 {
+		if i > 0 {
+			if ctx.Err() != nil {
+				break
+			}
+			timer := time.NewTimer(checkRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return familyReport{}, offline
+			case <-timer.C:
+			}
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, checkAttemptTimeout)
+		rep, err := attempt(attemptCtx)
+		cancel()
+		if err == nil {
+			return rep, nil
+		}
+		lastErr = err
+		if !errors.Is(err, offline) {
+			return familyReport{}, err
+		}
+	}
+	return familyReport{}, lastErr
+}
+
+func (member membership) reportOnce(ctx context.Context) (familyReport, error) {
 	var report familyReport
 	err := member.request(ctx, "/v1/check", member.Upload, nil, &report, false, true)
 	if err == nil && (report.Group == "" || report.Now <= 0 || len(report.Members) == 0 || len(report.Members) > 64 ||
@@ -599,6 +864,10 @@ func (member membership) report(ctx context.Context) (familyReport, error) {
 		err = reportUnavailable
 	}
 	return report, err
+}
+
+func (member membership) report(ctx context.Context) (familyReport, error) {
+	return runReadOnlyCheckWithRetry(ctx, member.reportOnce)
 }
 
 func (member membership) check(ctx context.Context) error {

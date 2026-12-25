@@ -15,6 +15,7 @@ import (
 const (
 	personalFile       = "personal.dat"
 	personalViewFile   = "personal-view.dat"
+	personalViewSchema = 2
 	personalBucketSpan = int64(5 * time.Minute / time.Millisecond)
 	maxPersonalBuckets = 16384
 	personalViewTTL    = int64(2 * time.Minute / time.Millisecond)
@@ -40,6 +41,7 @@ type personalWindow struct {
 
 type personalCache struct {
 	Binding string
+	Schema  int `json:"Schema,omitempty"`
 	At      int64
 	Samples []personalSample
 }
@@ -91,25 +93,41 @@ func (bins personalBins) sample(line window) personalSample {
 	}
 }
 
-func (sample personalSample) matchPool(report *familyReport, now, fresh int64) bool {
+func effectivePoolStart(pool memberPool, now int64) (int64, bool) {
+	if pool.Reset <= 0 || pool.Reset <= now {
+		return 0, false
+	}
+	start := pool.Start
+	if start == 0 {
+		start = pool.Reset - week
+	}
+	if start < pool.Reset-week || start > now || start >= pool.Reset {
+		return 0, false
+	}
+	return start, true
+}
+
+func (sample personalSample) matchPool(report *familyReport, now, fresh int64) (int, bool) {
 	index := -1
 	for position, pool := range report.Pools {
 		if pool.Name == sample.Pool {
 			if index >= 0 || pool.Reset != sample.Reset {
-				return false
+				return -1, false
 			}
 			index = position
 		}
 	}
 	if len(sample.Buckets) == 0 && max(now, report.Now)-sample.Read <= fresh {
-		pool := memberPool{Name: sample.Pool, Read: sample.Read, Reset: sample.Reset, Used: &sample.Used}
 		if index < 0 && len(report.Pools) < 32 {
-			report.Pools = append(report.Pools, pool)
+			u := sample.Used
+			report.Pools = append(report.Pools, memberPool{Name: sample.Pool, Read: sample.Read, Reset: sample.Reset, Used: &u})
 		} else if index >= 0 && report.Pools[index].Read < sample.Read && report.Pools[index].Used != nil {
-			report.Pools[index] = pool
+			u := sample.Used
+			report.Pools[index].Read = sample.Read
+			report.Pools[index].Used = &u
 		}
 	}
-	return index >= 0
+	return index, index >= 0
 }
 
 func (dirs paths) personal(member membership, login string, report *familyReport, now int64, interval int) []personalWindow {
@@ -137,10 +155,27 @@ func (dirs paths) personal(member membership, login string, report *familyReport
 	fresh := max((45 * time.Minute).Milliseconds(), int64(2*interval)*1000)
 	for _, sample := range saved.Samples {
 		series := sample.personalWindow
-		if series.Reset <= max(now, report.Now) || series.Start != series.Reset-week ||
-			series.Start > min(sample.Read, report.Now) || sample.Read < member.Permit.From || sample.Read > saved.At ||
-			!sample.matchPool(report, now, fresh) || len(series.Buckets) == 0 {
+		if series.Reset <= max(now, report.Now) || series.Start < series.Reset-week || series.Start >= series.Reset ||
+			series.Start > min(sample.Read, report.Now) || sample.Read < member.Permit.From || sample.Read > saved.At {
 			continue
+		}
+		poolIdx, ok := sample.matchPool(report, now, fresh)
+		if !ok || len(series.Buckets) == 0 {
+			continue
+		}
+		poolStart, validStart := effectivePoolStart(report.Pools[poolIdx], now)
+		if !validStart {
+			continue
+		}
+		if poolStart > series.Start {
+			filtered := make([]personalBucket, 0, len(series.Buckets))
+			for _, b := range series.Buckets {
+				if b.At >= poolStart && b.At < series.Reset {
+					filtered = append(filtered, b)
+				}
+			}
+			series.Start = poolStart
+			series.Buckets = filtered
 		}
 		var matched *memberUse
 		for index := range self.Usage {
@@ -161,12 +196,17 @@ func (dirs paths) personal(member membership, login string, report *familyReport
 }
 
 func poolAcceptsModel(poolName string, explicit []string, allPools []localQuotaReading, model string) bool {
+	model = familyID(model)
+	if model == "" {
+		return false
+	}
 	if len(explicit) > 0 {
-		if !slices.Contains(explicit, model) {
+		q := modelMatchQuality(explicit, model)
+		if q == 0 {
 			return false
 		}
 		for _, other := range allPools {
-			if other.Pool != poolName && slices.Contains(other.Models, model) {
+			if other.Pool != poolName && modelMatchQuality(other.Models, model) >= q {
 				return false
 			}
 		}
@@ -228,11 +268,8 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 		if pool.Reset <= max(now, report.Now) {
 			continue
 		}
-		start := pool.Start
-		if start == 0 {
-			start = pool.Reset - week
-		}
-		if start != pool.Reset-week || start > now {
+		start, ok := effectivePoolStart(pool, now)
+		if !ok {
 			continue
 		}
 		var models []string
@@ -252,19 +289,28 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	}
 	binding := member.localBinding(login)
 	var cached personalCache
-	if dirs.load(personalViewFile, &cached) == nil && cached.Binding == binding &&
+	if dirs.load(personalViewFile, &cached) == nil && cached.Binding == binding && cached.Schema == personalViewSchema &&
 		cached.At >= member.Permit.From && now-cached.At >= 0 && now-cached.At <= personalViewTTL {
 		matched := []personalWindow{}
+		covered := true
 		for _, ap := range active {
+			found := false
 			for _, sample := range cached.Samples {
 				w := sample.personalWindow
-				if w.Pool == ap.name && w.Reset == ap.reset && w.Start == ap.start && len(w.Buckets) > 0 {
-					matched = append(matched, w)
+				if w.Pool == ap.name && w.Reset == ap.reset && w.Start == ap.start {
+					found = true
+					if len(w.Buckets) > 0 {
+						matched = append(matched, w)
+					}
 					break
 				}
 			}
+			if !found {
+				covered = false
+				break
+			}
 		}
-		if len(matched) > 0 {
+		if covered && len(matched) > 0 {
 			return matched
 		}
 	}
@@ -278,7 +324,7 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	calls = dirs.mergeVerifiedCallsReadOnly(login, calls, time.UnixMilli(since), time.UnixMilli(now))
 	prices := loadPrices(dirs.cache)
 	remaining := maxPersonalBuckets
-	resultCache := personalCache{Binding: binding, At: now}
+	resultCache := personalCache{Binding: binding, Schema: personalViewSchema, At: now}
 	for _, ap := range active {
 		bins := personalBins{}
 		var unpriced int
@@ -313,9 +359,6 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 			}
 			return cmp.Compare(left.Model, right.Model)
 		})
-		if len(buckets) == 0 {
-			continue
-		}
 		win := personalWindow{
 			Pool:    ap.name,
 			Start:   ap.start,
@@ -324,9 +367,11 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 			Buckets: buckets,
 		}
 		resultCache.Samples = append(resultCache.Samples, personalSample{personalWindow: win})
-		visible = append(visible, win)
+		if len(buckets) > 0 {
+			visible = append(visible, win)
+		}
 	}
-	if len(resultCache.Samples) > 0 {
+	if len(visible) > 0 {
 		_ = dirs.save(personalViewFile, resultCache)
 	}
 	return visible

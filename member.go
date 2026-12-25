@@ -454,14 +454,27 @@ func (dirs paths) localQuota(ctx context.Context, member membership, login strin
 	return cached
 }
 
-func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, login string, timeout time.Duration) (quotaCache, error) {
+const (
+	quotaCacheTTL        = 2 * time.Minute
+	quotaOverlayFallback = 10 * time.Minute
+)
+
+func (dirs paths) readCachedQuota(member membership, login string, maxAge time.Duration) (quotaCache, bool) {
 	binding := member.localBinding(login)
 	var cached quotaCache
 	if readJSON(filepath.Join(dirs.data, quotaCacheFile), 2<<20, &cached) && cached.Binding == binding && cached.Raw != "" {
-		if age := time.Now().UnixMilli() - cached.At; cached.At >= member.Permit.From && age >= 0 && age <= 2*60*1000 {
-			return cached, nil
+		if age := time.Now().UnixMilli() - cached.At; cached.At >= member.Permit.From && age >= 0 && age <= maxAge.Milliseconds() {
+			return cached, true
 		}
 	}
+	return quotaCache{}, false
+}
+
+func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, login string, timeout time.Duration) (quotaCache, error) {
+	if cached, ok := dirs.readCachedQuota(member, login, quotaCacheTTL); ok {
+		return cached, nil
+	}
+	binding := member.localBinding(login)
 	run, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	raw, err := dirs.fetchUsageWithErr(run)
@@ -474,7 +487,7 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 	if guardErr := dirs.guard(member, login, time.Now()); guardErr != nil {
 		return quotaCache{}, guardErr
 	}
-	cached = quotaCache{At: time.Now().UnixMilli(), Raw: string(raw), Binding: binding}
+	cached := quotaCache{At: time.Now().UnixMilli(), Raw: string(raw), Binding: binding}
 	if os.MkdirAll(dirs.data, 0700) == nil {
 		_ = writeJSON(filepath.Join(dirs.data, quotaCacheFile), cached)
 	}

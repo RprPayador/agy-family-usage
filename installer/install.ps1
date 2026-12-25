@@ -2,7 +2,7 @@
 param(
     [string]$Invite = $env:AGY_USAGE_INVITE,
     [string]$Source = $(if ($env:AGY_USAGE_SOURCE) { $env:AGY_USAGE_SOURCE } else { 'auto' }),
-    [string]$Version = $(if ($env:AGY_USAGE_VERSION) { $env:AGY_USAGE_VERSION } else { '0.4.15' }),
+    [string]$Version = $(if ($env:AGY_USAGE_VERSION) { $env:AGY_USAGE_VERSION } else { '0.4.20' }),
     [string]$Mirror = $(if ($env:AGY_USAGE_MIRROR_URL) { $env:AGY_USAGE_MIRROR_URL } else { '' }),
     [string]$Dir = $env:AGY_USAGE_DIR,
     [string]$Scope = 'cli,desktop',
@@ -18,9 +18,29 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$InstallerVersion = '0.4.15'
+$InstallerVersion = '0.4.20'
 $GitHubReleaseBase = 'https://github.com/RprPayador/agy-family-usage/releases/download'
 $KnownReleases = @{
+    '0.4.20' = @{
+        Sha256 = '4372e67783ac1c83df6519c6b88669f35211101a0c09f17fb780b179c7eb7abe'
+        Size   = 4933239L
+    }
+    '0.4.19' = @{
+        Sha256 = 'e1b495c7eccf67dddde07818ba5fbac8eb3adfe687402d432f3551ca86304b2d'
+        Size   = 4921975L
+    }
+    '0.4.18' = @{
+        Sha256 = 'a0d137a093a57ca7b2319a214a3d4b32284bf9cfed2b3fd265d039158f42f92b'
+        Size   = 4920839L
+    }
+    '0.4.17' = @{
+        Sha256 = '31d2e1eca00327fd80ef50f940b8423bd352dd1ea36f3ac30d2908e0acf7757d'
+        Size   = 4856744L
+    }
+    '0.4.16' = @{
+        Sha256 = '3091ef53f4e2386f5189844b1e59eeef3d48b1960ad0c2f78e9b485622c15c59'
+        Size   = 4856832L
+    }
     '0.4.15' = @{
         Sha256 = '4cb8bbe4daf4dd319f19f5d36768fe487d302f4eca8be2391ce345f2910c6841'
         Size   = 4851941L
@@ -118,7 +138,7 @@ agy-usage Windows 一键安装脚本 v$InstallerVersion
   -Invite / --invite "<邀请串>"   安装后自动调用 agy-usage.exe join 加入家庭组
   -Source / --source <auto|github|mirror>
                                   下载源策略，默认 auto（默认 GitHub Release；若配置了 -Mirror 则优先镜像并自动回退 GitHub）
-  -Version / --version <版本号>   插件版本，默认 0.4.15
+  -Version / --version <版本号>   插件版本，默认 0.4.20
   -Mirror / --mirror <URL>        可选自定义镜像基地址（或设置环境变量 AGY_USAGE_MIRROR_URL）
   -Dir / --dir <目标目录>         解压目录，默认 %LOCALAPPDATA%\agy-usage-plugin\agy-usage
   -Scope / --scope <范围>         上报范围，默认 cli,desktop
@@ -153,7 +173,7 @@ if ($Source -notin @('auto', 'github', 'mirror')) {
     exit 2
 }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') {
-    Write-Error "[参数错误] 无效的版本号格式: $Version（应为如 0.4.15）"
+    Write-Error "[参数错误] 无效的版本号格式: $Version（应为如 0.4.20）"
     exit 2
 }
 $Mirror = if ($Mirror) { $Mirror.Trim().TrimEnd('/') } else { '' }
