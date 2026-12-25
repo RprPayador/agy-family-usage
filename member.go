@@ -270,7 +270,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	if saved.Update == "failed" {
 		state = "update-failed"
 	}
-	plan, policyErr := member.policy(ctx, clientKind, version, state)
+	plan, policyErr := member.policyWithAudit(ctx, clientKind, version, state, saved.Audit)
 	if policyErr == nil {
 		saved.Interval = plan.IntervalSeconds
 		st.Interval = plan.IntervalSeconds

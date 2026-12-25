@@ -461,6 +461,7 @@ type clientHello struct {
 	BinaryHash     string   `json:"binaryHash,omitempty"`
 	ManifestOK     *bool    `json:"manifestOk,omitempty"`
 	ManifestIssues []string `json:"manifestIssues,omitempty"`
+	Audit          []string `json:"audit,omitempty"`
 }
 
 func digest(value string) string {
@@ -889,7 +890,7 @@ func (member membership) rawWithIntegrity(ctx context.Context, method, path, tok
 			return nil, integrityRejected
 		}
 		if respNonce == "" && path != "/v1/policy" {
-			if _, refreshErr := member.policyOnce(ctx, clientKind, version, "", false); refreshErr != nil {
+			if _, refreshErr := member.policyOnce(ctx, clientKind, version, "", nil, false); refreshErr != nil {
 				return nil, refreshErr
 			}
 		} else if respNonce == "" && path == "/v1/policy" {
@@ -913,10 +914,14 @@ func (member membership) rawWithIntegrity(ctx context.Context, method, path, tok
 }
 
 func (member membership) policy(ctx context.Context, client, version, state string) (clientPolicy, error) {
-	return member.policyOnce(ctx, client, version, state, true)
+	return member.policyOnce(ctx, client, version, state, nil, true)
 }
 
-func (member membership) policyOnce(ctx context.Context, client, version, state string, allowRetry bool) (clientPolicy, error) {
+func (member membership) policyWithAudit(ctx context.Context, client, version, state string, audit []string) (clientPolicy, error) {
+	return member.policyOnce(ctx, client, version, state, audit, true)
+}
+
+func (member membership) policyOnce(ctx context.Context, client, version, state string, audit []string, allowRetry bool) (clientPolicy, error) {
 	var rep integrityReport
 	if dirs, err := layout(); err == nil {
 		rep = currentIntegrity(dirs)
@@ -931,6 +936,7 @@ func (member membership) policyOnce(ctx context.Context, client, version, state 
 		BinaryHash:     rep.BinaryHash,
 		ManifestOK:     &okVal,
 		ManifestIssues: rep.ManifestIssues,
+		Audit:          audit,
 	}
 	hello, err := json.Marshal(helloPayload)
 	if err != nil {
@@ -942,11 +948,16 @@ func (member membership) policyOnce(ctx context.Context, client, version, state 
 		return clientPolicy{}, err
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusBadRequest && len(audit) > 0 {
+		// Older servers with DisallowUnknownFields() reject the new audit field with HTTP 400.
+		// Strip audit first and retry so rolling upgrades stay compatible without dropping state.
+		return member.policyOnce(ctx, client, version, state, nil, allowRetry)
+	}
 	if response.StatusCode == http.StatusBadRequest && strings.HasPrefix(state, "quota:") {
-		return member.policyOnce(ctx, client, version, noQuota.Error(), allowRetry)
+		return member.policyOnce(ctx, client, version, noQuota.Error(), nil, allowRetry)
 	}
 	if response.StatusCode == http.StatusBadRequest && (state == rejected.Error() || state == proxyEnvBlocked.Error()) {
-		return member.policyOnce(ctx, client, version, "", allowRetry)
+		return member.policyOnce(ctx, client, version, "", nil, allowRetry)
 	}
 	if response.StatusCode != http.StatusOK {
 		return clientPolicy{}, offline

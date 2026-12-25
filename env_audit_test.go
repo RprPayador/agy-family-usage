@@ -522,3 +522,106 @@ func TestUsageEnvStripsCustomCAAndEndpointOverrides(t *testing.T) {
 		}
 	}
 }
+
+func TestPolicyWithAuditNegotiationAndLegacyFallback(t *testing.T) {
+	now := time.Now()
+	permit := testPermit(now)
+	upload := strings.Repeat("c", 64)
+	sampleAudit := []string{"endpoint-override:CODE_ASSIST_ENDPOINT", "proxy-env:HTTPS_PROXY"}
+
+	type observedReq struct {
+		state string
+		audit []string
+	}
+
+	runCase := func(t *testing.T, acceptAudit, acceptProxyBlocked bool, state string, want []observedReq) {
+		t.Helper()
+		var mu sync.Mutex
+		var got []observedReq
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			if req.URL.Path != "/v1/policy" || req.Method != http.MethodPost {
+				rw.WriteHeader(http.StatusNotFound)
+				return
+			}
+			body, _ := io.ReadAll(io.LimitReader(req.Body, 8192))
+			if !acceptAudit {
+				type legacyHello struct {
+					Client         string   `json:"client"`
+					Version        string   `json:"version"`
+					State          string   `json:"state,omitempty"`
+					BinaryHash     string   `json:"binaryHash,omitempty"`
+					ManifestOK     *bool    `json:"manifestOk,omitempty"`
+					ManifestIssues []string `json:"manifestIssues,omitempty"`
+				}
+				var rawHello clientHello
+				_ = json.Unmarshal(body, &rawHello)
+				mu.Lock()
+				got = append(got, observedReq{state: rawHello.State, audit: slices.Clone(rawHello.Audit)})
+				mu.Unlock()
+				var legacy legacyHello
+				if !strict(body, &legacy) {
+					rw.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if legacy.State == proxyEnvBlocked.Error() && !acceptProxyBlocked {
+					rw.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				rw.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(rw).Encode(clientPolicy{IntervalSeconds: 300, UploadAllowed: true})
+				return
+			}
+			var hello clientHello
+			if !strict(body, &hello) {
+				rw.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			got = append(got, observedReq{state: hello.State, audit: slices.Clone(hello.Audit)})
+			mu.Unlock()
+			rw.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(rw).Encode(clientPolicy{IntervalSeconds: 300, UploadAllowed: true})
+		}))
+		defer server.Close()
+
+		member := membership{
+			Server:     server.URL,
+			redemption: redemption{Permit: permit, Upload: upload},
+		}
+		plan, err := member.policyWithAudit(t.Context(), clientKind, version, state, sampleAudit)
+		if err != nil || plan.IntervalSeconds != 300 || !plan.UploadAllowed {
+			t.Fatalf("policyWithAudit failed: err=%v plan=%+v", err, plan)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(got) != len(want) {
+			t.Fatalf("request sequence = %+v, want %+v", got, want)
+		}
+		for i := range want {
+			if got[i].state != want[i].state || !slices.Equal(got[i].audit, want[i].audit) {
+				t.Fatalf("req[%d] = %+v, want %+v", i, got[i], want[i])
+			}
+		}
+	}
+
+	t.Run("upgraded_server_accepts_audit_and_proxy_blocked_directly", func(t *testing.T) {
+		runCase(t, true, true, proxyEnvBlocked.Error(), []observedReq{
+			{state: proxyEnvBlocked.Error(), audit: sampleAudit},
+		})
+	})
+
+	t.Run("legacy_server_strips_audit_first_and_preserves_sent_state", func(t *testing.T) {
+		runCase(t, false, false, "sent", []observedReq{
+			{state: "sent", audit: sampleAudit},
+			{state: "sent", audit: nil},
+		})
+	})
+
+	t.Run("legacy_server_strips_audit_then_falls_back_state", func(t *testing.T) {
+		runCase(t, false, false, proxyEnvBlocked.Error(), []observedReq{
+			{state: proxyEnvBlocked.Error(), audit: sampleAudit},
+			{state: proxyEnvBlocked.Error(), audit: nil},
+			{state: "", audit: nil},
+		})
+	})
+}
