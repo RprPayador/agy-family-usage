@@ -45,6 +45,36 @@ func (dirs paths) startWatch() {
 
 const desktopProofWatchInterval = 30 * time.Second
 
+type desktopProofWatcher struct {
+	wasActive   bool
+	lastPersist time.Time
+	seenLogs    map[string]desktopLogStamp
+}
+
+// step triggers periodic desktop direct-log proof persistence while AGY is active
+// and performs a final flush on active true -> false transitions so calls completed
+// within <30s before desktop exit/restart are preserved.
+func (w *desktopProofWatcher) step(dirs paths, active bool, now time.Time) bool {
+	if w.seenLogs == nil {
+		w.seenLogs = map[string]desktopLogStamp{}
+	}
+	shouldPersist := false
+	if active {
+		if w.lastPersist.IsZero() || now.Sub(w.lastPersist) >= desktopProofWatchInterval {
+			shouldPersist = true
+		}
+	} else if w.wasActive {
+		shouldPersist = true
+	}
+	w.wasActive = active
+	if !shouldPersist {
+		return false
+	}
+	_ = dirs.persistDesktopLogProofs(now, w.seenLogs)
+	w.lastPersist = now
+	return true
+}
+
 func (dirs paths) watch() {
 	handle, err := dirs.lockNamed("watch.lock")
 	if err != nil {
@@ -61,8 +91,7 @@ func (dirs paths) watch() {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	lastActive := time.Now()
-	var lastDesktopPersist time.Time
-	seenDesktopLogs := map[string]desktopLogStamp{}
+	var desktopWatcher desktopProofWatcher
 	for {
 		now := time.Now()
 		if _, err := os.Stat(filepath.Join(dirs.data, authorizationFile)); err != nil || !dirs.enabled() {
@@ -71,11 +100,8 @@ func (dirs paths) watch() {
 		active := agyRunning()
 		if active {
 			lastActive = now
-			if lastDesktopPersist.IsZero() || now.Sub(lastDesktopPersist) >= desktopProofWatchInterval {
-				_ = dirs.persistDesktopLogProofs(now, seenDesktopLogs)
-				lastDesktopPersist = now
-			}
 		}
+		desktopWatcher.step(dirs, active, now)
 		if dirs.due(now) {
 			status := dirs.syncRun(false)
 			if familyupdate.Newer(status.Update, version) {

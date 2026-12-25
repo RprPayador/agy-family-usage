@@ -864,11 +864,17 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 type desktopProof struct {
 	Owner           string
 	From, At, Until int64
+	LogEvent        bool `json:"LogEvent,omitempty"`
 }
 
 func (record desktopProof) accepts(response, login string, row call) bool {
-	return record.Owner == digest(response+login) && record.From > 0 &&
-		record.From <= row.Began.UnixNano() && row.Began.UnixNano() <= record.At &&
+	if record.Owner != digest(response+login) || record.From <= 0 {
+		return false
+	}
+	if record.LogEvent {
+		return record.At > 0 && desktopLogEventAccepts(time.Unix(0, record.At), row)
+	}
+	return record.From <= row.Began.UnixNano() && row.Began.UnixNano() <= record.At &&
 		record.At <= row.End.UnixNano() && row.End.UnixNano() <= record.Until
 }
 
@@ -1129,7 +1135,8 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 	if err := dirs.load(authorizationFile, &member); err != nil {
 		return err
 	}
-	if !member.Scope.Desktop || now.UnixMilli() >= member.Permit.Until {
+	viewOnly := member.Scope == (scope{})
+	if (!member.Scope.Desktop && !viewOnly) || now.UnixMilli() >= member.Permit.Until {
 		return nil
 	}
 	login := dirs.login()
@@ -1137,6 +1144,11 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 		return identityMissing
 	}
 	since := time.UnixMilli(member.Permit.usageFrom())
+	if viewOnly {
+		if viewSince := now.Add(-time.Duration(week) * time.Millisecond); viewSince.Before(since) {
+			since = viewSince
+		}
+	}
 	binding := anchorBinding(login)
 	for _, src := range dirs.desktopSources() {
 		logPath := filepath.Join(src.root, "logs", "language_server.log")
@@ -1217,10 +1229,11 @@ func (dirs paths) persistDesktopLogEntries(root, login, binding string, verified
 			continue
 		}
 		book.Proofs[id] = desktopProof{
-			Owner: digest(id + login),
-			From:  from,
-			At:    at,
-			Until: until,
+			Owner:    digest(id + login),
+			From:     from,
+			At:       at,
+			Until:    until,
+			LogEvent: true,
 		}
 		dirty = true
 	}
@@ -1450,10 +1463,11 @@ func (book anchorBook) addDesktop(raw []byte, login string, from int64, until ti
 					mergedUntil = until.UnixNano()
 				}
 				book.Proofs[id] = desktopProof{
-					Owner: owner,
-					From:  mergedFrom,
-					At:    previous.At,
-					Until: mergedUntil,
+					Owner:    owner,
+					From:     mergedFrom,
+					At:       previous.At,
+					Until:    mergedUntil,
+					LogEvent: previous.LogEvent,
 				}
 				continue
 			}
