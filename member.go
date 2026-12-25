@@ -249,13 +249,17 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	}
 	if saved.Pending != nil && saved.Pending.Basis == basis && saved.Pending.At >= member.Permit.From && now.UnixMilli()-saved.Pending.At < (24*time.Hour).Milliseconds() {
 		if err := member.post(ctx, "/v1/usage", member.Upload, saved.Pending, nil); err != nil {
-			return dirs.fail(&saved, st, err, now)
+			if !errors.Is(err, rejected) {
+				return dirs.fail(&saved, st, err, now)
+			}
+			saved.Pending = nil
+		} else {
+			book := dirs.loadBook(member)
+			book.update(*saved.Pending)
+			dirs.saveBook(book)
+			saved.Pending = nil
+			return dirs.sent(&saved, st, time.Now())
 		}
-		book := dirs.loadBook(member)
-		book.update(*saved.Pending)
-		dirs.saveBook(book)
-		saved.Pending = nil
-		return dirs.sent(&saved, st, time.Now())
 	}
 	saved.Pending = nil
 	quota, quotaErr := dirs.quotaWithErr(ctx, member, login)
@@ -360,6 +364,13 @@ func (dirs paths) fail(saved *stateData, st reportStatus, err error, now time.Ti
 		}
 		saved.Next = now.Add(time.Duration(saved.Interval) * time.Second).UnixMilli()
 		st.State, st.Pending = readOnly.Error(), false
+	case errors.Is(err, rejected):
+		saved.Pending, saved.Retry = nil, 0
+		if saved.Interval < 60 || saved.Interval > 3600 {
+			saved.Interval = 300
+		}
+		saved.Next = now.Add(time.Duration(saved.Interval) * time.Second).UnixMilli()
+		st.State, st.Pending = rejected.Error(), false
 	default:
 		saved.Retry = 0
 		if saved.Interval < 60 || saved.Interval > 3600 {
