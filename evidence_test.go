@@ -71,8 +71,9 @@ func TestStepsSQLiteResourceBudgets(t *testing.T) {
 		if err := os.Symlink(realDB, linkDB); err != nil {
 			t.Skipf("symlink creation unavailable: %v", err)
 		}
-		if got := steps(t.Context(), linkDB, since, now, func(call) bool { return true }); len(got) != 0 {
-			t.Fatalf("symlink .db should be rejected, got %+v", got)
+		got, _, err := steps(t.Context(), linkDB, since, now, func(call) bool { return true })
+		if err == nil || len(got) != 0 {
+			t.Fatalf("symlink .db should be rejected, got=%+v err=%v", got, err)
 		}
 	})
 
@@ -84,8 +85,9 @@ func TestStepsSQLiteResourceBudgets(t *testing.T) {
 		appDir := t.TempDir()
 		writeStep(t, appDir, "big", "resp-big-00000001", "gemini-4-neon", callAt, tokens{Input: 1000, Output: 500})
 		dbPath := filepath.Join(appDir, "conversations", "big.db")
-		if got := steps(t.Context(), dbPath, since, now, func(call) bool { return true }); len(got) != 0 {
-			t.Fatalf("oversized .db should be rejected, got %+v", got)
+		got, _, err := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
+		if err == nil || len(got) != 0 {
+			t.Fatalf("oversized .db should be rejected, got=%+v err=%v", got, err)
 		}
 	})
 
@@ -98,7 +100,10 @@ func TestStepsSQLiteResourceBudgets(t *testing.T) {
 		for i := range 8 {
 			writeStepWithPadding(t, dbPath, fmt.Sprintf("resp-row-%06d", i), "gemini-4-neon", 0, callAt.Add(time.Duration(i)*time.Second), tokens{Input: 1000, Output: 200})
 		}
-		got := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
+		got, _, err := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(got) != 3 {
 			t.Fatalf("steps row limit returned %d calls, want 3", len(got))
 		}
@@ -114,7 +119,10 @@ func TestStepsSQLiteResourceBudgets(t *testing.T) {
 		for i := range 5 {
 			writeStepWithPadding(t, dbPath, fmt.Sprintf("resp-gen-%06d", i), "gemini-4-neon", 1800, callAt.Add(time.Duration(i)*time.Second), tokens{Input: 1000, Output: 200})
 		}
-		got := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
+		got, _, err := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if len(got) != 2 {
 			t.Fatalf("gen_metadata byte budget returned %d calls, want 2", len(got))
 		}
@@ -126,8 +134,9 @@ func TestStepsSQLiteResourceBudgets(t *testing.T) {
 		dbPath := filepath.Join(appDir, "conversations", "timeout.db")
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		if got := steps(ctx, dbPath, since, now, func(call) bool { return true }); len(got) != 0 {
-			t.Fatalf("canceled context should return no calls, got %+v", got)
+		got, _, err := steps(ctx, dbPath, since, now, func(call) bool { return true })
+		if err == nil || len(got) != 0 {
+			t.Fatalf("canceled context should return error and no calls, got=%+v err=%v", got, err)
 		}
 	})
 }
