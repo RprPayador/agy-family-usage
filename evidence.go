@@ -13,9 +13,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -53,8 +56,13 @@ const (
 	maxDesktopProofs     = 20000
 	verifiedCallMaxAge   = 14 * 24 * time.Hour
 	maxVerifiedCalls     = 100000
-	maxStepDBBytes       = 256 << 20
-	stepsMaxAttempts     = 3
+	maxStepDBBytes            = 256 << 20
+	stepsMaxAttempts          = 3
+	maxStepDBCacheEntries     = 512
+	stepTempDirPrefix         = "agy-steps-"
+	stepTempRemoveMaxAttempts = 5
+	stepTempDirMaxAge         = 30 * time.Minute
+	stepTempCleanupInterval   = 10 * time.Minute
 )
 
 var (
@@ -414,6 +422,208 @@ func servedModel(raw []byte) string {
 	return ""
 }
 
+type stepFileFingerprint struct {
+	exists bool
+	size   int64
+	mod    int64
+}
+
+type stepDBFingerprint struct {
+	db  stepFileFingerprint
+	wal stepFileFingerprint
+	shm stepFileFingerprint
+}
+
+type cachedStepRecord struct {
+	row         call
+	model       string
+	missingMeta bool
+}
+
+type stepDBCacheEntry struct {
+	fp       stepDBFingerprint
+	records  []cachedStepRecord
+	lastUsed time.Time
+}
+
+type stepDBCache struct {
+	mu      sync.Mutex
+	entries map[string]stepDBCacheEntry
+}
+
+var (
+	globalStepDBCache   stepDBCache
+	stepSnapshotCopies  atomic.Int64
+	stepTempCleanupMu   sync.Mutex
+	lastStepTempCleanup time.Time
+)
+
+func stepCacheKey(path string) string {
+	clean := filepath.Clean(path)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+func (c *stepDBCache) get(key string, fp stepDBFingerprint) ([]cachedStepRecord, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return nil, false
+	}
+	entry, ok := c.entries[key]
+	if !ok || entry.fp != fp {
+		return nil, false
+	}
+	entry.lastUsed = time.Now()
+	c.entries[key] = entry
+	return entry.records, true
+}
+
+func (c *stepDBCache) put(key string, fp stepDBFingerprint, records []cachedStepRecord) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]stepDBCacheEntry)
+	}
+	now := time.Now()
+	c.entries[key] = stepDBCacheEntry{
+		fp:       fp,
+		records:  records,
+		lastUsed: now,
+	}
+	if len(c.entries) <= maxStepDBCacheEntries {
+		return
+	}
+	var oldestKey string
+	var oldestAt time.Time
+	for k, v := range c.entries {
+		if k == key {
+			continue
+		}
+		if oldestKey == "" || v.lastUsed.Before(oldestAt) {
+			oldestKey = k
+			oldestAt = v.lastUsed
+		}
+	}
+	if oldestKey != "" {
+		delete(c.entries, oldestKey)
+	}
+}
+
+func (c *stepDBCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = nil
+}
+
+func statStepDB(path string) (stepDBFingerprint, time.Time, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return stepDBFingerprint{}, time.Time{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return stepDBFingerprint{}, time.Time{}, errStepDBNotRegular
+	}
+	fp := stepDBFingerprint{
+		db: stepFileFingerprint{
+			exists: true,
+			size:   info.Size(),
+			mod:    info.ModTime().UnixNano(),
+		},
+	}
+	latestMod := info.ModTime()
+	for _, side := range []struct {
+		suffix string
+		target *stepFileFingerprint
+	}{
+		{suffix: "-wal", target: &fp.wal},
+		{suffix: "-shm", target: &fp.shm},
+	} {
+		sidecar, sideErr := os.Lstat(path + side.suffix)
+		if sideErr != nil {
+			if errors.Is(sideErr, os.ErrNotExist) {
+				continue
+			}
+			return stepDBFingerprint{}, time.Time{}, sideErr
+		}
+		if !sidecar.Mode().IsRegular() {
+			return stepDBFingerprint{}, time.Time{}, errStepDBNotRegular
+		}
+		*side.target = stepFileFingerprint{
+			exists: true,
+			size:   sidecar.Size(),
+			mod:    sidecar.ModTime().UnixNano(),
+		}
+		if sidecar.ModTime().After(latestMod) {
+			latestMod = sidecar.ModTime()
+		}
+	}
+	return fp, latestMod, nil
+}
+
+func removeDirWithRetry(dir string, removeFn func(string) error, sleepFn func(time.Duration), maxAttempts int) error {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastErr error
+	backoff := 20 * time.Millisecond
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 && sleepFn != nil {
+			sleepFn(backoff)
+			backoff *= 2
+		}
+		err := removeFn(dir)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		lastErr = err
+	}
+	return lastErr
+}
+
+func removeStepTempDir(dir string) error {
+	return removeDirWithRetry(dir, os.RemoveAll, time.Sleep, stepTempRemoveMaxAttempts)
+}
+
+func cleanupStaleStepTempDirs(baseDir string, now time.Time, maxAge time.Duration) int {
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, stepTempDirPrefix) {
+			continue
+		}
+		fullPath := filepath.Join(baseDir, name)
+		info, statErr := os.Lstat(fullPath)
+		if statErr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if now.Sub(info.ModTime()) < maxAge {
+			continue
+		}
+		if removeStepTempDir(fullPath) == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
+func maybeCleanupStaleStepTempDirs(now time.Time) {
+	stepTempCleanupMu.Lock()
+	if !lastStepTempCleanup.IsZero() && now.Sub(lastStepTempCleanup) < stepTempCleanupInterval {
+		stepTempCleanupMu.Unlock()
+		return
+	}
+	lastStepTempCleanup = now
+	stepTempCleanupMu.Unlock()
+	cleanupStaleStepTempDirs(os.TempDir(), now, stepTempDirMaxAge)
+}
+
 func copyStepFile(src, dst string, remaining *int64, optional bool) (retryable bool, err error) {
 	info, err := os.Lstat(src)
 	if err != nil {
@@ -455,32 +665,46 @@ func copyStepFile(src, dst string, remaining *int64, optional bool) (retryable b
 	return false, nil
 }
 
-func stepsOnce(ctx context.Context, path string, since, now time.Time, accept func(call) bool) ([]call, int, bool, error) {
+func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, stepDBFingerprint, bool, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, 0, false, err
+		return nil, stepDBFingerprint{}, false, false, err
 	}
-	tmpDir, err := os.MkdirTemp("", "agy-steps-*")
-	if err != nil {
-		return nil, 0, false, err
-	}
-	defer os.RemoveAll(tmpDir)
+	maybeCleanupStaleStepTempDirs(time.Now())
 
+	beforeFP, _, err := statStepDB(path)
+	if err != nil {
+		retryable := !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errStepDBNotRegular)
+		return nil, stepDBFingerprint{}, false, retryable, err
+	}
+
+	tmpDir, err := os.MkdirTemp("", stepTempDirPrefix)
+	if err != nil {
+		return nil, stepDBFingerprint{}, false, false, err
+	}
+	defer func() {
+		_ = removeStepTempDir(tmpDir)
+	}()
+
+	stepSnapshotCopies.Add(1)
 	remaining := int64(maxStepDBBytes)
 	snapDB := filepath.Join(tmpDir, "conv.db")
 	if retryable, err := copyStepFile(path, snapDB, &remaining, false); err != nil {
-		return nil, 0, retryable, err
+		return nil, stepDBFingerprint{}, false, retryable, err
 	}
 	for _, suffix := range []string{"-wal", "-shm"} {
 		if err := ctx.Err(); err != nil {
-			return nil, 0, false, err
+			return nil, stepDBFingerprint{}, false, false, err
 		}
 		if retryable, err := copyStepFile(path+suffix, snapDB+suffix, &remaining, true); err != nil {
-			return nil, 0, retryable, err
+			return nil, stepDBFingerprint{}, false, retryable, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, 0, false, err
+		return nil, stepDBFingerprint{}, false, false, err
 	}
+
+	afterFP, _, afterErr := statStepDB(path)
+	consistent := afterErr == nil && afterFP == beforeFP
 
 	dsn := url.URL{
 		Scheme:   "file",
@@ -489,19 +713,19 @@ func stepsOnce(ctx context.Context, path string, since, now time.Time, accept fu
 	}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
-		return nil, 0, true, err
+		return nil, stepDBFingerprint{}, false, true, err
 	}
 	defer db.Close()
 
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, 0, ctx.Err() == nil, err
+		return nil, stepDBFingerprint{}, false, ctx.Err() == nil, err
 	}
 	defer tx.Rollback()
 
 	rows, err := tx.QueryContext(ctx, "SELECT metadata FROM steps WHERE length(metadata) BETWEEN 1 AND 1048576 ORDER BY idx")
 	if err != nil {
-		return nil, 0, ctx.Err() == nil, err
+		return nil, stepDBFingerprint{}, false, ctx.Err() == nil, err
 	}
 	defer rows.Close()
 
@@ -513,7 +737,7 @@ func stepsOnce(ctx context.Context, path string, since, now time.Time, accept fu
 	for rows.Next() {
 		var raw []byte
 		if err := rows.Scan(&raw); err != nil {
-			return nil, 0, ctx.Err() == nil, err
+			return nil, stepDBFingerprint{}, false, ctx.Err() == nil, err
 		}
 		row, gen, ok := step(raw)
 		if !ok {
@@ -525,57 +749,81 @@ func stepsOnce(ctx context.Context, path string, since, now time.Time, accept fu
 		final[row.ID] = record{row, gen}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, 0, ctx.Err() == nil, err
+		return nil, stepDBFingerprint{}, false, ctx.Err() == nil, err
 	}
 
-	var calls []call
-	var missingMeta int
+	records := make([]cachedStepRecord, 0, len(final))
 	for _, last := range final {
 		row := last.row
-		if last.gen < 0 || row.Began.Before(since) || row.At.Before(row.Began) || row.End.Before(row.At) || row.End.After(now) || !accept(row) {
+		if last.gen < 0 || row.At.Before(row.Began) || row.End.Before(row.At) {
 			continue
 		}
 		var raw []byte
 		if err := tx.QueryRowContext(ctx, "SELECT data FROM gen_metadata WHERE idx = ? AND length(data) <= 33554432", last.gen).Scan(&raw); err != nil {
 			if ctx.Err() != nil {
-				return nil, 0, false, ctx.Err()
+				return nil, stepDBFingerprint{}, false, false, ctx.Err()
 			}
+			records = append(records, cachedStepRecord{row: row, missingMeta: true})
+			continue
+		}
+		records = append(records, cachedStepRecord{
+			row:   row,
+			model: servedModel(raw),
+		})
+	}
+	return records, afterFP, consistent, false, nil
+}
+
+func filterStepRecords(records []cachedStepRecord, since, now time.Time, accept func(call) bool) ([]call, int) {
+	var calls []call
+	var missingMeta int
+	for _, rec := range records {
+		row := rec.row
+		if row.Began.Before(since) || row.At.Before(row.Began) || row.End.Before(row.At) || row.End.After(now) || !accept(row) {
+			continue
+		}
+		if rec.missingMeta {
 			missingMeta++
 			continue
 		}
-		if row.Model = servedModel(raw); row.Model != "" {
+		if rec.model != "" {
+			row.Model = rec.model
 			calls = append(calls, row)
 		}
 	}
-	return calls, missingMeta, false, nil
+	return calls, missingMeta
 }
 
 func steps(ctx context.Context, path string, since, now time.Time, accept func(call) bool) ([]call, int, error) {
-	info, err := os.Lstat(path)
+	fp, latestMod, err := statStepDB(path)
 	if err != nil {
 		return nil, 0, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, 0, errStepDBNotRegular
-	}
-	latestMod := info.ModTime()
-	for _, suffix := range []string{"-wal", "-shm"} {
-		sidecar, sideErr := os.Lstat(path + suffix)
-		if sideErr != nil {
-			if errors.Is(sideErr, os.ErrNotExist) {
-				continue
-			}
-			return nil, 0, sideErr
-		}
-		if !sidecar.Mode().IsRegular() {
-			return nil, 0, errStepDBNotRegular
-		}
-		if sidecar.ModTime().After(latestMod) {
-			latestMod = sidecar.ModTime()
-		}
-	}
 	if latestMod.Before(since) {
 		return nil, 0, nil
+	}
+
+	type acceptKey struct {
+		id         string
+		began, end int64
+	}
+	acceptMemo := make(map[acceptKey]bool)
+	checkAccept := func(row call) bool {
+		key := acceptKey{id: row.ID, began: row.Began.UnixNano(), end: row.End.UnixNano()}
+		if ok, seen := acceptMemo[key]; seen {
+			return ok
+		}
+		ok := accept(row)
+		acceptMemo[key] = ok
+		return ok
+	}
+
+	cacheKey := stepCacheKey(path)
+	if cached, ok := globalStepDBCache.get(cacheKey, fp); ok {
+		calls, missingMeta := filterStepRecords(cached, since, now, checkAccept)
+		if missingMeta == 0 {
+			return calls, 0, nil
+		}
 	}
 
 	var lastErr error
@@ -591,14 +839,25 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 			}
 			backoff *= 3
 		}
-		calls, missingMeta, retryable, err := stepsOnce(ctx, path, since, now, accept)
-		if err == nil {
-			return calls, missingMeta, nil
+		records, snapFP, consistent, retryable, err := readStepRecordsOnce(ctx, path)
+		if err != nil {
+			lastErr = err
+			if !retryable || ctx.Err() != nil {
+				return nil, 0, lastErr
+			}
+			continue
 		}
-		lastErr = err
-		if !retryable || ctx.Err() != nil {
-			return nil, 0, lastErr
+		if !consistent && attempt < stepsMaxAttempts-1 && ctx.Err() == nil {
+			continue
 		}
+		calls, missingMeta := filterStepRecords(records, since, now, checkAccept)
+		if missingMeta > 0 && attempt < stepsMaxAttempts-1 && ctx.Err() == nil {
+			continue
+		}
+		if consistent && missingMeta == 0 {
+			globalStepDBCache.put(cacheKey, snapFP, records)
+		}
+		return calls, missingMeta, nil
 	}
 	return nil, 0, lastErr
 }

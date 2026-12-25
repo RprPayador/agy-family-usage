@@ -425,3 +425,282 @@ func TestCLIDirsOrcaAndOrcadDiscoveryDedupAndSymlinkRejection(t *testing.T) {
 		}
 	}
 }
+
+func TestStepsFingerprintCacheHitAndInvalidation(t *testing.T) {
+	globalStepDBCache.clear()
+	now := time.Now().Truncate(time.Second)
+	since := now.Add(-time.Hour)
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "conv-cache.db")
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=wal_autocheckpoint(0)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)"); err != nil {
+		t.Fatal(err)
+	}
+	insertStepRow(t, db, "resp-cache-0001", "gemini-4-neon-d", now.Add(-40*time.Minute), tokens{Input: 1000, Output: 200}, true)
+
+	before := stepSnapshotCopies.Load()
+	got, missingMeta, err := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
+	if err != nil || missingMeta != 0 || len(got) != 1 || got[0].ID != "resp-cache-0001" {
+		t.Fatalf("first scan unexpected result: got=%+v missing=%d err=%v", got, missingMeta, err)
+	}
+	afterFirst := stepSnapshotCopies.Load()
+	if afterFirst-before != 1 {
+		t.Fatalf("expected 1 snapshot copy on cold cache, got %d", afterFirst-before)
+	}
+
+	// Second scan on unchanged DB with a narrower window must hit cache (0 copies).
+	gotNarrow, missingMeta, err := steps(t.Context(), dbPath, now.Add(-20*time.Minute), now, func(call) bool { return true })
+	if err != nil || missingMeta != 0 || len(gotNarrow) != 0 {
+		t.Fatalf("narrow cached scan unexpected result: got=%+v missing=%d err=%v", gotNarrow, missingMeta, err)
+	}
+	if stepSnapshotCopies.Load() != afterFirst {
+		t.Fatalf("expected 0 snapshot copies on cache hit, got %d", stepSnapshotCopies.Load()-afterFirst)
+	}
+
+	// Third scan with full window and accept filter must also hit cache.
+	acceptCalls := 0
+	gotSame, missingMeta, err := steps(t.Context(), dbPath, since, now, func(c call) bool {
+		acceptCalls++
+		return c.ID == "resp-cache-0001"
+	})
+	if err != nil || missingMeta != 0 || len(gotSame) != 1 || acceptCalls != 1 {
+		t.Fatalf("cached accept scan unexpected result: got=%+v missing=%d acceptCalls=%d err=%v", gotSame, missingMeta, acceptCalls, err)
+	}
+	if stepSnapshotCopies.Load() != afterFirst {
+		t.Fatalf("expected 0 snapshot copies on second cache hit, got %d", stepSnapshotCopies.Load()-afterFirst)
+	}
+
+	// Modify DB (appends frames to -wal, changing fingerprint) -> must invalidate cache and re-copy.
+	insertStepRow(t, db, "resp-cache-0002", "gemini-4-carbon-d", now.Add(-10*time.Minute), tokens{Input: 2000, Output: 400}, true)
+	gotUpdated, missingMeta, err := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
+	if err != nil || missingMeta != 0 || len(gotUpdated) != 2 {
+		t.Fatalf("post-write scan unexpected result: got=%+v missing=%d err=%v", gotUpdated, missingMeta, err)
+	}
+	afterUpdate := stepSnapshotCopies.Load()
+	if afterUpdate-afterFirst != 1 {
+		t.Fatalf("expected 1 snapshot copy after DB modification, got %d", afterUpdate-afterFirst)
+	}
+
+	// Subsequent unchanged scan hits cache again.
+	gotUpdatedCached, missingMeta, err := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
+	if err != nil || missingMeta != 0 || len(gotUpdatedCached) != 2 {
+		t.Fatalf("post-update cached scan unexpected result: got=%+v missing=%d err=%v", gotUpdatedCached, missingMeta, err)
+	}
+	if stepSnapshotCopies.Load() != afterUpdate {
+		t.Fatalf("expected 0 snapshot copies after cache refresh, got %d", stepSnapshotCopies.Load()-afterUpdate)
+	}
+}
+
+func TestRemoveStepTempDirRetry(t *testing.T) {
+	t.Run("recovers_after_transient_errors", func(t *testing.T) {
+		var attempts int
+		var sleeps []time.Duration
+		transientErr := errors.New("sharing violation")
+		err := removeDirWithRetry("dummy-dir", func(string) error {
+			attempts++
+			if attempts < 3 {
+				return transientErr
+			}
+			return nil
+		}, func(d time.Duration) {
+			sleeps = append(sleeps, d)
+		}, 5)
+		if err != nil {
+			t.Fatalf("expected retry recovery, got err=%v", err)
+		}
+		if attempts != 3 {
+			t.Fatalf("expected 3 attempts, got %d", attempts)
+		}
+		if len(sleeps) != 2 || sleeps[0] != 20*time.Millisecond || sleeps[1] != 40*time.Millisecond {
+			t.Fatalf("unexpected backoff sleeps: %v", sleeps)
+		}
+	})
+
+	t.Run("treats_not_exist_as_success", func(t *testing.T) {
+		var attempts int
+		err := removeDirWithRetry("missing-dir", func(string) error {
+			attempts++
+			return os.ErrNotExist
+		}, func(time.Duration) {
+			t.Fatal("should not sleep on ErrNotExist")
+		}, 5)
+		if err != nil || attempts != 1 {
+			t.Fatalf("expected immediate success on ErrNotExist, attempts=%d err=%v", attempts, err)
+		}
+	})
+
+	t.Run("stops_after_max_attempts", func(t *testing.T) {
+		var attempts int
+		permErr := errors.New("access denied")
+		err := removeDirWithRetry("locked-dir", func(string) error {
+			attempts++
+			return permErr
+		}, func(time.Duration) {}, 4)
+		if !errors.Is(err, permErr) {
+			t.Fatalf("expected permErr, got %v", err)
+		}
+		if attempts != 4 {
+			t.Fatalf("expected 4 attempts, got %d", attempts)
+		}
+	})
+}
+
+func TestCleanupStaleStepTempDirs(t *testing.T) {
+	now := time.Now()
+	baseDir := t.TempDir()
+
+	expiredDir := filepath.Join(baseDir, stepTempDirPrefix+"expired")
+	freshDir := filepath.Join(baseDir, stepTempDirPrefix+"fresh")
+	unrelatedDir := filepath.Join(baseDir, "other-prefix-expired")
+	symlinkTarget := t.TempDir()
+	symlinkDir := filepath.Join(baseDir, stepTempDirPrefix+"symlink")
+
+	for _, d := range []string{expiredDir, freshDir, unrelatedDir} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "conv.db"), []byte("tmp"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := now.Add(-2 * time.Hour)
+	if err := os.Chtimes(expiredDir, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(unrelatedDir, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	symlinkCreated := os.Symlink(symlinkTarget, symlinkDir) == nil
+
+	removed := cleanupStaleStepTempDirs(baseDir, now, stepTempDirMaxAge)
+	if removed != 1 {
+		t.Fatalf("expected 1 stale dir removed, got %d", removed)
+	}
+	if _, err := os.Lstat(expiredDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected expired temp dir to be removed, stat err=%v", err)
+	}
+	if _, err := os.Lstat(freshDir); err != nil {
+		t.Fatalf("expected fresh temp dir to remain, stat err=%v", err)
+	}
+	if _, err := os.Lstat(unrelatedDir); err != nil {
+		t.Fatalf("expected unrelated dir to remain, stat err=%v", err)
+	}
+	if symlinkCreated {
+		if _, err := os.Lstat(symlinkDir); err != nil {
+			t.Fatalf("expected symlinked dir not to be deleted, stat err=%v", err)
+		}
+		if _, err := os.Lstat(symlinkTarget); err != nil {
+			t.Fatalf("expected symlink target to remain intact, stat err=%v", err)
+		}
+	}
+}
+
+func TestStepsTransientGenMetadataMissingRecoversOnRetry(t *testing.T) {
+	t.Run("recovers_without_marking_partial", func(t *testing.T) {
+		globalStepDBCache.clear()
+		now := time.Now().Truncate(time.Second)
+		dirs, member, _ := joinedPanel(t, now)
+		base := now.Truncate(5 * time.Minute).Add(-15 * time.Minute)
+		cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+
+		writeLog(t, cli, account, "resp-transient-ok-0001", "resp-transient-meta-0002")
+		writeStep(t, cli, "conv-transient", "resp-transient-ok-0001", "gemini-4-neon-d", base, tokens{Input: 1000, Output: 200})
+
+		// Seed panel.Report pools via an initial clean syncRun.
+		if status := dirs.syncRun(false); status.State != "sent" {
+			t.Fatalf("expected initial sent state, got %+v", status)
+		}
+		panel := dirs.panelStatus()
+		_ = os.Remove(filepath.Join(dirs.data, personalFile))
+		_ = os.Remove(filepath.Join(dirs.data, personalViewFile))
+
+		dbPath := filepath.Join(cli, "conversations", "conv-transient.db")
+		db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		insertStepRow(t, db, "resp-transient-meta-0002", "gemini-4-carbon-d", base.Add(time.Minute), tokens{Input: 1500, Output: 300}, false)
+
+		// Concurrently write the missing gen_metadata row (idx = 1 + 100 = 101) after attempt 0
+		// so attempt 1 recovers cleanly without triggering gen-metadata-missing or Partial.
+		done := make(chan error, 1)
+		go func() {
+			time.Sleep(35 * time.Millisecond)
+			_, execErr := db.Exec("INSERT INTO gen_metadata(idx,data) VALUES(?,?)", 101, field(1, field(19, []byte("gemini-4-carbon-d"))))
+			done <- execErr
+		}()
+
+		live := dirs.scanPersonalReadOnly(t.Context(), member, account, panel.Report, nil, now.UnixMilli())
+		if execErr := <-done; execErr != nil {
+			t.Fatalf("failed inserting delayed gen_metadata: %v", execErr)
+		}
+		if len(live) != 1 || live[0].Partial {
+			t.Fatalf("expected Partial=false after transient gen_metadata recovery, got %+v", live)
+		}
+		if len(live[0].Buckets) != 2 {
+			t.Fatalf("expected both calls in buckets after retry recovery, got %+v", live[0].Buckets)
+		}
+
+		status := dirs.syncRun(false)
+		if status.State != "sent" {
+			t.Fatalf("expected sent state, got %+v", status)
+		}
+		if len(status.Skipped) != 0 {
+			t.Fatalf("expected no skips after transient gen_metadata recovery, got %v", status.Skipped)
+		}
+	})
+
+	t.Run("does_not_double_count_skips_across_retries", func(t *testing.T) {
+		globalStepDBCache.clear()
+		now := time.Now().Truncate(time.Second)
+		since := now.Add(-time.Hour)
+		dirs := testPaths(t)
+		cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+
+		writeLog(t, cli, account, "resp-transient-ok-0001", "resp-transient-meta-0002")
+		writeStep(t, cli, "conv-transient-skips", "resp-transient-ok-0001", "gemini-4-neon-d", now.Add(-15*time.Minute), tokens{Input: 1000, Output: 200})
+
+		dbPath := filepath.Join(cli, "conversations", "conv-transient-skips.db")
+		db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		insertStepRow(t, db, "resp-transient-meta-0002", "gemini-4-carbon-d", now.Add(-14*time.Minute), tokens{Input: 1500, Output: 300}, false)
+		insertStepRow(t, db, "resp-unverified-0003", "gemini-4-helium-d", now.Add(-13*time.Minute), tokens{Input: 800, Output: 100}, true)
+
+		done := make(chan error, 1)
+		go func() {
+			time.Sleep(35 * time.Millisecond)
+			_, execErr := db.Exec("INSERT INTO gen_metadata(idx,data) VALUES(?,?)", 101, field(1, field(19, []byte("gemini-4-carbon-d"))))
+			done <- execErr
+		}()
+
+		calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+		if execErr := <-done; execErr != nil {
+			t.Fatalf("failed inserting delayed gen_metadata: %v", execErr)
+		}
+		if skips["gen-metadata-missing"] != 0 {
+			t.Fatalf("expected transient gen_metadata missing to recover on retry, got skips=%v", skips)
+		}
+		if skips["unverified-conversation"] != 1 {
+			t.Fatalf("expected unverified-conversation skip counted once (not multiplied by retries), got skips=%v", skips)
+		}
+		if len(calls) != 2 || calls["resp-transient-meta-0002"].Model != "gemini-4-carbon" {
+			t.Fatalf("expected both calls recovered after retry, got %+v", calls)
+		}
+	})
+}
+
