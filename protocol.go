@@ -420,16 +420,19 @@ type memberUse struct {
 	QuotaLimitPct     float64       `json:"quotaLimitPct,omitempty"`
 	QuotaLimitUsedPct *float64      `json:"quotaLimitUsedPct,omitempty"`
 	OverQuotaLimit    bool          `json:"overQuotaLimit,omitempty"`
+	DeviceCount       int           `json:"deviceCount,omitempty"`
 	amount
 }
 
 type memberRow struct {
-	Name          string      `json:"name"`
-	You           bool        `json:"you,omitempty"`
-	ViewOnly      bool        `json:"viewOnly,omitempty"`
-	QuotaLimitX   float64     `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct float64     `json:"quotaLimitPct,omitempty"`
-	Usage         []memberUse `json:"usage"`
+	Name                string      `json:"name"`
+	You                 bool        `json:"you,omitempty"`
+	ViewOnly            bool        `json:"viewOnly,omitempty"`
+	QuotaLimitX         float64     `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct       float64     `json:"quotaLimitPct,omitempty"`
+	DeviceCount         int         `json:"deviceCount,omitempty"`
+	EffectiveUsageSince int64       `json:"effectiveUsageSince,omitempty"`
+	Usage               []memberUse `json:"usage"`
 }
 
 type familyReport struct {
@@ -498,6 +501,13 @@ func (grant permit) usageFrom() int64 {
 func strict(data []byte, target any) bool {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
+	return decoder.Decode(target) == nil && decoder.Decode(new(any)) == io.EOF
+}
+
+// decodeResponse decodes server HTTP JSON responses forward-compatibly by
+// ignoring unknown future fields while still enforcing a single JSON value.
+func decodeResponse(data []byte, target any) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	return decoder.Decode(target) == nil && decoder.Decode(new(any)) == io.EOF
 }
 
@@ -747,7 +757,7 @@ func (member membership) request(ctx context.Context, path, token string, report
 			limit = 1 << 20
 		}
 		body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
-		if err == nil && int64(len(body)) <= limit && strict(body, result) {
+		if err == nil && int64(len(body)) <= limit && decodeResponse(body, result) {
 			return nil
 		}
 	}
@@ -875,7 +885,7 @@ func (member membership) policy(ctx context.Context, client, version, state stri
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 8192))
 	var policy clientPolicy
-	if err != nil || !strict(body, &policy) || policy.IntervalSeconds < 60 || policy.IntervalSeconds > 3600 {
+	if err != nil || !decodeResponse(body, &policy) || policy.IntervalSeconds < 60 || policy.IntervalSeconds > 3600 {
 		return clientPolicy{}, offline
 	}
 	return policy, nil

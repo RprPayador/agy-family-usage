@@ -91,40 +91,93 @@ func TestStepsSQLiteResourceBudgets(t *testing.T) {
 		}
 	})
 
-	t.Run("steps_row_limit_enforced", func(t *testing.T) {
+	t.Run("steps_row_limit_retains_newest_and_reports_skip", func(t *testing.T) {
 		orig := maxConversationStepsRows
 		maxConversationStepsRows = 3
 		t.Cleanup(func() { maxConversationStepsRows = orig })
 
-		dbPath := filepath.Join(t.TempDir(), "conversations", "many-rows.db")
+		dirs := testPaths(t)
+		cliDir := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+		dbPath := filepath.Join(cliDir, "conversations", "many-rows.db")
+		var ids []string
 		for i := range 8 {
-			writeStepWithPadding(t, dbPath, fmt.Sprintf("resp-row-%06d", i), "gemini-4-neon", 0, callAt.Add(time.Duration(i)*time.Second), tokens{Input: 1000, Output: 200})
+			id := fmt.Sprintf("resp-row-%06d", i)
+			ids = append(ids, id)
+			writeStepWithPadding(t, dbPath, id, "gemini-4-neon", 0, callAt.Add(time.Duration(i)*time.Second), tokens{Input: 1000, Output: 200})
 		}
-		got, _, err := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		writeLog(t, cliDir, account, ids...)
+
+		calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+		if len(calls) != 3 {
+			t.Fatalf("steps row limit returned %d calls, want 3", len(calls))
 		}
-		if len(got) != 3 {
-			t.Fatalf("steps row limit returned %d calls, want 3", len(got))
+		for _, wantID := range []string{"resp-row-000005", "resp-row-000006", "resp-row-000007"} {
+			if _, ok := calls[wantID]; !ok {
+				t.Fatalf("expected newest call %s to be retained under steps row limit, got %+v", wantID, calls)
+			}
+		}
+		if skips["steps-row-limit"] != 1 {
+			t.Fatalf("expected skips[steps-row-limit]=1, got %+v", skips)
+		}
+		// Second scan hits globalStepDBCache and must still report steps-row-limit.
+		_, skipsCached := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+		if skipsCached["steps-row-limit"] != 1 {
+			t.Fatalf("expected cached scan to retain skips[steps-row-limit]=1, got %+v", skipsCached)
 		}
 	})
 
-	t.Run("gen_metadata_cumulative_byte_budget_enforced", func(t *testing.T) {
+	t.Run("gen_metadata_cumulative_byte_budget_retains_newest_and_reports_skip", func(t *testing.T) {
 		orig := maxGenMetadataTotalBytes
 		maxGenMetadataTotalBytes = 4096
 		t.Cleanup(func() { maxGenMetadataTotalBytes = orig })
 
-		dbPath := filepath.Join(t.TempDir(), "conversations", "gen-budget.db")
+		dirs := testPaths(t)
+		cliDir := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+		dbPath := filepath.Join(cliDir, "conversations", "gen-budget.db")
 		// Each gen_metadata blob is ~1800 bytes, so at most 2 fit inside 4096 bytes.
+		var ids []string
 		for i := range 5 {
-			writeStepWithPadding(t, dbPath, fmt.Sprintf("resp-gen-%06d", i), "gemini-4-neon", 1800, callAt.Add(time.Duration(i)*time.Second), tokens{Input: 1000, Output: 200})
+			id := fmt.Sprintf("resp-gen-%06d", i)
+			ids = append(ids, id)
+			writeStepWithPadding(t, dbPath, id, "gemini-4-neon", 1800, callAt.Add(time.Duration(i)*time.Second), tokens{Input: 1000, Output: 200})
 		}
-		got, _, err := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		writeLog(t, cliDir, account, ids...)
+
+		calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+		if len(calls) != 2 {
+			t.Fatalf("gen_metadata byte budget returned %d calls, want 2", len(calls))
 		}
-		if len(got) != 2 {
-			t.Fatalf("gen_metadata byte budget returned %d calls, want 2", len(got))
+		for _, wantID := range []string{"resp-gen-000003", "resp-gen-000004"} {
+			if _, ok := calls[wantID]; !ok {
+				t.Fatalf("expected newest call %s to be retained under gen_metadata budget, got %+v", wantID, calls)
+			}
+		}
+		if skips["gen-metadata-budget"] != 1 {
+			t.Fatalf("expected skips[gen-metadata-budget]=1, got %+v", skips)
+		}
+		// Second scan hits globalStepDBCache and must still report gen-metadata-budget.
+		_, skipsCached := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+		if skipsCached["gen-metadata-budget"] != 1 {
+			t.Fatalf("expected cached scan to retain skips[gen-metadata-budget]=1, got %+v", skipsCached)
+		}
+	})
+
+	t.Run("per_db_timeout_reports_skip", func(t *testing.T) {
+		orig := maxConversationDBTimeout
+		maxConversationDBTimeout = time.Nanosecond
+		t.Cleanup(func() { maxConversationDBTimeout = orig })
+
+		dirs := testPaths(t)
+		cliDir := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+		writeStep(t, cliDir, "timeout-db", "resp-dbtimeout-01", "gemini-4-neon", callAt, tokens{Input: 1000, Output: 500})
+		writeLog(t, cliDir, account, "resp-dbtimeout-01")
+
+		calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+		if len(calls) != 0 {
+			t.Fatalf("expected timed-out DB scan to return 0 calls, got %+v", calls)
+		}
+		if skips["db-timeout"] != 1 {
+			t.Fatalf("expected skips[db-timeout]=1, got %+v", skips)
 		}
 	})
 

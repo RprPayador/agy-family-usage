@@ -49,13 +49,13 @@ type call struct {
 }
 
 const (
-	maxDesktopLogBytes   = 64 << 20
-	maxDesktopLogEntries = 100000
-	desktopLogSkew       = 2 * time.Minute
-	desktopProofMaxAge   = 14 * 24 * time.Hour
-	maxDesktopProofs     = 20000
-	verifiedCallMaxAge   = 14 * 24 * time.Hour
-	maxVerifiedCalls     = 100000
+	maxDesktopLogBytes        = 64 << 20
+	maxDesktopLogEntries      = 100000
+	desktopLogSkew            = 2 * time.Minute
+	desktopProofMaxAge        = 14 * 24 * time.Hour
+	maxDesktopProofs          = 20000
+	verifiedCallMaxAge        = 14 * 24 * time.Hour
+	maxVerifiedCalls          = 100000
 	maxGenMetadataRow         = 33554432
 	stepsMaxAttempts          = 3
 	maxStepDBCacheEntries     = 512
@@ -452,10 +452,18 @@ type cachedStepRecord struct {
 	missingMeta bool
 }
 
+type stepReadDiag struct {
+	missingMeta        int
+	stepsTruncated     bool
+	genBudgetTruncated bool
+}
+
 type stepDBCacheEntry struct {
-	fp       stepDBFingerprint
-	records  []cachedStepRecord
-	lastUsed time.Time
+	fp                 stepDBFingerprint
+	records            []cachedStepRecord
+	stepsTruncated     bool
+	genBudgetTruncated bool
+	lastUsed           time.Time
 }
 
 type stepDBCache struct {
@@ -478,22 +486,25 @@ func stepCacheKey(path string) string {
 	return clean
 }
 
-func (c *stepDBCache) get(key string, fp stepDBFingerprint) ([]cachedStepRecord, bool) {
+func (c *stepDBCache) get(key string, fp stepDBFingerprint) ([]cachedStepRecord, stepReadDiag, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
-		return nil, false
+		return nil, stepReadDiag{}, false
 	}
 	entry, ok := c.entries[key]
 	if !ok || entry.fp != fp {
-		return nil, false
+		return nil, stepReadDiag{}, false
 	}
 	entry.lastUsed = time.Now()
 	c.entries[key] = entry
-	return entry.records, true
+	return entry.records, stepReadDiag{
+		stepsTruncated:     entry.stepsTruncated,
+		genBudgetTruncated: entry.genBudgetTruncated,
+	}, true
 }
 
-func (c *stepDBCache) put(key string, fp stepDBFingerprint, records []cachedStepRecord) {
+func (c *stepDBCache) put(key string, fp stepDBFingerprint, records []cachedStepRecord, diag stepReadDiag) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
@@ -501,9 +512,11 @@ func (c *stepDBCache) put(key string, fp stepDBFingerprint, records []cachedStep
 	}
 	now := time.Now()
 	c.entries[key] = stepDBCacheEntry{
-		fp:       fp,
-		records:  records,
-		lastUsed: now,
+		fp:                 fp,
+		records:            records,
+		stepsTruncated:     diag.stepsTruncated,
+		genBudgetTruncated: diag.genBudgetTruncated,
+		lastUsed:           now,
 	}
 	if len(c.entries) <= maxStepDBCacheEntries {
 		return
@@ -677,24 +690,24 @@ func copyStepFile(src, dst string, remaining *int64, optional bool) (retryable b
 	return false, nil
 }
 
-func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, stepDBFingerprint, bool, bool, error) {
+func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, stepDBFingerprint, stepReadDiag, bool, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, stepDBFingerprint{}, false, false, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
 	}
 	maybeCleanupStaleStepTempDirs(time.Now())
 
 	beforeFP, _, err := statStepDB(path)
 	if err != nil {
 		retryable := !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errStepDBNotRegular)
-		return nil, stepDBFingerprint{}, false, retryable, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
 	}
 	if beforeFP.db.size > maxConversationDBBytes {
-		return nil, stepDBFingerprint{}, false, false, errStepDBTooLarge
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, errStepDBTooLarge
 	}
 
 	tmpDir, err := os.MkdirTemp("", stepTempDirPrefix)
 	if err != nil {
-		return nil, stepDBFingerprint{}, false, false, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
 	}
 	defer func() {
 		_ = removeStepTempDir(tmpDir)
@@ -704,18 +717,18 @@ func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, 
 	remaining := maxConversationDBBytes
 	snapDB := filepath.Join(tmpDir, "conv.db")
 	if retryable, err := copyStepFile(path, snapDB, &remaining, false); err != nil {
-		return nil, stepDBFingerprint{}, false, retryable, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
 	}
 	for _, suffix := range []string{"-wal", "-shm"} {
 		if err := ctx.Err(); err != nil {
-			return nil, stepDBFingerprint{}, false, false, err
+			return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
 		}
 		if retryable, err := copyStepFile(path+suffix, snapDB+suffix, &remaining, true); err != nil {
-			return nil, stepDBFingerprint{}, false, retryable, err
+			return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, stepDBFingerprint{}, false, false, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
 	}
 
 	afterFP, _, afterErr := statStepDB(path)
@@ -735,23 +748,27 @@ func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, 
 	}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
-		return nil, stepDBFingerprint{}, false, true, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, true, err
 	}
 	defer db.Close()
 
 	tx, err := db.BeginTx(dbCtx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, stepDBFingerprint{}, false, dbCtx.Err() == nil, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, dbCtx.Err() == nil, err
 	}
 	defer tx.Rollback()
 
+	var diag stepReadDiag
 	rowLimit := maxConversationStepsRows
 	if rowLimit <= 0 {
-		return nil, afterFP, consistent, false, nil
+		diag.stepsTruncated = true
+		return nil, afterFP, diag, consistent, false, nil
 	}
-	rows, err := tx.QueryContext(dbCtx, "SELECT metadata FROM steps WHERE length(metadata) BETWEEN 1 AND 1048576 ORDER BY idx LIMIT ?", rowLimit)
+	// Query newest rows first (DESC) with rowLimit+1 so we preserve the latest
+	// calls and detect truncation explicitly when the table exceeds rowLimit.
+	rows, err := tx.QueryContext(dbCtx, "SELECT metadata FROM steps WHERE length(metadata) BETWEEN 1 AND 1048576 ORDER BY idx DESC LIMIT ?", rowLimit+1)
 	if err != nil {
-		return nil, stepDBFingerprint{}, false, dbCtx.Err() == nil, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, dbCtx.Err() == nil, err
 	}
 	defer rows.Close()
 
@@ -762,43 +779,65 @@ func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, 
 	final := map[string]record{}
 	scannedRows := 0
 	for rows.Next() {
-		if scannedRows >= rowLimit || dbCtx.Err() != nil {
+		if dbCtx.Err() != nil {
+			return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, dbCtx.Err()
+		}
+		if scannedRows >= rowLimit {
+			diag.stepsTruncated = true
 			break
 		}
 		scannedRows++
 		var raw []byte
 		if err := rows.Scan(&raw); err != nil {
-			return nil, stepDBFingerprint{}, false, dbCtx.Err() == nil, err
+			return nil, stepDBFingerprint{}, stepReadDiag{}, false, dbCtx.Err() == nil, err
 		}
 		row, gen, ok := step(raw)
 		if !ok {
 			continue
 		}
+		// Because we iterate newest-to-oldest, the first seen row for a given
+		// response ID holds the final tokens/End/gen, while earlier rows only
+		// move Began backwards to the earliest step timestamp.
 		if prior, exists := final[row.ID]; exists {
-			row.Began = prior.row.Began
+			if row.Began.Before(prior.row.Began) {
+				prior.row.Began = row.Began
+				final[row.ID] = prior
+			}
+			continue
 		}
 		final[row.ID] = record{row, gen}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, stepDBFingerprint{}, false, dbCtx.Err() == nil, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, dbCtx.Err() == nil, err
+	}
+	if dbCtx.Err() != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, dbCtx.Err()
 	}
 
 	ordered := make([]record, 0, len(final))
 	for _, last := range final {
 		ordered = append(ordered, last)
 	}
+	// Process newest generations first so hitting the gen_metadata byte budget
+	// retains the most recent calls rather than dropping them.
 	slices.SortFunc(ordered, func(a, b record) int {
-		if c := cmp.Compare(a.gen, b.gen); c != 0 {
+		if c := cmp.Compare(b.gen, a.gen); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.row.ID, b.row.ID)
+		if !a.row.At.Equal(b.row.At) {
+			if b.row.At.Before(a.row.At) {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(b.row.ID, a.row.ID)
 	})
 
 	records := make([]cachedStepRecord, 0, len(ordered))
 	var genBytes int64
 	for _, last := range ordered {
 		if dbCtx.Err() != nil {
-			return nil, stepDBFingerprint{}, false, false, dbCtx.Err()
+			return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, dbCtx.Err()
 		}
 		row := last.row
 		if last.gen < 0 || row.At.Before(row.Began) || row.End.Before(row.At) {
@@ -806,22 +845,25 @@ func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, 
 		}
 		remaining := maxGenMetadataTotalBytes - genBytes
 		if remaining <= 0 {
+			diag.genBudgetTruncated = true
 			break
 		}
 		rowCap := min(int64(maxGenMetadataRow), remaining)
 		var raw []byte
 		if err := tx.QueryRowContext(dbCtx, "SELECT data FROM gen_metadata WHERE idx = ? AND length(data) <= ?", last.gen, rowCap).Scan(&raw); err != nil {
 			if dbCtx.Err() != nil {
-				return nil, stepDBFingerprint{}, false, false, dbCtx.Err()
+				return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, dbCtx.Err()
 			}
-			// Only report missing metadata when not constrained by the cumulative byte budget.
-			if rowCap == int64(maxGenMetadataRow) {
+			if rowCap < int64(maxGenMetadataRow) {
+				diag.genBudgetTruncated = true
+			} else {
 				records = append(records, cachedStepRecord{row: row, missingMeta: true})
 			}
 			continue
 		}
 		genBytes += int64(len(raw))
 		if genBytes > maxGenMetadataTotalBytes {
+			diag.genBudgetTruncated = true
 			break
 		}
 		records = append(records, cachedStepRecord{
@@ -829,7 +871,7 @@ func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, 
 			model: servedModel(raw),
 		})
 	}
-	return records, afterFP, consistent, false, nil
+	return records, afterFP, diag, consistent, false, nil
 }
 
 func filterStepRecords(records []cachedStepRecord, since, now time.Time, accept func(call) bool) ([]call, int) {
@@ -853,12 +895,17 @@ func filterStepRecords(records []cachedStepRecord, since, now time.Time, accept 
 }
 
 func steps(ctx context.Context, path string, since, now time.Time, accept func(call) bool) ([]call, int, error) {
+	calls, diag, err := stepsWithDiag(ctx, path, since, now, accept)
+	return calls, diag.missingMeta, err
+}
+
+func stepsWithDiag(ctx context.Context, path string, since, now time.Time, accept func(call) bool) ([]call, stepReadDiag, error) {
 	fp, latestMod, err := statStepDB(path)
 	if err != nil {
-		return nil, 0, err
+		return nil, stepReadDiag{}, err
 	}
 	if latestMod.Before(since) {
-		return nil, 0, nil
+		return nil, stepReadDiag{}, nil
 	}
 
 	type acceptKey struct {
@@ -877,10 +924,11 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 	}
 
 	cacheKey := stepCacheKey(path)
-	if cached, ok := globalStepDBCache.get(cacheKey, fp); ok {
+	if cached, cachedDiag, ok := globalStepDBCache.get(cacheKey, fp); ok {
 		calls, missingMeta := filterStepRecords(cached, since, now, checkAccept)
 		if missingMeta == 0 {
-			return calls, 0, nil
+			cachedDiag.missingMeta = 0
+			return calls, cachedDiag, nil
 		}
 	}
 
@@ -892,16 +940,16 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return nil, 0, ctx.Err()
+				return nil, stepReadDiag{}, ctx.Err()
 			case <-timer.C:
 			}
 			backoff *= 3
 		}
-		records, snapFP, consistent, retryable, err := readStepRecordsOnce(ctx, path)
+		records, snapFP, diag, consistent, retryable, err := readStepRecordsOnce(ctx, path)
 		if err != nil {
 			lastErr = err
 			if !retryable || ctx.Err() != nil {
-				return nil, 0, lastErr
+				return nil, stepReadDiag{}, lastErr
 			}
 			continue
 		}
@@ -909,15 +957,16 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 			continue
 		}
 		calls, missingMeta := filterStepRecords(records, since, now, checkAccept)
+		diag.missingMeta = missingMeta
 		if missingMeta > 0 && attempt < stepsMaxAttempts-1 && ctx.Err() == nil {
 			continue
 		}
 		if consistent && missingMeta == 0 {
-			globalStepDBCache.put(cacheKey, snapFP, records)
+			globalStepDBCache.put(cacheKey, snapFP, records, diag)
 		}
-		return calls, missingMeta, nil
+		return calls, diag, nil
 	}
-	return nil, 0, lastErr
+	return nil, stepReadDiag{}, lastErr
 }
 
 type desktopProof struct {
@@ -1559,16 +1608,26 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 				skips["unverified-conversation"]++
 				return false
 			}
-			rows, missingMeta, err := steps(ctx, filepath.Join(folder, file.Name()), since, now, accept)
+			rows, diag, err := stepsWithDiag(ctx, filepath.Join(folder, file.Name()), since, now, accept)
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, skips
 				}
-				skips["db-read-error"]++
+				if errors.Is(err, context.DeadlineExceeded) {
+					skips["db-timeout"]++
+				} else {
+					skips["db-read-error"]++
+				}
 				continue
 			}
-			if missingMeta > 0 {
-				skips["gen-metadata-missing"] += missingMeta
+			if diag.missingMeta > 0 {
+				skips["gen-metadata-missing"] += diag.missingMeta
+			}
+			if diag.stepsTruncated {
+				skips["steps-row-limit"]++
+			}
+			if diag.genBudgetTruncated {
+				skips["gen-metadata-budget"]++
 			}
 			for _, row := range rows {
 				if isDesktop {
