@@ -3,10 +3,14 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -15,6 +19,7 @@ var familyPanel string
 
 const panelURI = "ui://agy-usage/family.html"
 const panelMIME = "text/html;profile=mcp-app"
+const panelTokenPlaceholder = "__AGY_PANEL_TOKEN__"
 
 type commandReport struct {
 	Local       reportStatus  `json:"local"`
@@ -217,11 +222,12 @@ func overlayLocalQuota(report *familyReport, localPools []localQuotaReading, mem
 }
 
 type panelAction struct {
-	Op      string `json:"op"`
-	Invite  string `json:"invite"`
-	Scope   scope  `json:"scope"`
-	Consent bool   `json:"consent"`
-	History bool   `json:"history"`
+	Op         string `json:"op"`
+	Invite     string `json:"invite"`
+	Scope      scope  `json:"scope"`
+	Consent    bool   `json:"consent"`
+	History    *bool  `json:"history,omitempty"`
+	PanelToken string `json:"panelToken,omitempty"`
 }
 
 func (dirs paths) panelAction(input panelAction) panelResult {
@@ -241,7 +247,11 @@ func (dirs paths) panelAction(input panelAction) panelResult {
 		if selection == (scope{}) {
 			selection = scope{CLI: true, Desktop: true}
 		}
-		status, err := dirs.join(input.Invite, selection)
+		history := true
+		if input.History != nil {
+			history = *input.History
+		}
+		status, err := dirs.joinHistory(input.Invite, selection, history)
 		if err != nil {
 			status.State = err.Error()
 			return localResult(status)
@@ -274,7 +284,24 @@ type rpcResponse struct {
 	Error   *rpcError       `json:"error,omitempty"`
 }
 
+type panelSession struct {
+	dirs       paths
+	panelToken string
+}
+
+func newPanelSession(dirs paths) *panelSession {
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		panic(err)
+	}
+	return &panelSession{
+		dirs:       dirs,
+		panelToken: hex.EncodeToString(buf[:]),
+	}
+}
+
 func servePanel(dirs paths, input io.Reader, output io.Writer) {
+	session := newPanelSession(dirs)
 	lines := bufio.NewScanner(input)
 	lines.Buffer(make([]byte, 4096), 256<<10)
 	send := json.NewEncoder(output)
@@ -290,7 +317,7 @@ func servePanel(dirs paths, input io.Reader, output io.Writer) {
 			continue
 		} else {
 			response.ID = request.ID
-			response.Result, response.Error = dirs.handlePanelRPC(request)
+			response.Result, response.Error = session.handlePanelRPC(request)
 		}
 		if send.Encode(response) != nil {
 			return
@@ -317,16 +344,29 @@ func panelTools() []map[string]any {
 	local := map[string]any{
 		"name": "family_panel_action", "description": "在家庭组用量页面查看或管理本机授权。",
 		"inputSchema": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"op"}, "properties": map[string]any{
-			"op":    map[string]any{"type": "string", "enum": []string{"status", "sync", "join", "leave"}},
-			"scope": map[string]string{"type": "object"}, "invite": map[string]string{"type": "string"},
-			"consent": map[string]string{"type": "boolean"}, "history": map[string]string{"type": "boolean"},
+			"op":         map[string]any{"type": "string", "enum": []string{"status", "sync", "join", "leave"}},
+			"scope":      map[string]string{"type": "object"},
+			"invite":     map[string]string{"type": "string"},
+			"consent":    map[string]string{"type": "boolean"},
+			"history":    map[string]string{"type": "boolean"},
+			"panelToken": map[string]string{"type": "string"},
 		}},
+		"annotations": map[string]bool{
+			"readOnlyHint":    false,
+			"destructiveHint": true,
+			"idempotentHint":  false,
+			"openWorldHint":   true,
+		},
 		"_meta": map[string]any{"ui": map[string]any{"visibility": []string{"app"}}},
 	}
 	return []map[string]any{entry, local}
 }
 
-func (dirs paths) handlePanelRPC(request rpcRequest) (any, *rpcError) {
+func (s *panelSession) validPanelToken(candidate string) bool {
+	return len(s.panelToken) > 0 && subtle.ConstantTimeCompare([]byte(candidate), []byte(s.panelToken)) == 1
+}
+
+func (s *panelSession) handlePanelRPC(request rpcRequest) (any, *rpcError) {
 	bad := &rpcError{Code: -32602, Message: "Invalid parameters"}
 	switch request.Method {
 	case "initialize":
@@ -360,7 +400,7 @@ func (dirs paths) handlePanelRPC(request rpcRequest) (any, *rpcError) {
 		}
 		content := panelResource()
 		delete(content, "name")
-		content["text"] = familyPanel
+		content["text"] = strings.Replace(familyPanel, panelTokenPlaceholder, s.panelToken, 1)
 		return map[string]any{"contents": []any{content}}, nil
 	case "tools/call":
 		var args struct {
@@ -378,7 +418,14 @@ func (dirs paths) handlePanelRPC(request rpcRequest) (any, *rpcError) {
 		if args.Name != "family_panel_action" || !strict(args.Arguments, &action) {
 			return nil, bad
 		}
-		return map[string]any{"content": content, "structuredContent": dirs.panelAction(action)}, nil
+		switch action.Op {
+		case "status", "":
+		default:
+			if !s.validPanelToken(action.PanelToken) {
+				return nil, &rpcError{Code: -32001, Message: "Unauthorized panel action"}
+			}
+		}
+		return map[string]any{"content": content, "structuredContent": s.dirs.panelAction(action)}, nil
 	default:
 		return nil, &rpcError{Code: -32601, Message: "Method not found"}
 	}

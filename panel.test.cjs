@@ -40,7 +40,8 @@ function sample() {
   return {local, report, personal};
 }
 
-async function openPanel(context, engine, initial) {
+async function openPanel(context, engine, initial, options = {}) {
+  const { useMessagePort = true, panelToken = "" } = options;
   const browser = await (engine === "webkit" ? webkit : chromium).launch({headless:true});
   context.after(() => browser.close());
   const page = await browser.newPage({viewport:{width:1080, height:920}, colorScheme:"light", timezoneId:"Asia/Shanghai", offline:true});
@@ -50,20 +51,38 @@ async function openPanel(context, engine, initial) {
   page.on("request", request => errors.push(request.url()));
   context.after(() => assert.deepEqual(errors, []));
   await page.setContent(`<style>*{border:0;margin:0}iframe{width:100%;display:block}</style><iframe sandbox="allow-scripts"></iframe>`);
-  await page.evaluate(({html, initial}) => {
+  let html = await fs.readFile(path.join(__dirname, "panel.html"), "utf8");
+  if (panelToken) html = html.replace("__AGY_PANEL_TOKEN__", panelToken);
+  await page.evaluate(({html, initial, useMessagePort}) => {
     window.data = initial;
     window.actions = [];
+    window.wildcardMessages = [];
     const panel = document.querySelector("iframe");
-    addEventListener("message", event => {
-      const {method, params, id} = event.data;
+    let channel = null;
+    const handleMessage = (msg, reply) => {
+      const {method, params, id} = msg;
       if (method === "ui/notifications/size-changed") panel.height = params.height;
       if (method === "tools/call") actions.push(params);
       if (id == null) return;
-      const result = method === "ui/initialize" ? {} : {structuredContent:window.data};
-      panel.contentWindow.postMessage({jsonrpc:"2.0", id, result}, "*");
+      if (method === "ui/initialize") {
+        if (useMessagePort) {
+          channel = new MessageChannel();
+          channel.port1.onmessage = e => handleMessage(e.data, payload => channel.port1.postMessage(payload));
+          channel.port1.start();
+          panel.contentWindow.postMessage({jsonrpc:"2.0", id, result:{}}, "*", [channel.port2]);
+        } else {
+          reply({jsonrpc:"2.0", id, result:{}});
+        }
+        return;
+      }
+      reply({jsonrpc:"2.0", id, result:{structuredContent:window.data}});
+    };
+    addEventListener("message", event => {
+      window.wildcardMessages.push(event.data);
+      handleMessage(event.data, payload => panel.contentWindow.postMessage(payload, "*"));
     });
     panel.srcdoc = html;
-  }, {html:await fs.readFile(path.join(__dirname, "panel.html"), "utf8"), initial});
+  }, {html, initial, useMessagePort});
   const frame = page.frameLocator("iframe");
   const find = selector => frame.locator(selector);
   const button = name => frame.getByRole("button", {name, exact:true});
@@ -962,5 +981,44 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.ok(await find("#setup").isVisible());
     assert.ok(await find("#family").isHidden());
     assert.ok(await find("#personal").isHidden());
+  });
+
+  test(`${engine} fails closed on join in opaque-origin sandbox without MessagePort while keeping read-only status working`, async context => {
+    const off = { local: { state: "off" } };
+    const { page, find } = await openPanel(context, engine, off, { useMessagePort: false });
+    assert.ok(await find("#setup").isVisible());
+    const invite = "https://family.test/#" + "d".repeat(80);
+    await find("#invite").fill(invite);
+    await find("#join").click();
+    assert.equal(await find("#invite").inputValue(), "");
+    assert.match(await find("#state").innerText(), /安全通信通道|agy-usage join/);
+    assert.match(await find("#address").innerText(), /agy-usage join/);
+    const actions = await page.evaluate(() => window.actions);
+    assert.deepEqual(actions.map(a => a.arguments), [{ op: "status" }]);
+    const sentText = JSON.stringify(await page.evaluate(() => window.wildcardMessages));
+    assert.ok(!sentText.includes("d".repeat(64)), "invite secret must never be sent via wildcard postMessage");
+  });
+
+  test(`${engine} attaches injected panelToken to write actions only and never to status`, async context => {
+    const token = "a".repeat(64);
+    const off = { local: { state: "off" } };
+    const { page, find, next } = await openPanel(context, engine, off, { useMessagePort: true, panelToken: token });
+    const invite = "https://family.test/#" + "e".repeat(80);
+    await next(sample());
+    await find("#invite").fill(invite);
+    await find("#join").click();
+    await find("#membership").waitFor();
+    await find("#refresh").click();
+    await find("#leave").click();
+    await next(off);
+    await find("#leaveYes").click();
+    await find("#setup").waitFor();
+    const args = await page.evaluate(() => window.actions.map(a => a.arguments));
+    assert.deepEqual(args, [
+      { op: "status" },
+      { op: "join", invite, panelToken: token },
+      { op: "status" },
+      { op: "leave", consent: true, panelToken: token }
+    ]);
   });
 }
