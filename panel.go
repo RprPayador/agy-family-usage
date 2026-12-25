@@ -143,7 +143,9 @@ func overlayLocalQuota(report *familyReport, localPools []localQuotaReading, mem
 				p.QuotaSource = "agy-cli"
 				if lp.Reset > 0 && p.Reset == 0 {
 					p.Reset = lp.Reset
-					p.Start = lp.Reset - week
+					if p.Start == 0 {
+						p.Start = lp.Reset - week
+					}
 				}
 				if p.LastUsageAt > 0 && p.QuotaReadAt >= p.LastUsageAt-60 {
 					p.QuotaBehindUsage = false
