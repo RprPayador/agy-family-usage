@@ -5,6 +5,10 @@ INSTALLER_VERSION="0.4.20"
 DEFAULT_VERSION="0.4.20"
 GITHUB_RELEASE_BASE="https://github.com/RprPayador/agy-family-usage/releases/download"
 
+MAX_ZIP_ENTRIES=64
+MAX_ZIP_ENTRY_BYTES=52428800
+MAX_ZIP_TOTAL_BYTES=104857600
+
 INVITE="${AGY_USAGE_INVITE:-}"
 SOURCE="${AGY_USAGE_SOURCE:-auto}"
 VERSION="${AGY_USAGE_VERSION:-$DEFAULT_VERSION}"
@@ -40,6 +44,7 @@ agy-usage macOS 一键安装脚本 v${INSTALLER_VERSION}
 EOF
 }
 
+parse_args_and_init() {
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help)
@@ -151,6 +156,7 @@ esac
 if [[ -z "$TARGET_DIR" ]]; then
   TARGET_DIR="${HOME}/Library/Application Support/agy-usage-plugin/agy-usage"
 fi
+}
 
 sha256_file() {
   if command -v shasum >/dev/null 2>&1; then
@@ -162,14 +168,44 @@ sha256_file() {
   fi
 }
 
+normalize_posix_path() {
+  local raw="$1"
+  local abs="$raw"
+  if [[ "$abs" != /* ]]; then
+    local base_cwd
+    base_cwd="$(pwd -L 2>/dev/null || pwd)"
+    abs="${base_cwd%/}/${abs}"
+  fi
+  local IFS='/'
+  local -a parts=()
+  local -a stack=()
+  read -r -a parts <<< "$abs"
+  local seg
+  for seg in "${parts[@]}"; do
+    if [[ -z "$seg" || "$seg" == "." ]]; then
+      continue
+    elif [[ "$seg" == ".." ]]; then
+      if [[ "${#stack[@]}" -gt 0 ]]; then
+        unset 'stack[${#stack[@]}-1]'
+        stack=("${stack[@]}")
+      fi
+    else
+      stack+=("$seg")
+    fi
+  done
+  if [[ "${#stack[@]}" -eq 0 ]]; then
+    printf '/\n'
+  else
+    local out=""
+    for seg in "${stack[@]}"; do
+      out+="/${seg}"
+    done
+    printf '%s\n' "$out"
+  fi
+}
+
 find_agy_bin() {
   local candidates=(
-    "${HOME}/.local/bin/agy"
-  )
-  if command -v agy >/dev/null 2>&1; then
-    candidates+=("$(command -v agy)")
-  fi
-  candidates+=(
     "/opt/homebrew/bin/agy"
     "/usr/local/bin/agy"
     "/Applications/Antigravity.app/Contents/MacOS/agy"
@@ -178,14 +214,302 @@ find_agy_bin() {
     "/Applications/Antigravity - Insiders.app/Contents/Resources/app/bin/agy"
     "${HOME}/Applications/Antigravity.app/Contents/MacOS/agy"
     "${HOME}/Applications/Antigravity.app/Contents/Resources/app/bin/agy"
+    "${HOME}/.local/bin/agy"
   )
+  local c
   for c in "${candidates[@]}"; do
     if [[ -n "$c" && -f "$c" && -x "$c" ]]; then
       printf '%s\n' "$c"
       return 0
     fi
   done
+
+  local cwd_log cwd_phys
+  cwd_log="$(pwd -L 2>/dev/null || pwd)"
+  cwd_phys="$(pwd -P 2>/dev/null || pwd)"
+  cwd_log="${cwd_log%/}"
+  cwd_phys="${cwd_phys%/}"
+  [[ -z "$cwd_log" ]] && cwd_log="/"
+  [[ -z "$cwd_phys" ]] && cwd_phys="/"
+
+  local path_val="${PATH:-}"
+  local -a path_entries=()
+  IFS=':' read -r -a path_entries <<< "$path_val"
+  local entry entry_norm dir_phys cand
+  for entry in "${path_entries[@]}"; do
+    if [[ -z "$entry" || "$entry" == "." || "$entry" != /* ]]; then
+      continue
+    fi
+    entry_norm="${entry%/}"
+    [[ -z "$entry_norm" ]] && entry_norm="/"
+    if [[ "$entry_norm" == "$cwd_log" || "$entry_norm" == "$cwd_phys" ]]; then
+      continue
+    fi
+    dir_phys="$(cd "$entry" 2>/dev/null && pwd -P || true)"
+    if [[ -z "$dir_phys" ]]; then
+      continue
+    fi
+    dir_phys="${dir_phys%/}"
+    [[ -z "$dir_phys" ]] && dir_phys="/"
+    if [[ "$dir_phys" == "$cwd_phys" || "$dir_phys" == "$cwd_log" ]]; then
+      continue
+    fi
+    if [[ "$dir_phys" == "/" ]]; then
+      cand="/agy"
+    else
+      cand="${dir_phys}/agy"
+    fi
+    if [[ -f "$cand" && -x "$cand" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
   return 1
+}
+
+is_forbidden_target_dir() {
+  local p="$1"
+  p="${p%/}"
+  [[ -z "$p" ]] && p="/"
+  local home_norm="${HOME%/}"
+  [[ -z "$home_norm" ]] && home_norm="/"
+  case "$p" in
+    "/"|"/Users"|"/Applications"|"/System"|"/usr"|"/Library"|"/tmp"|"/private/tmp"|"/var"|"/private/var"|"/etc"|"/private/etc"|"/bin"|"/sbin"|"/opt"|"/Volumes")
+      return 0
+      ;;
+  esac
+  if [[ "$p" == "$home_norm" || "$p" == "${home_norm}/Library" || "$p" == "${home_norm}/Library/Application Support" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+validate_target_dir() {
+  local raw_target="$1"
+  if [[ -z "$raw_target" ]]; then
+    echo "[安全护栏] 目标目录为空，已拒绝操作。" >&2
+    return 1
+  fi
+  local norm_target
+  norm_target="$(normalize_posix_path "$raw_target")"
+  if is_forbidden_target_dir "$norm_target"; then
+    echo "[安全护栏] 拒绝操作高危目标目录: ${norm_target}。请通过 --dir 指定专用的插件子目录。" >&2
+    return 1
+  fi
+
+  local IFS='/'
+  local -a parts=()
+  read -r -a parts <<< "${norm_target#/}"
+  local cur=""
+  local deepest="/"
+  local rem=""
+  local i
+  local total="${#parts[@]}"
+  for ((i=0; i<total; i++)); do
+    cur="${cur}/${parts[$i]}"
+    if [[ -e "$cur" || -L "$cur" ]]; then
+      if [[ -L "$cur" ]]; then
+        if [[ "$cur" == "$norm_target" || ( "$cur" != "/tmp" && "$cur" != "/var" && "$cur" != "/etc" ) ]]; then
+          echo "[安全护栏] 拒绝删除或覆盖符号链接路径: ${cur}。请通过 --dir 指定真实目录。" >&2
+          return 1
+        fi
+      fi
+      deepest="$cur"
+    else
+      local j
+      for ((j=i; j<total; j++)); do
+        rem+="/${parts[$j]}"
+      done
+      break
+    fi
+  done
+
+  if [[ -d "$deepest" ]]; then
+    local real_deepest effective_real
+    real_deepest="$(cd "$deepest" 2>/dev/null && pwd -P || true)"
+    if [[ -n "$real_deepest" ]]; then
+      real_deepest="${real_deepest%/}"
+      effective_real="${real_deepest}${rem}"
+      [[ -z "$effective_real" ]] && effective_real="/"
+      if is_forbidden_target_dir "$effective_real"; then
+        echo "[安全护栏] 目标目录解析后指向高危路径 (${effective_real})，已拒绝操作。" >&2
+        return 1
+      fi
+    fi
+  fi
+
+  if [[ -L "$norm_target" ]]; then
+    echo "[安全护栏] 目标路径为符号链接，已拒绝删除: ${norm_target}" >&2
+    return 1
+  fi
+  if [[ -e "$norm_target" ]]; then
+    if [[ ! -d "$norm_target" ]]; then
+      echo "[安全护栏] 目标路径不是目录，已拒绝覆盖: ${norm_target}" >&2
+      return 1
+    fi
+    if [[ -n "$(ls -A "$norm_target" 2>/dev/null)" ]]; then
+      if [[ ! -f "${norm_target}/plugin.json" || -L "${norm_target}/plugin.json" ]]; then
+        echo "[安全护栏] 目标目录非空且不包含 plugin.json（不是既有 agy-usage 插件目录），已拒绝删除: ${norm_target}。请更换为空目录或专用插件子目录。" >&2
+        return 1
+      fi
+    fi
+  fi
+  return 0
+}
+
+inspect_and_extract_zip() {
+  local zip_path="$1"
+  local stage_dir="$2"
+
+  if command -v unzip >/dev/null 2>&1; then
+    local listing
+    if ! listing="$(unzip -Z -T "$zip_path" 2>&1)"; then
+      echo "[错误] 无法读取压缩包条目清单: ${listing}" >&2
+      return 1
+    fi
+
+    if ! printf '%s\n' "$listing" | awk \
+      -v max_entries="$MAX_ZIP_ENTRIES" \
+      -v max_entry_bytes="$MAX_ZIP_ENTRY_BYTES" \
+      -v max_total_bytes="$MAX_ZIP_TOTAL_BYTES" '
+      BEGIN { count = 0; total = 0; failed = 0 }
+      $7 ~ /^[0-9]{8}\.[0-9]{6}$/ {
+        count++
+        if (count > max_entries) {
+          printf("[安全护栏] 压缩包条目数超过上限 (%d)，已拒绝解压\n", max_entries) > "/dev/stderr"
+          failed = 1; exit 1
+        }
+        mode = $1
+        size = $4 + 0
+        first = substr(mode, 1, 1)
+        if (first == "l" || first == "b" || first == "c" || first == "p" || first == "s") {
+          printf("[安全护栏] 压缩包包含符号链接或特殊文件条目 (%s)，已拒绝解压\n", mode) > "/dev/stderr"
+          failed = 1; exit 1
+        }
+        line = $0
+        sub(/^([^[:space:]]+[[:space:]]+){7}/, "", line)
+        if (line == "" || substr(line, 1, 1) == "/" || substr(line, 1, 1) == "\\" || line ~ /^[A-Za-z]:/) {
+          printf("[安全护栏] 压缩包包含绝对路径或盘符路径条目 (%s)，已拒绝解压\n", line) > "/dev/stderr"
+          failed = 1; exit 1
+        }
+        norm = line
+        gsub(/\\/, "/", norm)
+        n = split(norm, segs, "/")
+        for (i = 1; i <= n; i++) {
+          if (segs[i] == "..") {
+            printf("[安全护栏] 压缩包包含路径穿越条目 (%s)，已拒绝解压\n", line) > "/dev/stderr"
+            failed = 1; exit 1
+          }
+        }
+        if (size > max_entry_bytes) {
+          printf("[安全护栏] 压缩包单文件大小 (%d) 超过上限 (%d): %s\n", size, max_entry_bytes, line) > "/dev/stderr"
+          failed = 1; exit 1
+        }
+        total += size
+        if (total > max_total_bytes) {
+          printf("[安全护栏] 压缩包总解压大小 (%d) 超过上限 (%d)\n", total, max_total_bytes) > "/dev/stderr"
+          failed = 1; exit 1
+        }
+      }
+      END {
+        if (!failed && count == 0) {
+          printf("[安全护栏] 压缩包为空或格式无效，已拒绝解压\n") > "/dev/stderr"
+          exit 1
+        }
+      }'; then
+      return 1
+    fi
+
+    unzip -q -o "$zip_path" -d "$stage_dir"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 - "$zip_path" "$stage_dir" "$MAX_ZIP_ENTRIES" "$MAX_ZIP_ENTRY_BYTES" "$MAX_ZIP_TOTAL_BYTES" <<'PY'
+import os, stat, sys, zipfile
+
+zip_path, stage_dir = sys.argv[1], os.path.realpath(sys.argv[2])
+max_entries, max_entry_bytes, max_total_bytes = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+
+with zipfile.ZipFile(zip_path, "r") as zf:
+    infos = zf.infolist()
+    if not infos:
+        sys.stderr.write("[安全护栏] 压缩包为空，已拒绝解压\n")
+        sys.exit(1)
+    if len(infos) > max_entries:
+        sys.stderr.write(f"[安全护栏] 压缩包条目数 ({len(infos)}) 超过上限 ({max_entries})\n")
+        sys.exit(1)
+    total_bytes = 0
+    for info in infos:
+        name = info.filename
+        if not name or "\x00" in name or name.startswith("/") or name.startswith("\\") or (len(name) >= 2 and name[1] == ":" and name[0].isalpha()):
+            sys.stderr.write(f"[安全护栏] 压缩包包含非法或绝对路径条目: {name}\n")
+            sys.exit(1)
+        unix_type = stat.S_IFMT(info.external_attr >> 16)
+        if unix_type == stat.S_IFLNK or unix_type in (stat.S_IFIFO, stat.S_IFCHR, stat.S_IFBLK, stat.S_IFSOCK) or (info.external_attr & 0x400):
+            sys.stderr.write(f"[安全护栏] 压缩包包含符号链接或特殊条目: {name}\n")
+            sys.exit(1)
+        norm = name.replace("\\", "/")
+        if ".." in norm.split("/"):
+            sys.stderr.write(f"[安全护栏] 压缩包包含路径穿越条目: {name}\n")
+            sys.exit(1)
+        dest = os.path.realpath(os.path.join(stage_dir, norm))
+        if dest != stage_dir and not dest.startswith(stage_dir + os.sep):
+            sys.stderr.write(f"[安全护栏] 压缩包条目越界: {name}\n")
+            sys.exit(1)
+        if info.is_dir():
+            os.makedirs(dest, exist_ok=True)
+            continue
+        if info.file_size > max_entry_bytes:
+            sys.stderr.write(f"[安全护栏] 压缩包单文件超过上限: {name}\n")
+            sys.exit(1)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        entry_bytes = 0
+        with zf.open(info, "r") as src, open(dest, "wb") as dst:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                entry_bytes += len(chunk)
+                total_bytes += len(chunk)
+                if entry_bytes > max_entry_bytes or total_bytes > max_total_bytes:
+                    sys.stderr.write(f"[安全护栏] 压缩包实际解压体积超过上限: {name}\n")
+                    sys.exit(1)
+                dst.write(chunk)
+PY
+  else
+    echo "[错误] 缺少 unzip 或 python3 安全解压工具" >&2
+    return 1
+  fi
+
+  # Post-extract defense-in-depth verification
+  if [[ -n "$(find "$stage_dir" -type l 2>/dev/null)" ]]; then
+    echo "[安全护栏] 检测到压缩包解压出符号链接，已中止安装。" >&2
+    return 1
+  fi
+  local extracted_count=0
+  local extracted_total=0
+  local item sz
+  while IFS= read -r -d '' item; do
+    extracted_count=$((extracted_count + 1))
+    if [[ "$extracted_count" -gt "$MAX_ZIP_ENTRIES" ]]; then
+      echo "[安全护栏] 解压后条目数超过上限 (${MAX_ZIP_ENTRIES})，已中止安装。" >&2
+      return 1
+    fi
+    if [[ -f "$item" ]]; then
+      sz="$(wc -c < "$item" | tr -d '[:space:]')"
+      if [[ "$sz" -gt "$MAX_ZIP_ENTRY_BYTES" ]]; then
+        echo "[安全护栏] 解压后单文件超过大小上限 (${MAX_ZIP_ENTRY_BYTES} 字节)，已中止安装。" >&2
+        return 1
+      fi
+      extracted_total=$((extracted_total + sz))
+      if [[ "$extracted_total" -gt "$MAX_ZIP_TOTAL_BYTES" ]]; then
+        echo "[安全护栏] 解压后总字节数超过上限 (${MAX_ZIP_TOTAL_BYTES} 字节)，已中止安装。" >&2
+        return 1
+      fi
+    elif [[ ! -d "$item" ]]; then
+      echo "[安全护栏] 检测到压缩包解压出非常规文件，已中止安装。" >&2
+      return 1
+    fi
+  done < <(find "$stage_dir" -mindepth 1 -print0)
+  return 0
 }
 
 describe_join_state() {
@@ -208,6 +532,9 @@ describe_join_state() {
     *) echo "状态: ${1:-unknown}" ;;
   esac
 }
+
+main() {
+parse_args_and_init "$@"
 
 MODE_TAG=""
 if [[ "$DRY_RUN" == "1" ]]; then
@@ -331,7 +658,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
     if [[ "$HISTORY" != "1" ]]; then
       HIST_FLAG=" --history=false"
     fi
-    echo "  - 加入家庭组:   将执行 agy-usage join --invite <已隐藏> --scope ${SCOPE}${HIST_FLAG}"
+    echo "  - 加入家庭组:   将执行 agy-usage join --invite-stdin --scope ${SCOPE}${HIST_FLAG}（邀请串将通过标准输入管道传入）"
   else
     echo "  - 加入家庭组:   安装后将交互询问邀请串（直接回车跳过）"
   fi
@@ -340,16 +667,15 @@ if [[ "$DRY_RUN" == "1" ]]; then
   exit 0
 fi
 
+if ! validate_target_dir "$TARGET_DIR"; then
+  exit 1
+fi
+
 echo ""
 echo "正在解压到 ${TARGET_DIR} ..."
 STAGE_DIR="${TEMP_DIR}/stage"
 mkdir -p "$STAGE_DIR"
-if command -v unzip >/dev/null 2>&1; then
-  unzip -q -o "$ZIP_PATH" -d "$STAGE_DIR"
-elif command -v ditto >/dev/null 2>&1; then
-  ditto -x -k "$ZIP_PATH" "$STAGE_DIR"
-else
-  echo "[错误] 缺少 unzip 或 ditto 解压工具" >&2
+if ! inspect_and_extract_zip "$ZIP_PATH" "$STAGE_DIR"; then
   exit 1
 fi
 
@@ -368,6 +694,9 @@ for req in plugin.json manifest.json agy-usage; do
   fi
 done
 
+if ! validate_target_dir "$TARGET_DIR"; then
+  exit 1
+fi
 mkdir -p "$(dirname "$TARGET_DIR")"
 rm -rf "$TARGET_DIR"
 mkdir -p "$TARGET_DIR"
@@ -435,7 +764,7 @@ if [[ ! -x "$JOIN_BIN" ]]; then
   JOIN_BIN="${TARGET_DIR}/agy-usage"
 fi
 
-JOIN_ARGS=(join --invite "$INVITE" --scope "$SCOPE")
+JOIN_ARGS=(join --invite-stdin --scope "$SCOPE")
 HIST_LABEL="开启"
 if [[ "$HISTORY" != "1" ]]; then
   JOIN_ARGS+=(--history=false)
@@ -444,7 +773,10 @@ fi
 
 echo ""
 echo "正在执行加入家庭组（上报范围: ${SCOPE}，7天历史回填: ${HIST_LABEL}）..."
-JOIN_OUT="$("$JOIN_BIN" "${JOIN_ARGS[@]}" 2>&1)" && JOIN_CODE=0 || JOIN_CODE=$?
+set +e
+JOIN_OUT="$(printf '%s\n' "$INVITE" | "$JOIN_BIN" "${JOIN_ARGS[@]}" 2>&1)"
+JOIN_CODE=$?
+set -e
 JOIN_STATE="$(printf '%s' "$JOIN_OUT" | sed -n 's/.*"state"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
 
 if [[ "$JOIN_CODE" -eq 0 ]]; then
@@ -453,4 +785,9 @@ else
   echo "[加入失败] $(describe_join_state "${JOIN_STATE:-$JOIN_OUT}")" >&2
   echo "请确认本机已登录 AGY（agy login）且邀请未过期，或稍后在 AGY 侧栏 Plugins -> 家庭组用量 重试。" >&2
   exit 1
+fi
+}
+
+if [[ "${AGY_INSTALLER_LIB_ONLY:-0}" != "1" ]]; then
+  main "$@"
 fi

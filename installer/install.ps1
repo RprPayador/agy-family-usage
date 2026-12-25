@@ -1,4 +1,4 @@
-﻿[CmdletBinding(PositionalBinding = $false)]
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$Invite = $env:AGY_USAGE_INVITE,
     [string]$Source = $(if ($env:AGY_USAGE_SOURCE) { $env:AGY_USAGE_SOURCE } else { 'auto' }),
@@ -20,6 +20,9 @@ $ProgressPreference = 'SilentlyContinue'
 
 $InstallerVersion = '0.4.20'
 $GitHubReleaseBase = 'https://github.com/RprPayador/agy-family-usage/releases/download'
+$MaxZipEntries = 64
+$MaxZipEntryBytes = 50L * 1024L * 1024L
+$MaxZipTotalBytes = 100L * 1024L * 1024L
 $KnownReleases = @{
     '0.4.20' = @{
         Sha256 = '4372e67783ac1c83df6519c6b88669f35211101a0c09f17fb780b179c7eb7abe'
@@ -246,21 +249,272 @@ function Get-ExpectedChecksum {
     throw "未找到版本 $Version 的受信任 SHA-256 校验值（已拒绝安装未校验包）"
 }
 
+function Test-TrustedAgyExe {
+    param(
+        [string]$Path,
+        [string]$CwdNorm,
+        [bool]$AllowCwd = $false
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    if (-not [IO.Path]::IsPathRooted($Path)) { return $false }
+    try {
+        $full = [IO.Path]::GetFullPath($Path)
+    } catch {
+        return $false
+    }
+    if ([IO.Path]::GetExtension($full) -ine '.exe') { return $false }
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return $false }
+    if (-not $AllowCwd) {
+        $parent = [IO.Path]::GetDirectoryName($full)
+        if ($parent) {
+            $parentNorm = $parent.TrimEnd('\', '/')
+            if ($parentNorm -ieq $CwdNorm) { return $false }
+        }
+    }
+    return $true
+}
+
 function Find-AgyExe {
+    $cwdNorm = [IO.Path]::GetFullPath((Get-Location).Path).TrimEnd('\', '/')
     $candidates = @(
         (Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'),
         (Join-Path $env:USERPROFILE '.local\bin\agy.exe')
     )
     foreach ($c in $candidates) {
-        if ($c -and (Test-Path -LiteralPath $c)) {
-            return $c
+        if (Test-TrustedAgyExe -Path $c -CwdNorm $cwdNorm -AllowCwd $true) {
+            return [IO.Path]::GetFullPath($c)
         }
     }
-    $cmd = Get-Command agy -ErrorAction SilentlyContinue
-    if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source)) {
-        return $cmd.Source
+
+    $cmds = @(Get-Command agy -CommandType Application -All -ErrorAction SilentlyContinue)
+    foreach ($cmd in $cmds) {
+        if ($cmd -and $cmd.Source -and (Test-TrustedAgyExe -Path $cmd.Source -CwdNorm $cwdNorm -AllowCwd $false)) {
+            return [IO.Path]::GetFullPath($cmd.Source)
+        }
+    }
+
+    if ($env:PATH) {
+        foreach ($rawDir in ($env:PATH -split ';')) {
+            $dir = $rawDir.Trim().Trim('"')
+            if ([string]::IsNullOrWhiteSpace($dir) -or $dir -eq '.' -or -not [IO.Path]::IsPathRooted($dir)) {
+                continue
+            }
+            try {
+                $dirFull = [IO.Path]::GetFullPath($dir).TrimEnd('\', '/')
+            } catch {
+                continue
+            }
+            if ($dirFull -ieq $cwdNorm) { continue }
+            $cand = Join-Path $dirFull 'agy.exe'
+            if (Test-TrustedAgyExe -Path $cand -CwdNorm $cwdNorm -AllowCwd $false) {
+                return [IO.Path]::GetFullPath($cand)
+            }
+        }
     }
     return $null
+}
+
+function Assert-SafeTargetDir {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw '[安全护栏] 目标目录为空，已拒绝操作。'
+    }
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    if ($full -match '^[A-Za-z]:\\?$' -or $full -match '^\\\\[^\\]+\\[^\\]+$') {
+        throw "[安全护栏] 拒绝操作高危目标目录: $full。请通过 -Dir 指定专用的插件子目录。"
+    }
+
+    $sysDrive = if ($env:SystemDrive) { $env:SystemDrive } else { 'C:' }
+    $forbiddenRaw = @(
+        $env:USERPROFILE,
+        $env:LOCALAPPDATA,
+        $env:APPDATA,
+        $env:WINDIR,
+        $env:SystemRoot,
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:ProgramW6432,
+        $env:ProgramData,
+        $env:TEMP,
+        $env:TMP,
+        (Join-Path $sysDrive 'Users'),
+        (Join-Path $sysDrive 'Windows'),
+        (Join-Path $sysDrive 'Program Files'),
+        (Join-Path $sysDrive 'Program Files (x86)')
+    )
+    foreach ($f in $forbiddenRaw) {
+        if (-not [string]::IsNullOrWhiteSpace($f)) {
+            $fNorm = [IO.Path]::GetFullPath($f).TrimEnd('\', '/')
+            if ($full -ieq $fNorm) {
+                throw "[安全护栏] 拒绝操作高危目标目录: $full。请通过 -Dir 指定专用的插件子目录。"
+            }
+        }
+    }
+
+    # Check target itself and existing ancestors for symlinks / junctions (ReparsePoint)
+    $root = [IO.Path]::GetPathRoot($full)
+    $rel = $full.Substring($root.Length).Trim('\', '/')
+    $cur = $root.TrimEnd('\', '/')
+    if ($cur -match '^[A-Za-z]:$') { $cur = $cur + '\' }
+    foreach ($part in ($rel -split '[\\/]+')) {
+        if ([string]::IsNullOrWhiteSpace($part)) { continue }
+        $cur = Join-Path $cur $part
+        if (Test-Path -LiteralPath $cur) {
+            $attrs = [IO.File]::GetAttributes($cur)
+            if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "[安全护栏] 拒绝删除或覆盖符号链接或联接点路径: $cur。请通过 -Dir 指定真实目录。"
+            }
+        } else {
+            break
+        }
+    }
+
+    if (Test-Path -LiteralPath $full) {
+        if (-not (Test-Path -LiteralPath $full -PathType Container)) {
+            throw "[安全护栏] 目标路径不是目录，已拒绝覆盖: $full"
+        }
+        $existing = @(Get-ChildItem -LiteralPath $full -Force -ErrorAction Stop)
+        if ($existing.Count -gt 0) {
+            $pluginJson = Join-Path $full 'plugin.json'
+            $hasPluginJson = $false
+            if (Test-Path -LiteralPath $pluginJson -PathType Leaf) {
+                $pjAttrs = [IO.File]::GetAttributes($pluginJson)
+                if (($pjAttrs -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                    $hasPluginJson = $true
+                }
+            }
+            if (-not $hasPluginJson) {
+                throw "[安全护栏] 目标目录非空且不包含 plugin.json（不是既有 agy-usage 插件目录），已拒绝删除: $full。请更换为空目录或专用插件子目录。"
+            }
+        }
+    }
+}
+
+function Expand-ZipSafely {
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$StageDir
+    )
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Directory]::CreateDirectory($StageDir) | Out-Null
+    $stageFull = [IO.Path]::GetFullPath($StageDir).TrimEnd('\', '/')
+    $stagePrefix = $stageFull + [IO.Path]::DirectorySeparatorChar
+
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        if ($archive.Entries.Count -eq 0) {
+            throw '[安全护栏] 压缩包为空，已拒绝解压'
+        }
+        if ($archive.Entries.Count -gt $MaxZipEntries) {
+            throw "[安全护栏] 压缩包条目数 ($($archive.Entries.Count)) 超过上限 ($MaxZipEntries)，已拒绝解压"
+        }
+        [long]$totalBytes = 0
+        $buffer = New-Object byte[] 65536
+        foreach ($entry in $archive.Entries) {
+            $rawName = $entry.FullName
+            if ([string]::IsNullOrEmpty($rawName) -or $rawName.IndexOf([char]0) -ge 0) {
+                throw '[安全护栏] 压缩包包含非法条目路径，已拒绝解压'
+            }
+            if ($rawName.StartsWith('/') -or $rawName.StartsWith('\') -or $rawName -match '^[A-Za-z]:') {
+                throw "[安全护栏] 压缩包包含绝对路径或盘符路径条目，已拒绝解压: $rawName"
+            }
+            $unixType = (($entry.ExternalAttributes -shr 16) -band 0xF000)
+            if ($unixType -eq 0xA000) {
+                throw "[安全护栏] 压缩包包含符号链接条目，已拒绝解压: $rawName"
+            }
+            if (($entry.ExternalAttributes -band 0x400) -ne 0) {
+                throw "[安全护栏] 压缩包包含重解析点条目，已拒绝解压: $rawName"
+            }
+            $rel = $rawName -replace '/', '\'
+            foreach ($seg in ($rel -split '\\')) {
+                if ($seg -eq '..') {
+                    throw "[安全护栏] 压缩包包含路径穿越条目，已拒绝解压: $rawName"
+                }
+            }
+            $destPath = [IO.Path]::GetFullPath((Join-Path $stageFull $rel))
+            if (-not $destPath.StartsWith($stagePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "[安全护栏] 压缩包条目路径越界，已拒绝解压: $rawName"
+            }
+            if ($rawName.EndsWith('/') -or $rawName.EndsWith('\')) {
+                [IO.Directory]::CreateDirectory($destPath) | Out-Null
+                continue
+            }
+            if ($entry.Length -gt $MaxZipEntryBytes) {
+                throw "[安全护栏] 压缩包单文件大小 ($($entry.Length) 字节) 超过上限 ($MaxZipEntryBytes 字节): $rawName"
+            }
+            $parent = Split-Path -Parent $destPath
+            if ($parent) {
+                [IO.Directory]::CreateDirectory($parent) | Out-Null
+            }
+            $inStream = $entry.Open()
+            $outStream = [IO.File]::Open($destPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+            try {
+                [long]$entryBytes = 0
+                while (($read = $inStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $entryBytes += $read
+                    $totalBytes += $read
+                    if ($entryBytes -gt $MaxZipEntryBytes) {
+                        throw "[安全护栏] 压缩包单文件实际解压大小超过上限 ($MaxZipEntryBytes 字节): $rawName"
+                    }
+                    if ($totalBytes -gt $MaxZipTotalBytes) {
+                        throw "[安全护栏] 压缩包总解压大小超过上限 ($MaxZipTotalBytes 字节)"
+                    }
+                    $outStream.Write($buffer, 0, $read)
+                }
+            } finally {
+                $outStream.Dispose()
+                $inStream.Dispose()
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+function Invoke-JoinWithStdin {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExePath,
+        [Parameter(Mandatory = $true)][string]$ScopeValue,
+        [Parameter(Mandatory = $true)][bool]$DisableHistory,
+        [Parameter(Mandatory = $true)][string]$InviteText
+    )
+
+    $escapedScope = $ScopeValue -replace '"', '\"'
+    $argLine = "join --invite-stdin --scope `"$escapedScope`""
+    if ($DisableHistory) {
+        $argLine += ' --history=false'
+    }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $ExePath
+    $psi.Arguments = $argLine
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    try {
+        [void]$proc.Start()
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        $proc.StandardInput.WriteLine($InviteText)
+        $proc.StandardInput.Close()
+        $proc.WaitForExit()
+        $outText = $stdoutTask.GetAwaiter().GetResult()
+        $errText = $stderrTask.GetAwaiter().GetResult()
+        $combined = @($outText, $errText) | Where-Object { -not [string]::IsNullOrEmpty($_) }
+        return [PSCustomObject]@{
+            ExitCode = $proc.ExitCode
+            Output   = ($combined -join "`n")
+        }
+    } finally {
+        $proc.Dispose()
+    }
 }
 
 function Get-JoinStateMessage {
@@ -363,7 +617,7 @@ try {
             Write-Output "  - 加入家庭组:   跳过 (-NoJoin)"
         } elseif ($Invite) {
             $histFlag = if ($NoHistory) { ' --history=false' } else { '' }
-            Write-Output "  - 加入家庭组:   将执行 agy-usage.exe join --invite <已隐藏> --scope $Scope$histFlag"
+            Write-Output "  - 加入家庭组:   将执行 agy-usage.exe join --invite-stdin --scope $Scope$histFlag（邀请串将通过标准输入管道传入）"
         } else {
             Write-Output "  - 加入家庭组:   安装后将交互询问邀请串（直接回车跳过）"
         }
@@ -372,11 +626,12 @@ try {
         return
     }
 
+    Assert-SafeTargetDir -Path $TargetDir
+
     Write-Output ""
     Write-Output "正在解压到 $TargetDir ..."
     $StageDir = Join-Path $TempRoot 'stage'
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $StageDir)
+    Expand-ZipSafely -ZipPath $ZipPath -StageDir $StageDir
 
     $PayloadDir = $StageDir
     if (-not (Test-Path -LiteralPath (Join-Path $StageDir 'plugin.json'))) {
@@ -391,6 +646,7 @@ try {
         throw '压缩包内容不完整，缺少 plugin.json、manifest.json 或 agy-usage.exe'
     }
 
+    Assert-SafeTargetDir -Path $TargetDir
     $ParentDir = Split-Path -Parent $TargetDir
     if ($ParentDir) { [IO.Directory]::CreateDirectory($ParentDir) | Out-Null }
     if (Test-Path -LiteralPath $TargetDir) {
@@ -455,16 +711,12 @@ try {
     $InstalledExe = Join-Path $env:USERPROFILE '.gemini\config\plugins\agy-usage\agy-usage.exe'
     $JoinExe = if (Test-Path -LiteralPath $InstalledExe) { $InstalledExe } else { Join-Path $TargetDir 'agy-usage.exe' }
 
-    $joinArgs = @('join', '--invite', $finalInvite, '--scope', $Scope)
-    if ($NoHistory) {
-        $joinArgs += '--history=false'
-    }
-
     $histLabel = if ($NoHistory) { '关闭' } else { '开启' }
     Write-Output ""
     Write-Output "正在执行加入家庭组（上报范围: $Scope，7天历史回填: $histLabel）..."
-    $joinRaw = (& $JoinExe @joinArgs 2>&1) -join "`n"
-    $joinCode = $LASTEXITCODE
+    $joinResult = Invoke-JoinWithStdin -ExePath $JoinExe -ScopeValue $Scope -DisableHistory ([bool]$NoHistory) -InviteText $finalInvite
+    $joinRaw = $joinResult.Output
+    $joinCode = $joinResult.ExitCode
 
     $parsed = $null
     try {
