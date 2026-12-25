@@ -28,6 +28,7 @@ type stateData struct {
 	Version   string         `json:"version,omitempty"`
 	Update    string         `json:"update,omitempty"`
 	Skipped   map[string]int `json:"skipped,omitempty"`
+	Audit     []string       `json:"audit,omitempty"`
 	Pending   *snapshot      `json:"pending,omitempty"`
 }
 
@@ -45,6 +46,7 @@ type reportStatus struct {
 	Update      string         `json:"update,omitempty"`
 	Pending     bool           `json:"pending,omitempty"`
 	Skipped     map[string]int `json:"skipped,omitempty"`
+	Audit       []string       `json:"audit,omitempty"`
 }
 
 func (dirs paths) currentStatus() reportStatus {
@@ -73,6 +75,9 @@ func (dirs paths) loadStatus() (membership, reportStatus) {
 		st.State = saved.LastState
 		if saved.Skipped != nil {
 			st.Skipped = saved.Skipped
+		}
+		if len(saved.Audit) > 0 {
+			st.Audit = saved.Audit
 		}
 	}
 	if st.Interval < 60 || st.Interval > 3600 {
@@ -185,13 +190,31 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	if saved.Interval < 60 || saved.Interval > 3600 {
 		saved.Interval = 300
 	}
-	st.Interval, st.Update, st.Skipped = saved.Interval, saved.Update, saved.Skipped
+	st.Interval, st.Update, st.Skipped, st.Audit = saved.Interval, saved.Update, saved.Skipped, saved.Audit
 	if now.UnixMilli() >= member.Permit.Until {
 		return dirs.stop("expired")
 	}
 	login := dirs.login()
 	if login == "" || !member.Permit.matches(login, now.UnixMilli()) {
 		return dirs.fail(&saved, st, identityMissing, now)
+	}
+	audit := runEnvAudit()
+	saved.Audit = audit.diagnosticSummary()
+	st.Audit = saved.Audit
+	if audit.Blocked {
+		skips := map[string]int{proxyEnvBlocked.Error(): 1}
+		if len(audit.EndpointVars) > 0 {
+			skips["env-endpoint-override"] = len(audit.EndpointVars)
+		}
+		if len(audit.CustomCAVars) > 0 {
+			skips["env-custom-ca"] = len(audit.CustomCAVars)
+		}
+		if len(audit.HostsHijacks) > 0 {
+			skips["hosts-hijack"] = len(audit.HostsHijacks)
+		}
+		st.Skipped = skips
+		saved.Skipped = skips
+		return dirs.fail(&saved, st, proxyEnvBlocked, now)
 	}
 	if !force && saved.Version == version && saved.Next > now.UnixMilli() {
 		st.State = saved.LastState
@@ -236,11 +259,17 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		return dirs.fail(&saved, st, readOnly, now)
 	}
 	verify := func() error {
+		if runEnvAudit().Blocked {
+			return proxyEnvBlocked
+		}
 		if err := dirs.guard(member, login, time.Now()); err != nil {
 			return err
 		}
 		if err := member.check(ctx); err != nil {
 			return err
+		}
+		if runEnvAudit().Blocked {
+			return proxyEnvBlocked
 		}
 		return dirs.guard(member, login, time.Now())
 	}
@@ -342,7 +371,7 @@ func (dirs paths) sent(saved *stateData, st reportStatus, now time.Time) reportS
 	saved.Retry = 0
 	saved.Pending = nil
 	_ = dirs.save(stateFile, saved)
-	st.State, st.Sent, st.Next, st.Retry, st.Pending = "sent", saved.Sent, saved.Next, 0, false
+	st.State, st.Sent, st.Next, st.Retry, st.Pending, st.Audit = "sent", saved.Sent, saved.Next, 0, false, saved.Audit
 	return st
 }
 
@@ -380,7 +409,7 @@ func (dirs paths) fail(saved *stateData, st reportStatus, err error, now time.Ti
 		st.State = err.Error()
 	}
 	saved.LastState = st.State
-	st.Next, st.Retry, st.Sent, st.Interval, st.Update = saved.Next, saved.Retry, saved.Sent, saved.Interval, saved.Update
+	st.Next, st.Retry, st.Sent, st.Interval, st.Update, st.Audit = saved.Next, saved.Retry, saved.Sent, saved.Interval, saved.Update, saved.Audit
 	_ = dirs.save(stateFile, saved)
 	return st
 }
@@ -509,9 +538,20 @@ var usageEnvAllowlist = []string{
 	"SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "APPDATA", "LOCALAPPDATA",
 	"USERPROFILE", "HOME", "USER", "LOGNAME", "PATH", "PROGRAMDATA", "LANG", "COMSPEC",
 	"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
-	"SSL_CERT_FILE", "SSL_CERT_DIR",
 	"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
 	"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+}
+
+func usageEnvDenylist() map[string]bool {
+	deniedVars := map[string]bool{
+		"SSL_CERT_DIR": true,
+	}
+	for _, list := range [][]string{agyEnvSignIns, endpointOverrideEnvVars, customCAEnvVars} {
+		for _, name := range list {
+			deniedVars[strings.ToUpper(name)] = true
+		}
+	}
+	return deniedVars
 }
 
 func usageEnv(environ []string) []string {
@@ -519,6 +559,7 @@ func usageEnv(environ []string) []string {
 	for _, name := range usageEnvAllowlist {
 		allowed[strings.ToUpper(name)] = true
 	}
+	deniedVars := usageEnvDenylist()
 	var env []string
 	seen := map[string]bool{}
 	for _, entry := range environ {
@@ -527,7 +568,7 @@ func usageEnv(environ []string) []string {
 			continue
 		}
 		upper := strings.ToUpper(key)
-		if !allowed[upper] || seen[upper] {
+		if deniedVars[upper] || !allowed[upper] || seen[upper] {
 			continue
 		}
 		seen[upper] = true

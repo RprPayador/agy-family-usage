@@ -1005,6 +1005,10 @@ func appDataDir(raw, home string) string {
 
 func (dirs paths) evidence(ctx context.Context, selected scope, login string, book anchorBook, since, now time.Time) (map[string]call, map[string]int) {
 	skips := map[string]int{}
+	if audit := runEnvAudit(); audit.Blocked {
+		skips[proxyEnvBlocked.Error()]++
+		return map[string]call{}, skips
+	}
 	owners := map[string]string{}
 	var sources []string
 	if selected.CLI {

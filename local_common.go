@@ -111,5 +111,8 @@ func parseLogin(raw []byte) string {
 var identitySource = readIdentity
 
 func (dirs paths) login() string {
+	if detectEnvSignInOverride(environSource()) != "" {
+		return ""
+	}
 	return identitySource()
 }

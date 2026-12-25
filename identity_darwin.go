@@ -22,7 +22,12 @@ const (
 // readIdentity returns the signed-in AGY account email from the macOS login
 // Keychain via `security find-generic-password`. Only the email is extracted;
 // tokens and writer IDs are never logged or returned.
+// If an environment sign-in override (agyEnvSignIns) is active, it refuses to
+// treat the stored credential as the active identity.
 func readIdentity() string {
+	if detectEnvSignInOverride(environSource()) != "" {
+		return ""
+	}
 	targets := []string{agyKeychainUnified, agyKeychainLegacy}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		flag := filepath.Join(home, ".gemini", agyKeychainUnified+"-session")

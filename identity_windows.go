@@ -16,7 +16,12 @@ type credential struct {
 
 // readIdentity returns the signed-in AGY account email from Windows Credential
 // Manager. Only the email is read; tokens and writer IDs are never inspected.
+// If an environment sign-in override (agyEnvSignIns) is active, it refuses to
+// treat the stored credential as the active identity.
 func readIdentity() string {
+	if detectEnvSignInOverride(environSource()) != "" {
+		return ""
+	}
 	for _, target := range []string{"gemini:antigravity-unified", "gemini:antigravity"} {
 		if login := readCredential(target); login != "" {
 			return login
