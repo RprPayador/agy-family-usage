@@ -26,12 +26,6 @@ func (dirs paths) trustedDataDir() string {
 	return ""
 }
 
-// allowLayoutEnvOverrides controls whether layout() honors environment variable
-// redirects such as AGY_FAMILY_USAGE_DATA and XDG_*_HOME. Production builds
-// keep this false so state is locked to standard per-user directories; tests
-// may explicitly enable it when exercising custom directory layouts.
-var allowLayoutEnvOverrides = false
-
 // storageSealer and dataDirACL are platform-backed hooks (DPAPI + Windows DACL
 // on Windows; owner-only mode on Unix) that tests can replace to verify
 // encryption, tamper fail-closed behavior, and directory ACL enforcement.
@@ -82,6 +76,40 @@ func (dirs paths) load(name string, value any) error {
 		return invalidStorage
 	}
 	return nil
+}
+
+func decodeLegacyJSON(data []byte, target any) bool {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return false
+	}
+	return decodeResponse(trimmed, target)
+}
+
+// loadMigrating loads a protected JSON ledger file via storageSealer. When
+// unsealing fails (for example, an existing Windows user upgrading from an
+// earlier release that wrote plaintext JSON), it falls back to decoding a
+// well-formed legacy JSON object and returns migrated=true so the caller can
+// validate domain invariants and atomically re-encrypt the file via dirs.save().
+// Files that are neither valid sealed ciphertext nor valid legacy JSON fail closed.
+func (dirs paths) loadMigrating(name string, value any) (migrated bool, err error) {
+	sealed, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, os.ErrNotExist
+	}
+	if err != nil {
+		return false, invalidStorage
+	}
+	if plain, unsealErr := storageSealer(sealed, false); unsealErr == nil {
+		if !strict(plain, value) {
+			return false, invalidStorage
+		}
+		return false, nil
+	}
+	if !decodeLegacyJSON(sealed, value) {
+		return false, invalidStorage
+	}
+	return true, nil
 }
 
 func readFile(path string, limit int64) ([]byte, error) {

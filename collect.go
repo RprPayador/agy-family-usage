@@ -530,8 +530,12 @@ func validBookFile(book *bookFile) bool {
 func (dirs paths) loadBook(member membership) *bookFile {
 	binding := digest(member.Upload)
 	book := &bookFile{}
-	if dirs.load(historyFile, book) != nil || book.Binding != binding || !validBookFile(book) {
-		book = &bookFile{Binding: binding, Pools: map[string][]bookWindow{}}
+	migrated, err := dirs.loadMigrating(historyFile, book)
+	if err != nil || book.Binding != binding || !validBookFile(book) {
+		return &bookFile{Binding: binding, Pools: map[string][]bookWindow{}}
+	}
+	if migrated {
+		_ = dirs.save(historyFile, book)
 	}
 	return book
 }

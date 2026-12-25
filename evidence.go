@@ -169,35 +169,51 @@ func familyID(model string) string {
 }
 
 func logIDs(path, login string) ([]string, bool) {
+	ids, valid, _ := scanCLILog(path, login)
+	return ids, valid
+}
+
+// scanCLILog scans a CLI server log and returns:
+//   - ids: ResponseIDs observed in complete log lines
+//   - valid: true only when the log is complete, within size limits, and
+//     every applyAuthResult matches login before any ResponseID
+//   - authConflict: true only when an explicit applyAuthResult line contradicts
+//     login (foreign account, non-consumer authMethod, or non-empty quotaProject).
+//     Active-log partial EOF lines, size limits, I/O errors, or missing auth lines
+//     keep authConflict=false so previously verified calls are not evicted.
+func scanCLILog(path, login string) (ids []string, valid bool, authConflict bool) {
 	login = normalize(login)
 	if login == "" {
-		return nil, false
+		return nil, false, false
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	defer file.Close()
 	reader := bufio.NewReaderSize(io.LimitReader(file, maxDesktopLogBytes+1), 128<<10)
-	var ids []string
 	var total int64
-	authenticated, valid := false, true
+	authenticated := false
+	valid = true
 	for {
 		line, err := reader.ReadBytes('\n')
 		total += int64(len(line))
 		if total > maxDesktopLogBytes {
-			return ids, false
+			return ids, false, authConflict
 		}
 		if errors.Is(err, io.EOF) {
-			return ids, valid && authenticated && len(line) == 0
+			return ids, valid && authenticated && len(line) == 0, authConflict
 		}
 		if err != nil {
-			return ids, false
+			return ids, false, authConflict
 		}
 		line = bytes.TrimRight(line, "\r\n")
 		if bytes.Contains(line, []byte("applyAuthResult:")) {
 			match := consumer.FindSubmatch(line)
-			valid = valid && match != nil && normalize(string(match[1])) == login
+			if match == nil || normalize(string(match[1])) != login {
+				valid = false
+				authConflict = true
+			}
 			authenticated = true
 		} else if bytes.Contains(line, []byte(" ResponseID: ")) {
 			if match := direct.FindSubmatch(line); match != nil {
@@ -909,8 +925,12 @@ func (dirs paths) desktopSources() []desktopSource {
 
 func (dirs paths) loadAnchors() anchorBook {
 	var book anchorBook
-	if dirs.load(anchorFile, &book) != nil {
+	migrated, err := dirs.loadMigrating(anchorFile, &book)
+	if err != nil || (migrated && book.Login == "") {
 		return anchorBook{}
+	}
+	if migrated {
+		_ = dirs.save(anchorFile, book)
 	}
 	return book
 }
@@ -1418,11 +1438,22 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 			if err != nil || info.ModTime().Before(since) {
 				continue
 			}
-			ids, valid := logIDs(filepath.Join(folder, file.Name()), login)
+			ids, valid, authConflict := scanCLILog(filepath.Join(folder, file.Name()), login)
 			for _, id := range ids {
-				if owner, exists := owners[id]; !valid || exists && owner != dir {
+				if authConflict {
 					owners[id] = ""
 					if id != "" {
+						rejectedIDs[id] = true
+					}
+					continue
+				}
+				if !valid {
+					owners[id] = ""
+					continue
+				}
+				if owner, exists := owners[id]; exists && owner != dir {
+					owners[id] = ""
+					if owner != "" && id != "" {
 						rejectedIDs[id] = true
 					}
 				} else {
@@ -1475,7 +1506,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 						return true
 					}
 					skips["foreign-owner"]++
-					if row.ID != "" {
+					if owner != "" && row.ID != "" {
 						rejectedIDs[row.ID] = true
 					}
 					return false
@@ -1544,8 +1575,12 @@ func verifiedCallsBinding(login string) string {
 
 func (dirs paths) loadVerifiedCalls() (verifiedCallBook, bool) {
 	var book verifiedCallBook
-	if dirs.load(verifiedCallsFile, &book) != nil {
+	migrated, err := dirs.loadMigrating(verifiedCallsFile, &book)
+	if err != nil || (migrated && book.Login == "") {
 		return verifiedCallBook{}, false
+	}
+	if migrated {
+		_ = dirs.save(verifiedCallsFile, book)
 	}
 	return book, true
 }

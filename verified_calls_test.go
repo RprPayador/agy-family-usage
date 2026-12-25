@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"net/http/httptest"
 	"os"
@@ -39,10 +40,26 @@ func TestVerifiedCallsLedgerPersistsCLIAndDesktopZeroPII(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verified-calls.json not written: %v", err)
 	}
-	text := string(raw)
+	// On raw ciphertext (e.g. Windows DPAPI), check only multi-byte plaintext PII/path
+	// substrings because single-byte characters like '@' (0x40) appear randomly in ciphertext.
+	rawText := string(raw)
+	for _, forbidden := range []string{account, dirs.home, dirs.roaming, "conversations", "cli-conv", "desk-conv", "DesktopRoot"} {
+		if strings.Contains(rawText, forbidden) {
+			t.Fatalf("verified-calls.json raw bytes leaked forbidden string %q", forbidden)
+		}
+	}
+	// Unseal and enforce full character/structure-level zero-PII checks on the plaintext JSON.
+	plain, err := storageSealer(raw, false)
+	if err != nil {
+		t.Fatalf("failed to unseal verified-calls.json: %v", err)
+	}
+	if !json.Valid(plain) {
+		t.Fatalf("unsealed verified-calls.json is not valid JSON: %s", string(plain))
+	}
+	text := string(plain)
 	for _, forbidden := range []string{"@", account, dirs.home, dirs.roaming, "conversations", "cli-conv", "desk-conv", "DesktopRoot", "Began", "End"} {
 		if strings.Contains(text, forbidden) {
-			t.Fatalf("verified-calls.json leaked forbidden string %q: %s", forbidden, text)
+			t.Fatalf("verified-calls.json plaintext leaked forbidden string %q: %s", forbidden, text)
 		}
 	}
 

@@ -202,12 +202,12 @@ func TestProtectedLedgersEncryptAndFailClosedOnTamper(t *testing.T) {
 		t.Fatal("tampered quota.json loaded instead of failing closed")
 	}
 
-	// Legacy plaintext JSON on disk must also be rejected fail-closed when sealer is active.
-	if err := writeJSON(filepath.Join(dirs.data, historyFile), book); err != nil {
+	// Corrupted non-JSON bytes on disk must also fail closed.
+	if err := os.WriteFile(filepath.Join(dirs.data, historyFile), []byte("{corrupt-json"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if hb := dirs.loadBook(member); len(hb.Pools) != 0 {
-		t.Fatalf("legacy plaintext history.json was accepted instead of failing closed: %+v", hb.Pools)
+		t.Fatalf("corrupted history.json was accepted instead of failing closed: %+v", hb.Pools)
 	}
 
 	// Rebuilding after tamper succeeds cleanly.
@@ -220,53 +220,163 @@ func TestProtectedLedgersEncryptAndFailClosedOnTamper(t *testing.T) {
 	}
 }
 
-func TestLayoutLocksStandardDirsByDefaultAndAllowsExplicitTestOverride(t *testing.T) {
+func TestLegacyPlaintextLedgersMigrateAndReencrypt(t *testing.T) {
+	stubAuthenticatedSealer(t)
+
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	grant := testPermit(now)
+	member := membership{
+		Server: "https://example.invalid",
+		Scope:  scope{CLI: true, Desktop: true},
+		redemption: redemption{
+			Permit: grant,
+			Upload: strings.Repeat("b", 64),
+		},
+	}
+
+	// Seed all 4 ledgers as legacy plaintext JSON (as written by earlier Windows versions).
+	const legacyCallID = "resp-legacy-plain-0001"
+	legacyVC := verifiedCallBook{
+		Login: verifiedCallsBinding(account),
+		Calls: map[string]call{
+			legacyCallID: {
+				ID:     legacyCallID,
+				Model:  "gemini-4-carbon",
+				At:     now.Add(-20 * time.Minute),
+				tokens: tokens{Input: 200000, Output: 50000, Read: 100000},
+			},
+		},
+	}
+	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), legacyVC); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyAnchor := anchorBook{
+		Login: anchorBinding(account),
+		Proofs: map[string]desktopProof{
+			digest(legacyCallID): {
+				Owner: digest(digest(legacyCallID) + account),
+				From:  now.Add(-21 * time.Minute).UnixNano(),
+				At:    now.Add(-20 * time.Minute).UnixNano(),
+				Until: now.Add(-19 * time.Minute).UnixNano(),
+			},
+		},
+	}
+	if err := writeJSON(filepath.Join(dirs.data, anchorFile), legacyAnchor); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyHistory := bookFile{
+		Binding: digest(member.Upload),
+		Pools: map[string][]bookWindow{
+			"Gemini": {{
+				Start:  now.Add(-2 * time.Hour).UnixMilli(),
+				End:    now.Add(-time.Hour).UnixMilli(),
+				amount: amount{Input: 3.50, Output: 7.00, Cache: 0.50},
+			}},
+		},
+	}
+	if err := writeJSON(filepath.Join(dirs.data, historyFile), legacyHistory); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyQuota := quotaCache{
+		At:      now.Add(-30 * time.Second).UnixMilli(),
+		Raw:     string(quotaDocument(now)),
+		Binding: member.localBinding(account),
+	}
+	if err := writeJSON(filepath.Join(dirs.data, quotaCacheFile), legacyQuota); err != nil {
+		t.Fatal(err)
+	}
+
+	// Load all 4 ledgers: each must preserve legacy data and atomically re-encrypt on disk.
+	merged := dirs.mergeAndPersistVerifiedCalls(account, nil, nil, now.Add(-time.Hour), now)
+	if len(merged) != 1 || merged[legacyCallID].Input != 200000 {
+		t.Fatalf("legacy plaintext verified-calls.json lost data during upgrade: %+v", merged)
+	}
+	if ab := dirs.loadAnchors(); len(ab.Proofs) != 1 || ab.Login != anchorBinding(account) {
+		t.Fatalf("legacy plaintext anchors.json lost data during upgrade: %+v", ab)
+	}
+	if hb := dirs.loadBook(member); len(hb.Pools["Gemini"]) != 1 || hb.Pools["Gemini"][0].Input != 3.50 {
+		t.Fatalf("legacy plaintext history.json lost data during upgrade: %+v", hb)
+	}
+	if qc, ok := dirs.readCachedQuota(member, account, quotaCacheTTL); !ok || qc.Raw != legacyQuota.Raw {
+		t.Fatalf("legacy plaintext quota.json lost data during upgrade: ok=%v", ok)
+	}
+
+	// Verify all 4 files on disk are now encrypted (not plaintext JSON) and reload cleanly.
+	for _, name := range []string{verifiedCallsFile, anchorFile, historyFile, quotaCacheFile} {
+		raw, err := os.ReadFile(filepath.Join(dirs.data, name))
+		if err != nil {
+			t.Fatalf("read migrated %s: %v", name, err)
+		}
+		if json.Valid(raw) {
+			t.Fatalf("migrated %s is still plaintext JSON on disk", name)
+		}
+	}
+	if vc, ok := dirs.loadVerifiedCalls(); !ok || len(vc.Calls) != 1 {
+		t.Fatalf("re-encrypted verified-calls.json failed reload: ok=%v len=%d", ok, len(vc.Calls))
+	}
+	if ab := dirs.loadAnchors(); len(ab.Proofs) != 1 {
+		t.Fatalf("re-encrypted anchors.json failed reload: %+v", ab)
+	}
+	if hb := dirs.loadBook(member); len(hb.Pools["Gemini"]) != 1 {
+		t.Fatalf("re-encrypted history.json failed reload: %+v", hb)
+	}
+	if qc, ok := dirs.readCachedQuota(member, account, quotaCacheTTL); !ok || qc.Raw == "" {
+		t.Fatalf("re-encrypted quota.json failed reload: ok=%v", ok)
+	}
+}
+
+func TestLayoutHonorsEnvOverridesWhileIsolatingTrustedDataDir(t *testing.T) {
 	home := t.TempDir()
 	customData := filepath.Join(t.TempDir(), "custom-data")
 	customConfig := filepath.Join(t.TempDir(), "custom-config")
 	customCache := filepath.Join(t.TempDir(), "custom-cache")
 
+	var expectedDefaultData string
 	if runtime.GOOS == "windows" {
+		localAppData := filepath.Join(home, "AppData", "Local")
 		t.Setenv("USERPROFILE", home)
 		t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
-		t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+		t.Setenv("LOCALAPPDATA", localAppData)
+		expectedDefaultData = filepath.Join(localAppData, "agy-family-usage")
 	} else {
 		t.Setenv("HOME", home)
-		t.Setenv("XDG_DATA_HOME", filepath.Join(t.TempDir(), "custom-xdg-data"))
+		if runtime.GOOS == "darwin" {
+			expectedDefaultData = filepath.Join(home, "Library", "Application Support", "agy-family-usage")
+		} else {
+			customXDGData := filepath.Join(t.TempDir(), "custom-xdg-data")
+			t.Setenv("XDG_DATA_HOME", customXDGData)
+			expectedDefaultData = filepath.Join(customXDGData, "agy-family-usage")
+		}
 	}
 	t.Setenv("AGY_FAMILY_USAGE_DATA", customData)
 	t.Setenv("XDG_CONFIG_HOME", customConfig)
 	t.Setenv("XDG_CACHE_HOME", customCache)
 
-	// Default production mode: allowLayoutEnvOverrides must be false and env redirects ignored.
-	if allowLayoutEnvOverrides {
-		t.Fatal("allowLayoutEnvOverrides must default to false")
-	}
-	locked, err := layout()
+	got, err := layout()
 	if err != nil {
 		t.Fatalf("layout() failed: %v", err)
 	}
-	if locked.data == customData {
-		t.Fatalf("layout() honored AGY_FAMILY_USAGE_DATA in default locked mode: %q", locked.data)
+	if got.data != customData {
+		t.Fatalf("layout() must honor AGY_FAMILY_USAGE_DATA: got %q want %q", got.data, customData)
 	}
-	if locked.config == filepath.Join(customConfig, "magpie") {
-		t.Fatalf("layout() honored XDG_CONFIG_HOME in default locked mode: %q", locked.config)
+	if got.config != filepath.Join(customConfig, "magpie") {
+		t.Fatalf("layout() must honor XDG_CONFIG_HOME: got %q want %q", got.config, filepath.Join(customConfig, "magpie"))
 	}
-	if locked.cache == filepath.Join(customCache, "magpie") {
-		t.Fatalf("layout() honored XDG_CACHE_HOME in default locked mode: %q", locked.cache)
+	if got.cache != filepath.Join(customCache, "magpie") {
+		t.Fatalf("layout() must honor XDG_CACHE_HOME: got %q want %q", got.cache, filepath.Join(customCache, "magpie"))
 	}
-
-	// Explicit test override mode: AGY_FAMILY_USAGE_DATA is honored.
-	prev := allowLayoutEnvOverrides
-	allowLayoutEnvOverrides = true
-	t.Cleanup(func() { allowLayoutEnvOverrides = prev })
-
-	overridden, err := layout()
-	if err != nil {
-		t.Fatalf("layout() with override failed: %v", err)
-	}
-	if overridden.data != customData {
-		t.Fatalf("layout() did not honor AGY_FAMILY_USAGE_DATA when explicitly enabled: got %q want %q", overridden.data, customData)
+	if got.defaultData != expectedDefaultData || got.trustedDataDir() != expectedDefaultData {
+		t.Fatalf("AGY_FAMILY_USAGE_DATA must not redirect defaultData/trustedDataDir: got (%q, %q) want %q",
+			got.defaultData, got.trustedDataDir(), expectedDefaultData)
 	}
 }
 
@@ -415,6 +525,91 @@ func TestConflictAndForeignOwnerSuppressAndEvictPersistedCalls(t *testing.T) {
 			t.Fatalf("legitimate call %s missing from persisted ledger", goodID)
 		}
 	})
+}
+
+func TestActiveCLILogValidFalseDoesNotEvictVerifiedCalls(t *testing.T) {
+	cases := []struct {
+		name           string
+		logBody        string
+		expectEviction bool
+	}{
+		{
+			name: "partial trailing line at EOF",
+			logBody: "I1218 09:05:22.100000 100 server_oauth.go:1] applyAuthResult: email=" + account + ", authMethod=consumer, quotaProject=\n" +
+				"I1218 09:05:23.100000 100 http_helpers.go:1] URL: https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: t1 ResponseID: resp-active-keep-0001\n" +
+				"I1218 09:05:24.100000 100 http_helpers.go:1] partial-write-in-progress",
+			expectEviction: false,
+		},
+		{
+			name:           "missing applyAuthResult line",
+			logBody:        "I1218 09:05:23.100000 100 http_helpers.go:1] URL: https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: t1 ResponseID: resp-active-keep-0001\n",
+			expectEviction: false,
+		},
+		{
+			name: "foreign auth conflict even with partial trailing line",
+			logBody: "I1218 09:05:22.100000 100 server_oauth.go:1] applyAuthResult: email=other@example.invalid, authMethod=consumer, quotaProject=\n" +
+				"I1218 09:05:23.100000 100 http_helpers.go:1] URL: https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: t1 ResponseID: resp-active-keep-0001\n" +
+				"I1218 09:05:24.100000 100 partial-line",
+			expectEviction: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			dirs := testPaths(t)
+			stubIdentity(t, account)
+
+			const targetID = "resp-active-keep-0001"
+			if err := dirs.save(verifiedCallsFile, verifiedCallBook{
+				Login: verifiedCallsBinding(account),
+				Calls: map[string]call{
+					targetID: {
+						ID:     targetID,
+						Model:  "gemini-4-carbon",
+						At:     now.Add(-10 * time.Minute),
+						tokens: tokens{Input: 120000, Output: 30000},
+					},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+			logDir := filepath.Join(cli, "log")
+			if err := os.MkdirAll(logDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(logDir, "acp-server-20261218_090522-2001.log"), []byte(tc.logBody), 0600); err != nil {
+				t.Fatal(err)
+			}
+			writeStep(t, cli, "conv-active", targetID, "gemini-4-carbon", now.Add(-10*time.Minute), tokens{Input: 120000, Output: 30000})
+
+			since := now.Add(-time.Hour)
+			live, _, rejectedIDs := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+			if len(live) != 0 {
+				t.Fatalf("invalid/incomplete log should not yield live calls: %+v", live)
+			}
+			if rejectedIDs[targetID] != tc.expectEviction {
+				t.Fatalf("rejectedIDs[%s] = %v, want %v", targetID, rejectedIDs[targetID], tc.expectEviction)
+			}
+
+			merged := dirs.mergeAndPersistVerifiedCalls(account, live, rejectedIDs, since, now)
+			_, presentInMerged := merged[targetID]
+			if presentInMerged == tc.expectEviction {
+				t.Fatalf("merged[%s] present=%v, expectEviction=%v", targetID, presentInMerged, tc.expectEviction)
+			}
+
+			book, loaded := dirs.loadVerifiedCalls()
+			if !loaded {
+				t.Fatal("expected verified-calls.json to remain loadable")
+			}
+			_, stillPersisted := book.Calls[targetID]
+			if stillPersisted == tc.expectEviction {
+				t.Fatalf("persisted[%s] present=%v, expectEviction=%v", targetID, stillPersisted, tc.expectEviction)
+			}
+		})
+	}
 }
 
 func TestVerifyGatePreventsPersistingAnchorsAndVerifiedCallsOnRejection(t *testing.T) {

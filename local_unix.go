@@ -36,30 +36,26 @@ func layout() (paths, error) {
 		local = appSupport
 	} else {
 		roaming = filepath.Join(home, ".config")
+		if custom := os.Getenv("XDG_CONFIG_HOME"); localPath(custom) {
+			roaming = custom
+		}
 		local = filepath.Join(home, ".local", "share")
-		if allowLayoutEnvOverrides {
-			if custom := os.Getenv("XDG_CONFIG_HOME"); localPath(custom) {
-				roaming = custom
-			}
-			if custom := os.Getenv("XDG_DATA_HOME"); localPath(custom) {
-				local = custom
-			}
+		if custom := os.Getenv("XDG_DATA_HOME"); localPath(custom) {
+			local = custom
 		}
 	}
 	defaultData := filepath.Join(local, "agy-family-usage")
 	data := defaultData
+	if custom := os.Getenv("AGY_FAMILY_USAGE_DATA"); localPath(custom) {
+		data = custom
+	}
 	cache := filepath.Join(home, ".cache", "magpie")
+	if custom := os.Getenv("XDG_CACHE_HOME"); localPath(custom) {
+		cache = filepath.Join(custom, "magpie")
+	}
 	config := filepath.Join(home, ".config", "magpie")
-	if allowLayoutEnvOverrides {
-		if custom := os.Getenv("AGY_FAMILY_USAGE_DATA"); localPath(custom) {
-			data = custom
-		}
-		if custom := os.Getenv("XDG_CACHE_HOME"); localPath(custom) {
-			cache = filepath.Join(custom, "magpie")
-		}
-		if custom := os.Getenv("XDG_CONFIG_HOME"); localPath(custom) {
-			config = filepath.Join(custom, "magpie")
-		}
+	if custom := os.Getenv("XDG_CONFIG_HOME"); localPath(custom) {
+		config = filepath.Join(custom, "magpie")
 	}
 	return paths{home: home, roaming: roaming, local: local, data: data, defaultData: defaultData, cache: cache, config: config}, nil
 }

@@ -477,8 +477,12 @@ const (
 func (dirs paths) readCachedQuota(member membership, login string, maxAge time.Duration) (quotaCache, bool) {
 	binding := member.localBinding(login)
 	var cached quotaCache
-	if dirs.load(quotaCacheFile, &cached) == nil && cached.Binding == binding && cached.Raw != "" {
+	migrated, err := dirs.loadMigrating(quotaCacheFile, &cached)
+	if err == nil && cached.Binding == binding && cached.Raw != "" {
 		if age := time.Now().UnixMilli() - cached.At; cached.At >= member.Permit.From && age >= 0 && age <= maxAge.Milliseconds() {
+			if migrated {
+				_ = dirs.save(quotaCacheFile, cached)
+			}
 			return cached, true
 		}
 	}
