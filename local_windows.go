@@ -29,7 +29,8 @@ func layout() (paths, error) {
 	if err != nil || !localPath(home) || !localPath(roaming) || !localPath(local) {
 		return paths{}, invalidStorage
 	}
-	data := filepath.Join(local, "agy-family-usage")
+	defaultData := filepath.Join(local, "agy-family-usage")
+	data := defaultData
 	if custom := os.Getenv("AGY_FAMILY_USAGE_DATA"); localPath(custom) {
 		data = custom
 	}
@@ -41,7 +42,7 @@ func layout() (paths, error) {
 	if custom := os.Getenv("XDG_CONFIG_HOME"); localPath(custom) {
 		config = filepath.Join(custom, "magpie")
 	}
-	return paths{home: home, roaming: roaming, local: local, data: data, cache: cache, config: config}, nil
+	return paths{home: home, roaming: roaming, local: local, data: data, defaultData: defaultData, cache: cache, config: config}, nil
 }
 
 func protect(data []byte, encrypt bool) ([]byte, error) {
