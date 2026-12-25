@@ -28,7 +28,7 @@ type panelResult struct {
 	Limits   map[string]memberLimit `json:"limits,omitempty"`
 }
 
-func (member membership) panelReport(ctx context.Context) (familyReport, error) {
+func (member membership) panelReportOnce(ctx context.Context) (familyReport, error) {
 	headers := map[string]string{
 		"Accept":                  reportMediaType,
 		"X-Magpie-Family-Metrics": "1",
@@ -56,6 +56,10 @@ func (member membership) panelReport(ctx context.Context) (familyReport, error) 
 	return report, nil
 }
 
+func (member membership) panelReport(ctx context.Context) (familyReport, error) {
+	return runReadOnlyCheckWithRetry(ctx, member.panelReportOnce)
+}
+
 func localResult(status reportStatus) panelResult {
 	return panelResult{commandReport: commandReport{Local: status}, Personal: []personalWindow{}}
 }
@@ -78,8 +82,30 @@ func (dirs paths) readReport(withPersonal bool) panelResult {
 		}
 		return result
 	}
-	httpCtx, httpCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), 16*time.Second)
 	defer httpCancel()
+
+	// Reuse fresh cached quota.json (<2 min for same login/membership) without
+	// spawning `agy usage`; otherwise run localQuota concurrently with /v1/check.
+	qc, haveFreshQuota := dirs.readCachedQuota(member, login, quotaCacheTTL)
+	var quotaCh chan quotaCache
+	var qCancel context.CancelFunc
+	if !haveFreshQuota {
+		var qCtx context.Context
+		qCtx, qCancel = context.WithTimeout(context.Background(), 10*time.Second)
+		defer qCancel()
+		quotaCh = make(chan quotaCache, 1)
+		go func() {
+			fetched := dirs.localQuota(qCtx, member, login)
+			if fetched.Raw == "" {
+				if stale, ok := dirs.readCachedQuota(member, login, quotaOverlayFallback); ok {
+					fetched = stale
+				}
+			}
+			quotaCh <- fetched
+		}()
+	}
+
 	var report familyReport
 	var limits map[string]memberLimit
 	var err error
@@ -90,11 +116,16 @@ func (dirs paths) readReport(withPersonal bool) panelResult {
 		report, err = member.report(httpCtx)
 		limits = report.Limits
 	}
-	if err == nil {
+	if err != nil {
+		if qCancel != nil {
+			qCancel()
+			<-quotaCh
+		}
+	} else {
+		if quotaCh != nil {
+			qc = <-quotaCh
+		}
 		nowMS := time.Now().UnixMilli()
-		qCtx, qCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		qc := dirs.localQuota(qCtx, member, login)
-		qCancel()
 		localPools := parseLocalUsage([]byte(qc.Raw), login, member.Permit, qc.At)
 		overlayLocalQuota(&report, localPools, member, qc.At, nowMS)
 		if withPersonal {

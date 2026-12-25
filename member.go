@@ -492,19 +492,36 @@ func (dirs paths) localQuota(ctx context.Context, member membership, login strin
 	return cached
 }
 
-func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, login string, timeout time.Duration) (quotaCache, error) {
+const (
+	quotaCacheTTL        = 2 * time.Minute
+	quotaOverlayFallback = 10 * time.Minute
+)
+
+func (dirs paths) readCachedQuota(member membership, login string, maxAge time.Duration) (quotaCache, bool) {
+	return dirs.readCachedQuotaContext(context.Background(), member, login, maxAge, stateLockTimeout)
+}
+
+func (dirs paths) readCachedQuotaContext(ctx context.Context, member membership, login string, maxAge time.Duration, lockTimeout time.Duration) (quotaCache, bool) {
 	binding := member.localBinding(login)
 	var cached quotaCache
-	if unlock, lockErr := dirs.lockShared(ctx, quotaLockFile, min(timeout, stateLockTimeout)); lockErr == nil {
+	if unlock, lockErr := dirs.lockShared(ctx, quotaLockFile, lockTimeout); lockErr == nil {
 		ok := readJSON(filepath.Join(dirs.data, quotaCacheFile), 2<<20, &cached)
 		unlock()
 		if ok && cached.Binding == binding && cached.Raw != "" {
-			if age := time.Now().UnixMilli() - cached.At; cached.At >= member.Permit.From && age >= 0 && age <= 2*60*1000 {
-				return cached, nil
+			if age := time.Now().UnixMilli() - cached.At; cached.At >= member.Permit.From && age >= 0 && age <= maxAge.Milliseconds() {
+				return cached, true
 			}
 		}
 	}
+	return quotaCache{}, false
+}
+
+func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, login string, timeout time.Duration) (quotaCache, error) {
+	if cached, ok := dirs.readCachedQuotaContext(ctx, member, login, quotaCacheTTL, min(timeout, stateLockTimeout)); ok {
+		return cached, nil
+	}
 	// Never hold quota.lock while invoking external agy.exe subprocess.
+	binding := member.localBinding(login)
 	run, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	raw, err := dirs.fetchUsageWithErr(run)
@@ -514,7 +531,7 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 	if raw == nil {
 		return quotaCache{}, quotaExecErr
 	}
-	cached = quotaCache{At: time.Now().UnixMilli(), Raw: string(raw), Binding: binding}
+	cached := quotaCache{At: time.Now().UnixMilli(), Raw: string(raw), Binding: binding}
 	if unlock, lockErr := dirs.lockExclusive(ctx, quotaLockFile, stateLockTimeout); lockErr == nil {
 		defer unlock()
 		if guardErr := dirs.guard(member, login, time.Now()); guardErr != nil {

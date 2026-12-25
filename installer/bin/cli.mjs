@@ -19,8 +19,8 @@ import { createInterface } from 'node:readline/promises';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-const INSTALLER_VERSION = '0.4.19';
-const DEFAULT_VERSION = '0.4.19';
+const INSTALLER_VERSION = '0.4.20';
+const DEFAULT_VERSION = '0.4.20';
 const DEFAULT_MIRROR_URL = (process.env.AGY_USAGE_MIRROR_URL || '').trim();
 const GITHUB_RELEASE_BASE =
   'https://github.com/RprPayador/agy-family-usage/releases/download';
@@ -30,6 +30,20 @@ const GITHUB_RELEASE_BASE =
 // nest per-platform digests under keys such as "windows-amd64", "darwin-arm64",
 // and "darwin-amd64".
 const KNOWN_RELEASES = Object.freeze({
+  '0.4.20': {
+    'windows-amd64': {
+      sha256: '4372e67783ac1c83df6519c6b88669f35211101a0c09f17fb780b179c7eb7abe',
+      size: 4933239,
+    },
+    'darwin-arm64': {
+      sha256: 'c55f15488bd8eeac39ef6046307de2879d4dcb0052f66c87046e907462fb89c0',
+      size: 4638998,
+    },
+    'darwin-amd64': {
+      sha256: 'f5892348b4f1a739e993bf7e43a1460d69395d1016da8c758fe38ff92b25c81c',
+      size: 4884145,
+    },
+  },
   '0.4.19': {
     'windows-amd64': {
       sha256: 'e1b495c7eccf67dddde07818ba5fbac8eb3adfe687402d432f3551ca86304b2d',
@@ -290,7 +304,7 @@ function parseArgs(argv) {
     throw new Error(`无效的 --source 值: ${opts.source}（仅支持 auto | github | mirror）`);
   }
   if (!/^\d+\.\d+\.\d+$/.test(opts.version)) {
-    throw new Error(`无效的版本号格式: ${opts.version}（应为如 0.4.19）`);
+    throw new Error(`无效的版本号格式: ${opts.version}（应为如 0.4.20）`);
   }
   opts.mirror = opts.mirror.trim().replace(/\/+$/, '');
   if (opts.source === 'mirror' && !opts.mirror) {

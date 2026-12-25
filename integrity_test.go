@@ -260,3 +260,40 @@ func TestStopWithConsentPreventsPostStopWriteBack(t *testing.T) {
 		t.Fatalf("anchors.json was recreated after stop: %v", err)
 	}
 }
+
+func TestPluginRootDirFallbackFromPluginUpdates(t *testing.T) {
+	home := t.TempDir()
+	defaultRoot := filepath.Join(home, ".gemini", "config", "plugins", "agy-usage")
+	updatesDir := filepath.Join(t.TempDir(), "agy-family-usage", "plugin-updates")
+	stagedExe := filepath.Join(updatesDir, "agy-0.4.19.exe")
+
+	// 1. Explicit AGY_USAGE_PLUGIN_ROOT always wins.
+	customEnv := filepath.Join(t.TempDir(), "custom-root")
+	t.Setenv("AGY_USAGE_PLUGIN_ROOT", customEnv)
+	if got := pluginRootDirWithHome(stagedExe, home); got != customEnv {
+		t.Fatalf("env override mismatch: got %q want %q", got, customEnv)
+	}
+
+	// 2. Empty env + running from plugin-updates/ + no default plugin.json -> stays updatesDir.
+	t.Setenv("AGY_USAGE_PLUGIN_ROOT", "")
+	if got := pluginRootDirWithHome(stagedExe, home); !pathEqual(got, updatesDir) {
+		t.Fatalf("without default plugin.json expected %q, got %q", updatesDir, got)
+	}
+
+	// 3. Empty env + running from plugin-updates/ + default plugin.json exists -> falls back to ~/.gemini/config/plugins/agy-usage.
+	if err := os.MkdirAll(defaultRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(defaultRoot, "plugin.json"), []byte(`{"name":"agy-usage","version":"0.4.19"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := pluginRootDirWithHome(stagedExe, home); !pathEqual(got, defaultRoot) {
+		t.Fatalf("expected fallback to %q, got %q", defaultRoot, got)
+	}
+
+	// 4. Empty env + running from a non-plugin-updates directory -> returns exe directory.
+	customInstall := filepath.Join(t.TempDir(), "my-agy-usage")
+	if got := pluginRootDirWithHome(filepath.Join(customInstall, "agy-usage.exe"), home); !pathEqual(got, customInstall) {
+		t.Fatalf("non-updates exe expected %q, got %q", customInstall, got)
+	}
+}

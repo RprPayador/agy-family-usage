@@ -366,36 +366,68 @@ func serverFallbackPools(report familyReport, grant permit, now int64) []reading
 	return result
 }
 
-func readingMatchesModel(pool reading, model string) bool {
+// modelMatchQuality returns 2 on an exact match in explicit, 1 when model is a
+// hyphen-delimited sub-variant of an explicit base family (e.g.
+// "gemini-4-carbon-ultra" when `agy usage` lists "Gemini Carbon" -> "gemini-4-carbon"),
+// and 0 otherwise.
+func modelMatchQuality(explicit []string, model string) int {
+	if model == "" || len(explicit) == 0 {
+		return 0
+	}
+	if slices.Contains(explicit, model) {
+		return 2
+	}
+	for _, candidate := range explicit {
+		if candidate != "" && strings.HasPrefix(model, candidate+"-") {
+			return 1
+		}
+	}
+	return 0
+}
+
+func readingMatchQuality(pool reading, model string) int {
 	model = familyID(model)
 	if model == "" {
-		return false
+		return 0
 	}
 	if len(pool.Models) > 0 {
-		return slices.Contains(pool.Models, model)
+		return modelMatchQuality(pool.Models, model)
 	}
 	if !pool.ServerFallback {
-		return false
+		return 0
 	}
 	switch poolID(pool.Pool) {
 	case "Gemini":
-		return strings.HasPrefix(model, "gemini-")
+		if strings.HasPrefix(model, "gemini-") {
+			return 1
+		}
 	case "Claude & GPT":
-		return strings.HasPrefix(model, "claude-") || strings.HasPrefix(model, "gpt-")
+		if strings.HasPrefix(model, "claude-") || strings.HasPrefix(model, "gpt-") {
+			return 1
+		}
 	case "Claude":
-		return strings.HasPrefix(model, "claude-")
+		if strings.HasPrefix(model, "claude-") {
+			return 1
+		}
 	case "GPT":
-		return strings.HasPrefix(model, "gpt-")
+		if strings.HasPrefix(model, "gpt-") {
+			return 1
+		}
 	}
-	return false
+	return 0
+}
+
+func readingMatchesModel(pool reading, model string) bool {
+	return readingMatchQuality(pool, model) > 0
 }
 
 func readingAcceptsModel(pool reading, pools []reading, model string) bool {
-	if !readingMatchesModel(pool, model) {
+	q := readingMatchQuality(pool, model)
+	if q == 0 {
 		return false
 	}
 	return !slices.ContainsFunc(pools, func(other reading) bool {
-		return other.Pool != pool.Pool && readingMatchesModel(other, model)
+		return other.Pool != pool.Pool && readingMatchQuality(other, model) >= q
 	})
 }
 
