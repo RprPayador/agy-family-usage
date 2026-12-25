@@ -4,8 +4,13 @@ import (
 	_ "embed"
 	"encoding/json"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
+
+// snapshotDateSuffix matches trailing -YYYYMMDD or -YYYY-MM-DD snapshot suffixes
+// used only as a pricing fallback when exact model keys miss.
+var snapshotDateSuffix = regexp.MustCompile(`-(?:\d{8}|\d{4}-\d{2}-\d{2})$`)
 
 //go:embed prices.json
 var bundledPrices []byte
@@ -72,10 +77,16 @@ func loadPrices(cache string) catalog {
 }
 
 func (prices catalog) forCall(row call) rate {
+	raw := normalize(row.Model)
 	id := familyID(row.Model)
-	base, ok := prices[row.Model]
+	base, ok := prices[raw]
 	if !ok {
 		base, ok = prices[id]
+	}
+	if !ok {
+		if stripped := snapshotDateSuffix.ReplaceAllString(id, ""); stripped != id {
+			base, ok = prices[stripped]
+		}
 	}
 	if !ok && strings.HasPrefix(id, "gemini-4-carbon-") {
 		base, ok = prices["gemini-4-carbon"]
