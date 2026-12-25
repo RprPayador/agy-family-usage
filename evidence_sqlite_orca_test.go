@@ -255,7 +255,7 @@ func TestStepsRejectsCorruptAndSymlinkAndReportsMissingGenMetadata(t *testing.T)
 	}
 
 	// evidence() must propagate both db-read-error and gen-metadata-missing into skips.
-	calls, skips, _ := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+	calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
 	if len(calls) != 1 || calls["resp-ok-0001"].Model != "gemini-4-neon" {
 		t.Fatalf("expected valid call to still be collected, got %+v", calls)
 	}
@@ -415,7 +415,7 @@ func TestCLIDirsOrcaAndOrcadDiscoveryDedupAndSymlinkRejection(t *testing.T) {
 	writeLog(t, orcaChatACP, account, "resp-orca-chat-acp-0003")
 	writeStep(t, orcaChatACP, "conv-3", "resp-orca-chat-acp-0003", "gemini-4-helium-d", now.Add(-8*time.Minute), tokens{Input: 3000, Output: 400})
 
-	calls, skips, _ := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(skips) != 0 {
 		t.Fatalf("unexpected skips: %v", skips)
 	}
@@ -688,7 +688,7 @@ func TestStepsTransientGenMetadataMissingRecoversOnRetry(t *testing.T) {
 			done <- execErr
 		}()
 
-		calls, skips, _ := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+		calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
 		if execErr := <-done; execErr != nil {
 			t.Fatalf("failed inserting delayed gen_metadata: %v", execErr)
 		}

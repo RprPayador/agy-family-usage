@@ -295,7 +295,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	}
 	book := dirs.loadBook(member)
 	usageFrom := time.UnixMilli(member.Permit.usageFrom())
-	liveCalls, skips, rejectedIDs := dirs.evidence(ctx, member.Scope, login, dirs.loadAnchors(), usageFrom, now)
+	liveCalls, skips, rejectedIDs := dirs.evidenceWithConflicts(ctx, member.Scope, login, dirs.loadAnchors(), usageFrom, now)
 	calls := liveCalls
 	if ctx.Err() == nil {
 		calls = dirs.mergeVerifiedCallsReadOnly(login, liveCalls, rejectedIDs, usageFrom, now)

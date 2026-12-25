@@ -49,13 +49,13 @@ type call struct {
 }
 
 const (
-	maxDesktopLogBytes   = 64 << 20
-	maxDesktopLogEntries = 100000
-	desktopLogSkew       = 2 * time.Minute
-	desktopProofMaxAge   = 14 * 24 * time.Hour
-	maxDesktopProofs     = 20000
-	verifiedCallMaxAge   = 14 * 24 * time.Hour
-	maxVerifiedCalls     = 100000
+	maxDesktopLogBytes        = 64 << 20
+	maxDesktopLogEntries      = 100000
+	desktopLogSkew            = 2 * time.Minute
+	desktopProofMaxAge        = 14 * 24 * time.Hour
+	maxDesktopProofs          = 20000
+	verifiedCallMaxAge        = 14 * 24 * time.Hour
+	maxVerifiedCalls          = 100000
 	maxStepDBBytes            = 256 << 20
 	stepsMaxAttempts          = 3
 	maxStepDBCacheEntries     = 512
@@ -146,11 +146,11 @@ func familyID(model string) string {
 			s = claudeDot.ReplaceAllString(s, "$1-$2")
 		}
 	}
-	s = deployment.ReplaceAllString(s, "$1")
 	for range 6 {
 		before := s
 		s = effort.ReplaceAllString(s, "")
 		if strings.HasPrefix(s, "gemini-") {
+			s = deployment.ReplaceAllString(s, "$1")
 			s = strings.TrimSuffix(s, "-tiered")
 			s = strings.TrimSuffix(s, "-trial")
 			s = geminiExperiment.ReplaceAllString(s, "$1")
@@ -164,6 +164,11 @@ func familyID(model string) string {
 	}
 	if mapped, ok := agyCanonicalAliases[s]; ok {
 		s = mapped
+	}
+	// Canonicalize claude-mythos-* to claude-fable-* so reported model names
+	// match server-side publicTokenRates.
+	if after, ok := strings.CutPrefix(s, "claude-mythos-"); ok && after != "" {
+		s = "claude-fable-" + after
 	}
 	return s
 }
@@ -968,6 +973,7 @@ func (dirs paths) recordDesktop(login, conversation string, invocation, steps in
 }
 
 func (dirs paths) recordDesktopAt(root, login, conversation string, invocation, steps int, event string, at time.Time) error {
+	login = normalize(login)
 	if login == "" || conversation == "" || len(conversation) > 128 || invocation < 0 || steps < 0 {
 		return noEvidence
 	}
@@ -1006,13 +1012,16 @@ func (dirs paths) recordDesktopAt(root, login, conversation string, invocation, 
 	}
 	key := digest(root + "\x00" + conversation + "\x00" + strconv.Itoa(invocation) + "\x00" + strconv.Itoa(steps))
 	if event == "PreInvocation" {
-		if len(book.Pending) < 256 {
+		if scanDesktopAuthState(log, login) == desktopAuthForeignBlocked {
+			delete(book.Pending, key)
+		} else if len(book.Pending) < 256 {
 			book.Pending[key] = desktopInvocation{Started: at.UnixNano(), Bytes: len(log), Prefix: digest(string(log))}
 		}
 	} else if prior, found := book.Pending[key]; event == "PostInvocation" && found {
 		delete(book.Pending, key)
 		if prior.Bytes > 0 && prior.Bytes <= len(log) && digest(string(log[:prior.Bytes])) == prior.Prefix {
-			book.addDesktop(log[prior.Bytes:], login, prior.Started, at)
+			priorState := scanDesktopAuthState(log[:prior.Bytes], login)
+			book.addDesktop(log[prior.Bytes:], login, priorState, prior.Started, at)
 		}
 	}
 	return dirs.save(anchorFile, book)
@@ -1142,6 +1151,52 @@ const (
 	desktopAuthForeign
 )
 
+// desktopAuthState models desktop log ownership as a 3-state machine:
+//   - desktopAuthDefaultTrusted: no foreign auth observed yet (default trusted)
+//   - desktopAuthConfirmedSelf: explicitly confirmed current login via applyAuthResult
+//   - desktopAuthForeignBlocked: sticky foreign-account block until desktopAuthSame
+type desktopAuthState int
+
+const (
+	desktopAuthDefaultTrusted desktopAuthState = iota
+	desktopAuthConfirmedSelf
+	desktopAuthForeignBlocked
+)
+
+func advanceDesktopAuthState(state desktopAuthState, ev desktopAuthEvent) desktopAuthState {
+	switch ev {
+	case desktopAuthForeign:
+		return desktopAuthForeignBlocked
+	case desktopAuthSame:
+		return desktopAuthConfirmedSelf
+	case desktopAuthBoundary:
+		if state == desktopAuthForeignBlocked {
+			return desktopAuthForeignBlocked
+		}
+		return desktopAuthDefaultTrusted
+	default:
+		return state
+	}
+}
+
+// scanDesktopAuthState replays the shared desktop auth state machine across raw
+// log bytes (bounded by maxDesktopLogBytes) and returns the resulting state.
+func scanDesktopAuthState(raw []byte, login string) desktopAuthState {
+	login = normalize(login)
+	if login == "" || len(raw) > maxDesktopLogBytes {
+		return desktopAuthForeignBlocked
+	}
+	state := desktopAuthDefaultTrusted
+	for line := range bytes.Lines(raw) {
+		trimmed := trimDesktopLogLine(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		state = advanceDesktopAuthState(state, classifyDesktopAuth(trimmed, login))
+	}
+	return state
+}
+
 func trimDesktopLogLine(line []byte) []byte {
 	line = bytes.TrimRight(line, "\r\n")
 	line = bytes.TrimPrefix(line, desktopLogPrefix)
@@ -1251,7 +1306,7 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 
 	reader := bufio.NewReaderSize(io.LimitReader(file, maxDesktopLogBytes+1), 128<<10)
 	seen := map[string]time.Time{}
-	foreignAuth := false
+	authState := desktopAuthDefaultTrusted
 	hadBoundary := false
 	hadForeign := false
 	var logStart time.Time
@@ -1280,19 +1335,18 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 					}
 				}
 			}
-			switch classifyDesktopAuth(trimmed, login) {
+			ev := classifyDesktopAuth(trimmed, login)
+			authState = advanceDesktopAuthState(authState, ev)
+			switch ev {
 			case desktopAuthBoundary:
 				clear(seen)
-				foreignAuth = false
 				hadBoundary = true
 			case desktopAuthForeign:
 				clear(seen)
-				foreignAuth = true
 				hadForeign = true
 			case desktopAuthSame:
-				foreignAuth = false
 			case desktopAuthNone:
-				if complete && !foreignAuth && bytes.Contains(trimmed, []byte(" ResponseID: ")) {
+				if complete && authState != desktopAuthForeignBlocked && bytes.Contains(trimmed, []byte(" ResponseID: ")) {
 					response := direct.FindSubmatch(trimmed)
 					stamp := desktopTime.FindSubmatch(trimmed)
 					if response != nil && stamp != nil {
@@ -1325,7 +1379,11 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 	}
 }
 
-func (book anchorBook) addDesktop(raw []byte, login string, from int64, until time.Time) {
+func (book anchorBook) addDesktop(raw []byte, login string, priorState desktopAuthState, from int64, until time.Time) {
+	login = normalize(login)
+	if login == "" || priorState == desktopAuthForeignBlocked {
+		return
+	}
 	for line := range bytes.Lines(raw) {
 		trimmed := trimDesktopLogLine(line)
 		if len(trimmed) == 0 {
@@ -1334,7 +1392,7 @@ func (book anchorBook) addDesktop(raw []byte, login string, from int64, until ti
 		if bytes.Contains(trimmed, []byte("applyAuthResult:")) {
 			return
 		}
-		if ev := classifyDesktopAuth(trimmed, login); ev == desktopAuthBoundary || ev == desktopAuthForeign {
+		if classifyDesktopAuth(trimmed, login) != desktopAuthNone {
 			return
 		}
 	}
@@ -1416,7 +1474,12 @@ func appDataDir(raw, home string) string {
 	return app
 }
 
-func (dirs paths) evidence(ctx context.Context, selected scope, login string, book anchorBook, since, now time.Time) (map[string]call, map[string]int, map[string]bool) {
+func (dirs paths) evidence(ctx context.Context, selected scope, login string, book anchorBook, since, now time.Time) (map[string]call, map[string]int) {
+	found, skips, _ := dirs.evidenceWithConflicts(ctx, selected, login, book, since, now)
+	return found, skips
+}
+
+func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, login string, book anchorBook, since, now time.Time) (map[string]call, map[string]int, map[string]bool) {
 	skips := map[string]int{}
 	rejectedIDs := map[string]bool{}
 	owners := map[string]string{}
@@ -1429,7 +1492,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 		logs, _ := os.ReadDir(folder)
 		for _, file := range logs {
 			if ctx.Err() != nil {
-				return nil, skips, rejectedIDs
+				return nil, skips, nil
 			}
 			if !file.Type().IsRegular() || !processName.MatchString(file.Name()) {
 				continue
@@ -1495,7 +1558,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 		files, _ := os.ReadDir(folder)
 		for _, file := range files {
 			if ctx.Err() != nil {
-				return nil, skips, rejectedIDs
+				return nil, skips, nil
 			}
 			if !file.Type().IsRegular() || !strings.HasSuffix(file.Name(), ".db") {
 				continue
@@ -1533,7 +1596,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 			rows, missingMeta, err := steps(ctx, filepath.Join(folder, file.Name()), since, now, accept)
 			if err != nil {
 				if ctx.Err() != nil {
-					return nil, skips, rejectedIDs
+					return nil, skips, nil
 				}
 				skips["db-read-error"]++
 				continue

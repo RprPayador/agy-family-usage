@@ -425,7 +425,7 @@ func TestConflictAndForeignOwnerSuppressAndEvictPersistedCalls(t *testing.T) {
 		writeStep(t, cli, "conv-foreign", foreignID, "gemini-4-carbon", now.Add(-15*time.Minute), tokens{Input: 200000, Output: 50000})
 
 		since := now.Add(-time.Hour)
-		live, skips, rejectedIDs := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+		live, skips, rejectedIDs := dirs.evidenceWithConflicts(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
 		if skips["foreign-owner"] == 0 || !rejectedIDs[foreignID] {
 			t.Fatalf("expected foreign-owner skip and rejectedID for %s, got skips=%v rejected=%v", foreignID, skips, rejectedIDs)
 		}
@@ -498,7 +498,7 @@ func TestConflictAndForeignOwnerSuppressAndEvictPersistedCalls(t *testing.T) {
 		writeStep(t, cli, "conv-good", goodID, "gemini-4-carbon", now.Add(-8*time.Minute), tokens{Input: 150000, Output: 30000})
 
 		since := now.Add(-time.Hour)
-		live, skips, rejectedIDs := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+		live, skips, rejectedIDs := dirs.evidenceWithConflicts(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
 		if skips["conflicting-duplicate"] == 0 || !rejectedIDs[conflictID] {
 			t.Fatalf("expected conflicting-duplicate skip and rejectedID for %s, got skips=%v rejected=%v", conflictID, skips, rejectedIDs)
 		}
@@ -586,7 +586,7 @@ func TestActiveCLILogValidFalseDoesNotEvictVerifiedCalls(t *testing.T) {
 			writeStep(t, cli, "conv-active", targetID, "gemini-4-carbon", now.Add(-10*time.Minute), tokens{Input: 120000, Output: 30000})
 
 			since := now.Add(-time.Hour)
-			live, _, rejectedIDs := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+			live, _, rejectedIDs := dirs.evidenceWithConflicts(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
 			if len(live) != 0 {
 				t.Fatalf("invalid/incomplete log should not yield live calls: %+v", live)
 			}

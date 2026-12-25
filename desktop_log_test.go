@@ -82,7 +82,7 @@ func TestDesktopPreInstallHistoryAndEndToEndSync(t *testing.T) {
 	writeStep(t, desktop, "conv-post", "resp-after-login-00001", "gemini-4-neon-d", afterLogin, tokens{Input: 100000, Output: 30000, Read: 1000000})
 
 	// No anchors.json at all (pre-install / before IDE restart).
-	calls, skips, _ := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	calls, skips := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(calls) != 1 {
 		t.Fatalf("expected 1 post-login desktop call, got %d (%+v) skips=%v", len(calls), calls, skips)
 	}
@@ -157,7 +157,7 @@ func TestDesktopLogBoundaryProtection(t *testing.T) {
 			writeStep(t, desktop, "conv-b", "resp-before-boundary1", "gemini-4-neon-d", t1, tokens{Input: 10000, Output: 1000})
 			writeStep(t, desktop, "conv-b", "resp-after-boundary01", "gemini-4-neon-d", t2, tokens{Input: 10000, Output: 1000})
 
-			calls, skips, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+			calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 			if _, leaked := calls["resp-before-boundary1"]; leaked {
 				t.Fatalf("boundary %s failed to reject earlier ResponseID", tc.name)
 			}
@@ -188,6 +188,7 @@ func TestDesktopLogForeignApplyAuthResultBlocksUntilRelogin(t *testing.T) {
 		fmt.Sprintf("ERROR: logging before google.Init: I%s       1 server_oauth.go:215] applyAuthResult: email=other@example.invalid, authMethod=consumer, quotaProject=\r\n", desktopStamp(tForeign)),
 		desktopResponseLine(t2.Add(100*time.Millisecond), "resp-during-foreign01"),
 		fmt.Sprintf("ERROR: logging before google.Init: I%s  152716 login_telemetry.go:221] [auth-login] attempt=3 step=started\r\n", desktopStamp(tLogin)),
+		fmt.Sprintf("ERROR: logging before google.Init: I%s       1 server_oauth.go:215] applyAuthResult: email=%s, authMethod=consumer, quotaProject=\r\n", desktopStamp(tLogin.Add(2*time.Second)), account),
 		desktopResponseLine(t3.Add(100*time.Millisecond), "resp-after-relogin001"),
 	}, "")
 	writeDesktopLog(t, dirs, logText)
@@ -197,7 +198,7 @@ func TestDesktopLogForeignApplyAuthResultBlocksUntilRelogin(t *testing.T) {
 	writeStep(t, desktop, "conv-f", "resp-during-foreign01", "gemini-4-neon-d", t2, tokens{Input: 10000, Output: 1000})
 	writeStep(t, desktop, "conv-f", "resp-after-relogin001", "gemini-4-neon-d", t3, tokens{Input: 10000, Output: 1000})
 
-	calls, _, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	calls, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(calls) != 1 || calls["resp-after-relogin001"].ID != "resp-after-relogin001" {
 		t.Fatalf("expected only post-relogin response, got %+v", calls)
 	}
@@ -215,7 +216,7 @@ func TestDesktopLogMismatchedProfileAndIdentityRejectAll(t *testing.T) {
 		desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
 		writeStep(t, desktop, "conv-m", "resp-mismatch-prof001", "gemini-4-neon-d", t1, tokens{Input: 50000, Output: 5000})
 
-		calls, skips, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+		calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 		if len(calls) != 0 {
 			t.Fatalf("mismatched app_storage.json must reject all desktop responses, got %+v", calls)
 		}
@@ -231,7 +232,7 @@ func TestDesktopLogMismatchedProfileAndIdentityRejectAll(t *testing.T) {
 		desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
 		writeStep(t, desktop, "conv-m", "resp-missing-prof0001", "gemini-4-neon-d", t1, tokens{Input: 50000, Output: 5000})
 
-		calls, _, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+		calls, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 		if len(calls) != 0 {
 			t.Fatalf("missing app_storage.json must reject all desktop responses, got %+v", calls)
 		}
@@ -245,7 +246,7 @@ func TestDesktopLogMismatchedProfileAndIdentityRejectAll(t *testing.T) {
 		desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
 		writeStep(t, desktop, "conv-m", "resp-mismatch-cred001", "gemini-4-neon-d", t1, tokens{Input: 50000, Output: 5000})
 
-		calls, _, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+		calls, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 		if len(calls) != 0 {
 			t.Fatalf("mismatched dirs.login() must reject desktop log responses, got %+v", calls)
 		}
@@ -282,7 +283,7 @@ func TestDesktopLogRoutineAndTransientAuthStatusPreserveHistory(t *testing.T) {
 	writeStep(t, desktop, "conv-s", "resp-single-acct-0002", "gemini-4-neon-d", t2, tokens{Input: 20000, Output: 2000})
 	writeStep(t, desktop, "conv-s", "resp-single-acct-0003", "gemini-4-neon-d", t3, tokens{Input: 30000, Output: 3000})
 
-	calls, skips, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(calls) != 3 {
 		t.Fatalf("expected all 3 single-account desktop calls preserved across routine/transient auth-status, got %d (%+v) skips=%v", len(calls), calls, skips)
 	}
@@ -313,7 +314,7 @@ func TestDesktopLogTimestampSanityAndDuplicateConflict(t *testing.T) {
 	writeStep(t, desktop, "conv-t", "resp-skew-time-000001", "gemini-4-neon-d", tSkewed, tokens{Input: 10000, Output: 1000})
 	writeStep(t, desktop, "conv-t", "resp-dup-conflict0001", "gemini-4-neon-d", tDup, tokens{Input: 10000, Output: 1000})
 
-	calls, _, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	calls, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(calls) != 1 || calls["resp-good-time-000001"].ID != "resp-good-time-000001" {
 		t.Fatalf("expected only timestamp-consistent non-duplicate response, got %+v", calls)
 	}
@@ -328,16 +329,24 @@ func TestAddDesktopRoutineAuthStatusDoesNotDropHookProof(t *testing.T) {
 	routineChunk := []byte(strings.Join([]string{
 		fmt.Sprintf("ERROR: logging before google.Init: I%s       1 auth_status_telemetry.go:59] [auth-status] rpc=has_auth_token has_token=true\r\n", desktopStamp(now.Add(-4*time.Second))),
 		fmt.Sprintf("ERROR: logging before google.Init: I%s     432 auth_status_telemetry.go:82] [auth-status] rpc=get_auth_status valid=true\r\n", desktopStamp(now.Add(-3*time.Second))),
+		fmt.Sprintf("ERROR: logging before google.Init: I%s  512148 auth_status_telemetry.go:82] [auth-status] ms=5190 reason=other rpc=get_auth_status valid=false\r\n", desktopStamp(now.Add(-2500*time.Millisecond))),
 		fmt.Sprintf("ERROR: logging before google.Init: I%s  546098 auth_status_telemetry.go:82] [auth-status] ms=5468 net_error=other reason=transient rpc=get_auth_status valid=false\r\n", desktopStamp(now.Add(-2*time.Second))),
 		desktopResponseLine(now.Add(-time.Second), "resp-hook-routine-001"),
 	}, ""))
 
 	book := anchorBook{Login: anchorBinding(account), Proofs: map[string]desktopProof{}}
-	book.addDesktop(routineChunk, account, from, until)
+	book.addDesktop(routineChunk, account, desktopAuthDefaultTrusted, from, until)
 	key := digest("resp-hook-routine-001")
 	proof, ok := book.Proofs[key]
 	if !ok || proof.Owner != digest(key+account) {
 		t.Fatalf("routine [auth-status] wrongly aborted addDesktop: proofs=%+v", book.Proofs)
+	}
+
+	// Foreign prior state MUST abort addDesktop even with a completely clean delta chunk.
+	blockedBook := anchorBook{Login: anchorBinding(account), Proofs: map[string]desktopProof{}}
+	blockedBook.addDesktop(routineChunk, account, desktopAuthForeignBlocked, from, until)
+	if len(blockedBook.Proofs) != 0 {
+		t.Fatalf("desktopAuthForeignBlocked prior state failed to abort addDesktop: %+v", blockedBook.Proofs)
 	}
 
 	// Real auth boundaries MUST still abort addDesktop.
@@ -355,7 +364,7 @@ func TestAddDesktopRoutineAuthStatusDoesNotDropHookProof(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			chunk := []byte(tc.line + desktopResponseLine(now.Add(-time.Second), "resp-hook-aborted-001"))
 			b := anchorBook{Login: anchorBinding(account), Proofs: map[string]desktopProof{}}
-			b.addDesktop(chunk, account, from, until)
+			b.addDesktop(chunk, account, desktopAuthDefaultTrusted, from, until)
 			if len(b.Proofs) != 0 {
 				t.Fatalf("%s failed to abort addDesktop: %+v", tc.name, b.Proofs)
 			}
@@ -530,7 +539,7 @@ func TestDesktopPreLogFailClosedOnAccountSwitchAndPostStartAntiForgery(t *testin
 		writeStep(t, desktop, "conv-pre", "resp-valid-pre-000001", "gemini-4-neon-d", preAt, tokens{Input: 10000, Output: 1000})
 		writeStep(t, desktop, "conv-post", "resp-forged-post-0001", "gemini-4-neon-d", postUnloggedAt, tokens{Input: 50000, Output: 5000})
 
-		calls, skips, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+		calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 		if len(calls) != 1 || calls["resp-valid-pre-000001"].ID != "resp-valid-pre-000001" {
 			t.Fatalf("expected only pre-logStart call, got %+v skips=%v", calls, skips)
 		}
@@ -575,7 +584,7 @@ func TestDesktopPreLogFailClosedOnAccountSwitchAndPostStartAntiForgery(t *testin
 			desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
 			writeStep(t, desktop, "conv-pre", "resp-pre-blocked-0001", "gemini-4-neon-d", preAt, tokens{Input: 10000, Output: 1000})
 
-			calls, _, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+			calls, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 			if len(calls) != 0 {
 				t.Fatalf("case %s leaked pre-log .db call: %+v", tc.name, calls)
 			}
@@ -608,7 +617,7 @@ func TestDesktopNonAuthLogoutTextDoesNotWipeSeenOrCleanPreLog(t *testing.T) {
 	writeStep(t, desktop, "conv-n", "resp-before-text-0001", "gemini-4-neon-d", t1, tokens{Input: 10000, Output: 1000})
 	writeStep(t, desktop, "conv-n", "resp-after-text-00002", "gemini-4-neon-d", t2, tokens{Input: 10000, Output: 1000})
 
-	calls, skips, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(calls) != 3 {
 		t.Fatalf("unrelated logout/signout text wiped desktop calls: got %d (%+v) skips=%v", len(calls), calls, skips)
 	}
@@ -704,7 +713,7 @@ func TestDesktopInsidersDiscoveryAndPreLogRecovery(t *testing.T) {
 	writeStep(t, insidersDir, "conv-ins", "resp-insiders-pre-001", "gemini-4-neon-d", preAt, tokens{Input: 30000, Output: 5000})
 	writeStep(t, insidersDir, "conv-ins", "resp-insiders-post-01", "gemini-4-neon-d", postAt, tokens{Input: 40000, Output: 6000})
 
-	calls, skips, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(calls) != 2 {
 		t.Fatalf("expected 2 Insiders desktop calls, got %d (%+v) skips=%v", len(calls), calls, skips)
 	}
@@ -715,4 +724,184 @@ func TestDesktopInsidersDiscoveryAndPreLogRecovery(t *testing.T) {
 	if len(book.Proofs) != 2 {
 		t.Fatalf("expected 2 Insiders proofs persisted, got %d", len(book.Proofs))
 	}
+}
+
+func TestDesktopLogStickyForeignAuthAcrossBoundariesUntilSame(t *testing.T) {
+	boundaries := []struct {
+		name string
+		line string
+	}{
+		{
+			name: "auth-login",
+			line: "ERROR: logging before google.Init: I%s  152716 login_telemetry.go:221] [auth-login] attempt=3 step=started\r\n",
+		},
+		{
+			name: "has_token=false",
+			line: "ERROR: logging before google.Init: I%s     363 auth_status_telemetry.go:59] [auth-status] rpc=has_auth_token has_token=false\r\n",
+		},
+		{
+			name: "logout",
+			line: "ERROR: logging before google.Init: I%s     432 auth.go:99] user initiated logout\r\n",
+		},
+	}
+
+	for _, tc := range boundaries {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			dirs := testPaths(t)
+			stubIdentity(t, account)
+			writeDesktopProfile(t, dirs, account)
+
+			tForeign := now.Add(-20 * time.Minute)
+			tBoundary := now.Add(-15 * time.Minute)
+			tBlocked := now.Add(-12 * time.Minute)
+			tSame := now.Add(-8 * time.Minute)
+			tAccepted := now.Add(-5 * time.Minute)
+
+			logText := strings.Join([]string{
+				fmt.Sprintf("ERROR: logging before google.Init: I%s       1 server_oauth.go:215] applyAuthResult: email=other@example.invalid, authMethod=consumer, quotaProject=\r\n", desktopStamp(tForeign)),
+				fmt.Sprintf(tc.line, desktopStamp(tBoundary)),
+				desktopResponseLine(tBlocked.Add(100*time.Millisecond), "resp-blocked-after-b01"),
+				fmt.Sprintf("ERROR: logging before google.Init: I%s       1 server_oauth.go:215] applyAuthResult: email=%s, authMethod=consumer, quotaProject=\r\n", desktopStamp(tSame), account),
+				desktopResponseLine(tAccepted.Add(100*time.Millisecond), "resp-accepted-after-s1"),
+			}, "")
+			writeDesktopLog(t, dirs, logText)
+
+			desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
+			writeStep(t, desktop, "conv-sticky", "resp-blocked-after-b01", "gemini-4-neon-d", tBlocked, tokens{Input: 10000, Output: 1000})
+			writeStep(t, desktop, "conv-sticky", "resp-accepted-after-s1", "gemini-4-neon-d", tAccepted, tokens{Input: 10000, Output: 1000})
+
+			calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+			if _, leaked := calls["resp-blocked-after-b01"]; leaked {
+				t.Fatalf("boundary %s prematurely cleared sticky foreignAuth: calls=%+v", tc.name, calls)
+			}
+			if _, ok := calls["resp-accepted-after-s1"]; !ok || len(calls) != 1 {
+				t.Fatalf("expected only post-desktopAuthSame response after %s, got calls=%+v skips=%v", tc.name, calls, skips)
+			}
+		})
+	}
+}
+
+func TestRecordDesktopAtRejectsForeignPrefixAndBoundaries(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+
+	t.Run("foreign prefix blocks hook proof with clean delta", func(t *testing.T) {
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+		root := filepath.Join(dirs.roaming, "Antigravity")
+
+		prefix := strings.Join([]string{
+			fmt.Sprintf("ERROR: logging before google.Init: I%s       1 server_oauth.go:215] applyAuthResult: email=other@example.invalid, authMethod=consumer, quotaProject=\r\n", desktopStamp(now.Add(-10*time.Minute))),
+			desktopResponseLine(now.Add(-9*time.Minute), "resp-foreign-earlier01"),
+		}, "")
+		writeDesktopLog(t, dirs, prefix)
+
+		preAt := now.Add(-10 * time.Second)
+		if err := dirs.recordDesktopAt(root, account, "conv-hook-f", 1, 1, "PreInvocation", preAt); err != nil {
+			t.Fatalf("PreInvocation failed: %v", err)
+		}
+		if len(dirs.loadAnchors().Pending) != 0 {
+			t.Fatalf("expected PreInvocation to skip recording Pending on foreign prefix, got %+v", dirs.loadAnchors().Pending)
+		}
+
+		// Delta contains no auth lines, only a ResponseID.
+		delta := desktopResponseLine(now.Add(-5*time.Second), "resp-foreign-hook-0001")
+		writeDesktopLog(t, dirs, prefix+delta)
+		if err := dirs.recordDesktopAt(root, account, "conv-hook-f", 1, 1, "PostInvocation", now); err != nil {
+			t.Fatalf("PostInvocation failed: %v", err)
+		}
+		book := dirs.loadAnchors()
+		if len(book.Proofs) != 0 || len(book.Pending) != 0 {
+			t.Fatalf("foreign prefix leaked hook proof or left pending: %+v", book)
+		}
+	})
+
+	t.Run("foreign prefix plus boundary blocks even with pre-existing pending", func(t *testing.T) {
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+		root := filepath.Join(dirs.roaming, "Antigravity")
+
+		prefix := strings.Join([]string{
+			fmt.Sprintf("ERROR: logging before google.Init: I%s       1 server_oauth.go:215] applyAuthResult: email=other@example.invalid, authMethod=consumer, quotaProject=\r\n", desktopStamp(now.Add(-10*time.Minute))),
+			fmt.Sprintf("ERROR: logging before google.Init: I%s  152716 login_telemetry.go:221] [auth-login] attempt=2 step=started\r\n", desktopStamp(now.Add(-5*time.Minute))),
+		}, "")
+		preAt := now.Add(-10 * time.Second)
+		key := digest(root + "\x00conv-hook-fb\x001\x001")
+		seed := anchorBook{
+			Login: anchorBinding(account),
+			Pending: map[string]desktopInvocation{
+				key: {Started: preAt.UnixNano(), Bytes: len(prefix), Prefix: digest(prefix)},
+			},
+			Proofs: map[string]desktopProof{},
+		}
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeJSON(filepath.Join(dirs.data, anchorFile), seed); err != nil {
+			t.Fatal(err)
+		}
+
+		delta := desktopResponseLine(now.Add(-5*time.Second), "resp-foreign-bound-001")
+		writeDesktopLog(t, dirs, prefix+delta)
+		if err := dirs.recordDesktopAt(root, account, "conv-hook-fb", 1, 1, "PostInvocation", now); err != nil {
+			t.Fatalf("PostInvocation failed: %v", err)
+		}
+		book := dirs.loadAnchors()
+		if len(book.Proofs) != 0 {
+			t.Fatalf("PostInvocation wrote proof despite foreign+boundary prefix: %+v", book.Proofs)
+		}
+		if len(book.Pending) != 0 {
+			t.Fatalf("PostInvocation failed to clean Pending entry: %+v", book.Pending)
+		}
+	})
+
+	t.Run("clean prefix and foreign-then-same prefix write hook proofs", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			prefix string
+			respID string
+		}{
+			{
+				name:   "single-account clean prefix",
+				prefix: fmt.Sprintf("ERROR: logging before google.Init: I%s       1 server.go:3499] Starting language server\r\n", desktopStamp(now.Add(-10*time.Minute))),
+				respID: "resp-clean-hook-000001",
+			},
+			{
+				name: "foreign then same prefix",
+				prefix: strings.Join([]string{
+					fmt.Sprintf("ERROR: logging before google.Init: I%s       1 server_oauth.go:215] applyAuthResult: email=other@example.invalid, authMethod=consumer, quotaProject=\r\n", desktopStamp(now.Add(-10*time.Minute))),
+					fmt.Sprintf("ERROR: logging before google.Init: I%s       1 server_oauth.go:215] applyAuthResult: email=%s, authMethod=consumer, quotaProject=\r\n", desktopStamp(now.Add(-5*time.Minute)), account),
+				}, ""),
+				respID: "resp-recovered-hook-01",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dirs := testPaths(t)
+				stubIdentity(t, account)
+				writeDesktopProfile(t, dirs, account)
+				root := filepath.Join(dirs.roaming, "Antigravity")
+
+				writeDesktopLog(t, dirs, tc.prefix)
+				preAt := now.Add(-10 * time.Second)
+				if err := dirs.recordDesktopAt(root, account, "conv-ok", 1, 1, "PreInvocation", preAt); err != nil {
+					t.Fatalf("PreInvocation failed: %v", err)
+				}
+				writeDesktopLog(t, dirs, tc.prefix+desktopResponseLine(now.Add(-5*time.Second), tc.respID))
+				if err := dirs.recordDesktopAt(root, account, "conv-ok", 1, 1, "PostInvocation", now); err != nil {
+					t.Fatalf("PostInvocation failed: %v", err)
+				}
+				book := dirs.loadAnchors()
+				if len(book.Pending) != 0 {
+					t.Fatalf("expected Pending to be cleared after PostInvocation, got %+v", book.Pending)
+				}
+				id := digest(tc.respID)
+				if p, ok := book.Proofs[id]; !ok || p.Owner != digest(id+account) {
+					t.Fatalf("expected proof for %s, got %+v", tc.respID, book.Proofs)
+				}
+			})
+		}
+	})
 }
