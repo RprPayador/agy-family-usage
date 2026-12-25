@@ -11,6 +11,10 @@ import (
 )
 
 func TestUnixLayoutSaveLoadAndFlock(t *testing.T) {
+	realHome, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("AGY_FAMILY_USAGE_DATA", "")
@@ -32,7 +36,14 @@ func TestUnixLayoutSaveLoadAndFlock(t *testing.T) {
 		t.Fatalf("defaultData mismatch: data=%q defaultData=%q trusted=%q", dirs.data, dirs.defaultData, dirs.trustedDataDir())
 	}
 
-	customData := t.TempDir()
+	customData, err := os.MkdirTemp(realHome, ".agy-usage-custom-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(customData) })
+	if err := os.Chmod(customData, 0700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("AGY_FAMILY_USAGE_DATA", customData)
 	customDirs, err := layout()
 	if err != nil {

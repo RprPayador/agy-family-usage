@@ -94,8 +94,8 @@ func (dirs paths) trustedDataDir() string {
 }
 
 // storageSealer and dataDirACL are platform-backed hooks (DPAPI + Windows DACL
-// on Windows; owner-only mode on Unix) that tests can replace to verify
-// encryption, tamper fail-closed behavior, and directory ACL enforcement.
+// on Windows; AEAD envelope + owner-only mode on Unix) that tests can replace
+// to verify encryption, tamper fail-closed behavior, and directory ACL enforcement.
 var (
 	storageSealer = platformSeal
 	dataDirACL    = platformDataDirACL
@@ -103,80 +103,12 @@ var (
 
 const maxProtectedFileBytes = 32 << 20
 
-func ensureDataDir(dir string) error {
-	if os.MkdirAll(dir, 0700) != nil {
-		return invalidStorage
-	}
-	if dataDirACL != nil {
-		if dataDirACL(dir) != nil {
-			return invalidStorage
-		}
-	}
-	return nil
-}
-
-func (dirs paths) save(name string, value any) error {
-	if ensureDataDir(dirs.data) != nil {
-		return invalidStorage
-	}
-	data, err := json.Marshal(value)
-	if err != nil {
-		return invalidStorage
-	}
-	sealed, err := storageSealer(data, true)
-	if err != nil {
-		return invalidStorage
-	}
-	return writeAtomic(filepath.Join(dirs.data, name), sealed)
-}
-
-func (dirs paths) load(name string, value any) error {
-	sealed, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
-	if errors.Is(err, os.ErrNotExist) {
-		return os.ErrNotExist
-	}
-	if err != nil {
-		return invalidStorage
-	}
-	plain, err := storageSealer(sealed, false)
-	if err != nil || !strict(plain, value) {
-		return invalidStorage
-	}
-	return nil
-}
-
 func decodeLegacyJSON(data []byte, target any) bool {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 		return false
 	}
 	return decodeResponse(trimmed, target)
-}
-
-// loadMigrating loads a protected JSON ledger file via storageSealer. When
-// unsealing fails (for example, an existing Windows user upgrading from an
-// earlier release that wrote plaintext JSON), it falls back to decoding a
-// well-formed legacy JSON object and returns migrated=true so the caller can
-// validate domain invariants and atomically re-encrypt the file via dirs.save().
-// Files that are neither valid sealed ciphertext nor valid legacy JSON fail closed.
-func (dirs paths) loadMigrating(name string, value any) (migrated bool, err error) {
-	sealed, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, os.ErrNotExist
-	}
-	if err != nil {
-		return false, invalidStorage
-	}
-	if plain, unsealErr := storageSealer(sealed, false); unsealErr == nil {
-		if !strict(plain, value) {
-			return false, invalidStorage
-		}
-		return false, nil
-	}
-	if !decodeLegacyJSON(sealed, value) {
-		return false, invalidStorage
-	}
-	return true, nil
 }
 
 func readFile(path string, limit int64) ([]byte, error) {

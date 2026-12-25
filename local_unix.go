@@ -4,7 +4,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,6 +21,18 @@ func isTransientIOConflict(error) bool { return false }
 
 func isPathNotFound(error) bool { return false }
 
+// currentUIDFunc returns the effective user ID; overridable in unit tests.
+var currentUIDFunc = os.Getuid
+
+var globalSharedDirs = []string{
+	"/tmp",
+	"/var/tmp",
+	"/private/tmp",
+	"/private/var/tmp",
+	"/dev/shm",
+	"/Users/Shared",
+}
+
 func localPath(path string) bool {
 	return filepath.IsAbs(path)
 }
@@ -29,6 +43,220 @@ func pathEqual(a, b string) bool {
 		return strings.EqualFold(ca, cb)
 	}
 	return ca == cb
+}
+
+func isUnderPath(path, base string) bool {
+	cp := filepath.Clean(path)
+	cb := filepath.Clean(base)
+	if strings.EqualFold(cp, cb) {
+		return true
+	}
+	prefix := strings.ToLower(cb) + "/"
+	return strings.HasPrefix(strings.ToLower(cp), prefix)
+}
+
+func isGlobalSharedPath(path string) bool {
+	for _, base := range globalSharedDirs {
+		if isUnderPath(path, base) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDirectGlobalSharedDir(path string) bool {
+	cp := filepath.Clean(path)
+	for _, base := range globalSharedDirs {
+		if strings.EqualFold(cp, base) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCloudSyncPath(path string) bool {
+	parts := strings.Split(filepath.Clean(path), string(filepath.Separator))
+	for i, part := range parts {
+		lower := strings.ToLower(part)
+		if lower == "" {
+			continue
+		}
+		if lower == "library" && i+1 < len(parts) {
+			next := strings.ToLower(parts[i+1])
+			if next == "mobile documents" || next == "cloudstorage" {
+				return true
+			}
+		}
+		switch lower {
+		case "com~apple~clouddocs",
+			"icloud drive",
+			"dropbox",
+			"google drive",
+			"googledrive",
+			"my drive",
+			"box",
+			"box sync",
+			"nextcloud",
+			"owncloud",
+			"pcloud",
+			"pclouddrive",
+			"mega",
+			"syncthing",
+			"nutstore",
+			"坚果云",
+			"baidunetdisk",
+			"百度网盘":
+			return true
+		}
+		if lower == "onedrive" || strings.HasPrefix(lower, "onedrive ") || strings.HasPrefix(lower, "onedrive-") {
+			return true
+		}
+	}
+	return false
+}
+
+func statUID(info os.FileInfo) (uint32, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return 0, false
+	}
+	return st.Uid, true
+}
+
+func rejectSymlinkFile(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return invalidStorage
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: state file cannot be a symlink or non-regular file", invalidStorage)
+	}
+	return nil
+}
+
+func validateCustomDataDir(raw string) (string, error) {
+	if !localPath(raw) {
+		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA must be an absolute path", invalidStorage)
+	}
+	cleaned := filepath.Clean(raw)
+	if cleaned == string(filepath.Separator) {
+		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot be root directory", invalidStorage)
+	}
+	canon := canonicalDataDir(cleaned)
+	if isGlobalSharedPath(cleaned) || (canon != "" && isGlobalSharedPath(canon)) {
+		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot point to a shared directory", invalidStorage)
+	}
+	if isCloudSyncPath(cleaned) || (canon != "" && isCloudSyncPath(canon)) {
+		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot point to a cloud-synced directory", invalidStorage)
+	}
+	uid := uint32(currentUIDFunc())
+	info, err := os.Lstat(cleaned)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot be a symlink", invalidStorage)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA must be a directory", invalidStorage)
+		}
+		owner, ok := statUID(info)
+		if !ok || owner != uid {
+			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA must be owned by current user", invalidStorage)
+		}
+		if info.Mode().Perm()&0077 != 0 {
+			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA permissions are too broad (require 0700)", invalidStorage)
+		}
+		return cleaned, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("%w: failed to inspect data directory path", invalidStorage)
+	}
+	// Target does not exist yet: inspect nearest existing ancestor (following
+	// legitimate system/distro ancestor symlinks such as /home -> /var/home).
+	cur := filepath.Dir(cleaned)
+	for {
+		pInfo, pErr := os.Stat(cur)
+		if pErr == nil {
+			if !pInfo.IsDir() {
+				return "", fmt.Errorf("%w: non-directory component in data directory path", invalidStorage)
+			}
+			owner, ok := statUID(pInfo)
+			if !ok || (owner != uid && owner != 0) {
+				return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA parent directory is owned by another user", invalidStorage)
+			}
+			break
+		}
+		if !errors.Is(pErr, os.ErrNotExist) {
+			return "", fmt.Errorf("%w: failed to inspect data directory path", invalidStorage)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return cleaned, nil
+}
+
+func ensureDataDir(dir string) error {
+	if !localPath(dir) {
+		return invalidStorage
+	}
+	cleaned := filepath.Clean(dir)
+	canon := canonicalDataDir(cleaned)
+	if cleaned == string(filepath.Separator) ||
+		isDirectGlobalSharedDir(cleaned) || (canon != "" && isDirectGlobalSharedDir(canon)) ||
+		isCloudSyncPath(cleaned) || (canon != "" && isCloudSyncPath(canon)) {
+		return invalidStorage
+	}
+	info, err := os.Lstat(cleaned)
+	if errors.Is(err, os.ErrNotExist) {
+		if os.MkdirAll(cleaned, 0700) != nil {
+			return invalidStorage
+		}
+		info, err = os.Lstat(cleaned)
+	}
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return invalidStorage
+	}
+	owner, ok := statUID(info)
+	if !ok || owner != uint32(currentUIDFunc()) {
+		return invalidStorage
+	}
+	if dataDirACL != nil {
+		if dataDirACL(cleaned) != nil {
+			return invalidStorage
+		}
+	} else if info.Mode().Perm() != 0700 {
+		if os.Chmod(cleaned, 0700) != nil {
+			return invalidStorage
+		}
+	}
+	return nil
+}
+
+func validateExistingDataDir(dir string) error {
+	if !localPath(dir) {
+		return invalidStorage
+	}
+	cleaned := filepath.Clean(dir)
+	if cleaned == string(filepath.Separator) || isDirectGlobalSharedDir(cleaned) || isCloudSyncPath(cleaned) {
+		return invalidStorage
+	}
+	info, err := os.Lstat(cleaned)
+	if errors.Is(err, os.ErrNotExist) {
+		return os.ErrNotExist
+	}
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return invalidStorage
+	}
+	owner, ok := statUID(info)
+	if !ok || owner != uint32(currentUIDFunc()) {
+		return invalidStorage
+	}
+	return nil
 }
 
 func layout() (paths, error) {
@@ -53,8 +281,12 @@ func layout() (paths, error) {
 	}
 	defaultData := filepath.Join(local, "agy-family-usage")
 	data := defaultData
-	if custom := os.Getenv("AGY_FAMILY_USAGE_DATA"); localPath(custom) {
-		data = custom
+	if custom := strings.TrimSpace(os.Getenv("AGY_FAMILY_USAGE_DATA")); custom != "" {
+		validated, err := validateCustomDataDir(custom)
+		if err != nil {
+			return paths{}, err
+		}
+		data = validated
 	}
 	cache := filepath.Join(home, ".cache", "magpie")
 	if custom := os.Getenv("XDG_CACHE_HOME"); localPath(custom) {
@@ -67,9 +299,9 @@ func layout() (paths, error) {
 	return paths{home: home, roaming: roaming, local: local, data: data, defaultData: defaultData, cache: cache, config: config}, nil
 }
 
-// platformSeal keeps state files unencrypted on Unix with owner-only permissions
-// (0600 inside a 0700 directory) to avoid repeated macOS Keychain prompts during
-// background syncs. Tests may override storageSealer to exercise sealing.
+// platformSeal is the default fallback for the cross-platform storageSealer
+// hook; on Unix, dirs.save/load/loadMigrating use per-dataDir AEAD envelopes
+// bound to the filename via AAD instead of a stateless byte sealer.
 func platformSeal(data []byte, encrypt bool) ([]byte, error) {
 	if len(data) == 0 {
 		return nil, invalidStorage
@@ -81,6 +313,169 @@ func platformDataDirACL(dir string) error {
 	return os.Chmod(dir, 0700)
 }
 
+// save encrypts state and ledger files using a versioned AES-256-GCM envelope
+// backed by the platform keystore (macOS Keychain or Linux Secret Service /
+// machine-bound fallback) and writes them atomically with 0600 permissions
+// inside a validated 0700 directory.
+func (dirs paths) save(name string, value any) error {
+	if err := ensureDataDir(dirs.data); err != nil {
+		return err
+	}
+	target := filepath.Join(dirs.data, name)
+	if err := rejectSymlinkFile(target); err != nil {
+		return err
+	}
+	key, err := getOrCreateMasterKey(dirs.data)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(key)
+	return dirs.saveWithKey(name, value, key)
+}
+
+func (dirs paths) saveWithKey(name string, value any, key []byte) error {
+	target := filepath.Join(dirs.data, name)
+	if err := rejectSymlinkFile(target); err != nil {
+		return err
+	}
+	plain, err := json.Marshal(value)
+	if err != nil {
+		return invalidStorage
+	}
+	defer zeroBytes(plain)
+
+	sealed, err := sealEnvelope(key, name, plain)
+	if err != nil {
+		return err
+	}
+	return writeAtomicMode(target, sealed, 0600)
+}
+
+// migrateLegacyFile upgrades a validated legacy v0.4.17 plaintext file in place
+// under a cross-process exclusive lock, double-checking that another process
+// has not already migrated it before creating or using the master key.
+func (dirs paths) migrateLegacyFile(name string, value any) error {
+	unlock, err := acquireStorageKeyLock(dirs.data)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	current, readErr := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
+	if errors.Is(readErr, os.ErrNotExist) {
+		return nil
+	}
+	if readErr != nil {
+		return invalidStorage
+	}
+	if hasEnvelopeMagic(current) {
+		// Another process already migrated this file while we waited for the lock.
+		return nil
+	}
+	key, err := getOrCreateMasterKeyLocked(dirs.data)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(key)
+	return dirs.saveWithKey(name, value, key)
+}
+
+// load decrypts AEAD-protected state files and transparently upgrades legacy
+// v0.4.17 plaintext JSON files in place upon successful strict validation.
+func (dirs paths) load(name string, value any) error {
+	if err := validateExistingDataDir(dirs.data); err != nil {
+		return err
+	}
+	raw, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return os.ErrNotExist
+	}
+	if err != nil {
+		return invalidStorage
+	}
+	if hasEnvelopeMagic(raw) {
+		key, err := getMasterKey(dirs.data)
+		if err != nil {
+			return err
+		}
+		defer zeroBytes(key)
+
+		plain, err := openEnvelope(key, name, raw)
+		if err != nil {
+			return invalidStorage
+		}
+		defer zeroBytes(plain)
+
+		if !strict(plain, value) {
+			return invalidStorage
+		}
+		return nil
+	}
+	// Legacy v0.4.17 plaintext JSON: strictly validate, then atomically migrate
+	// to an AEAD envelope on disk under a cross-process exclusive lock.
+	if !strict(raw, value) {
+		return invalidStorage
+	}
+	return dirs.migrateLegacyFile(name, value)
+}
+
+// loadMigrating loads a protected JSON ledger file using Unix AEAD envelopes.
+// When the file does not have an AEAD envelope header (for example, an existing
+// user upgrading from an earlier release that wrote plaintext JSON ledgers), it
+// falls back to decoding a well-formed legacy JSON object and returns
+// migrated=true so the caller can validate domain invariants and atomically
+// re-encrypt the file via dirs.save(). Tampered envelopes and corrupted files
+// fail closed.
+func (dirs paths) loadMigrating(name string, value any) (migrated bool, err error) {
+	if err := validateExistingDataDir(dirs.data); err != nil {
+		return false, err
+	}
+	raw, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, os.ErrNotExist
+	}
+	if err != nil {
+		return false, invalidStorage
+	}
+	if hasEnvelopeMagic(raw) {
+		key, err := getMasterKey(dirs.data)
+		if err != nil {
+			return false, err
+		}
+		defer zeroBytes(key)
+
+		plain, err := openEnvelope(key, name, raw)
+		if err != nil {
+			return false, invalidStorage
+		}
+		defer zeroBytes(plain)
+
+		if !strict(plain, value) {
+			return false, invalidStorage
+		}
+		return false, nil
+	}
+	if !decodeLegacyJSON(raw, value) {
+		return false, invalidStorage
+	}
+	return true, nil
+}
+
+func (dirs paths) unseal(name string, raw []byte) ([]byte, error) {
+	if !hasEnvelopeMagic(raw) {
+		return nil, invalidStorage
+	}
+	key, err := getMasterKey(dirs.data)
+	if err != nil {
+		return nil, err
+	}
+	defer zeroBytes(key)
+	return openEnvelope(key, name, raw)
+}
+
+func (dirs paths) clearStorageKey() {
+	deleteMasterKey(dirs.data)
+}
 func closeLock(handle lockHandle) {
 	if handle == nil {
 		return
@@ -90,10 +485,14 @@ func closeLock(handle lockHandle) {
 }
 
 func (dirs paths) openLockHandle(file string) (*os.File, error) {
-	if ensureDataDir(dirs.data) != nil {
-		return nil, invalidStorage
+	if err := ensureDataDir(dirs.data); err != nil {
+		return nil, err
 	}
-	return os.OpenFile(filepath.Join(dirs.data, file), os.O_CREATE|os.O_RDWR, 0600)
+	path := filepath.Join(dirs.data, file)
+	if err := rejectSymlinkFile(path); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 }
 
 func tryFlock(handle *os.File, exclusive bool) (bool, error) {
