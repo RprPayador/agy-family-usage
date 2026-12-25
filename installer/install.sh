@@ -5,6 +5,14 @@ INSTALLER_VERSION="0.4.20"
 DEFAULT_VERSION="0.4.20"
 GITHUB_RELEASE_BASE="https://github.com/RprPayador/agy-family-usage/releases/download"
 
+# Official 32-byte Ed25519 public key (hex) matching build.ps1 UpdatePublicKey.
+OFFICIAL_PUBLIC_KEY="3878f705a8b1f3c95e4b1436de7f3092c5d61b46d2a039bf8011835ef786da2e"
+MANIFEST_SCHEMA="agy-family-usage/manifest/v1"
+MANIFEST_CLIENT="agy"
+MAX_DOWNLOAD_BYTES=67108864   # 64 MiB (aligned with internal/update/release.go Limit)
+MAX_MANIFEST_BYTES=32768      # 32 KiB (aligned with internal/update/manifest.go)
+MAX_EXTRACTED_BYTES=134217728 # 128 MiB zip-bomb guard
+MAX_REDIRECTS=5
 MAX_ZIP_ENTRIES=64
 MAX_ZIP_ENTRY_BYTES=52428800
 MAX_ZIP_TOTAL_BYTES=104857600
@@ -33,15 +41,66 @@ agy-usage macOS 一键安装脚本 v${INSTALLER_VERSION}
   --source <auto|github|mirror>
                           下载源策略，默认 auto（默认 GitHub Release；若配置了 --mirror 则优先镜像并自动回退 GitHub）
   --version <版本号>      指定插件版本，默认 ${DEFAULT_VERSION}
-  --mirror <URL>          可选自定义镜像基地址（也可通过环境变量 AGY_USAGE_MIRROR_URL 指定）
+  --mirror <URL>          可选自定义镜像基地址（必须为 https://，也可通过环境变量 AGY_USAGE_MIRROR_URL 指定）
   --dir <目标目录>        解压目录，默认 ~/Library/Application Support/agy-usage-plugin/agy-usage
   --scope <范围>          加入时上报范围，默认 cli,desktop
   --no-history            关闭 7 天历史回填（默认开启）
   --no-join               仅安装插件，不执行 join
-  --dry-run               仅实测下载、SHA-256 校验与环境检测，不修改本机插件与授权
+  --dry-run               仅实测下载、SHA-256 与 Ed25519 签名校验及环境检测，不修改本机插件与授权
   -h, --help              显示帮助信息
   -v, --cli-version       显示安装器版本
 EOF
+}
+
+validate_https_url() {
+  local raw="$1"
+  local label="${2:-URL}"
+  if [[ -z "$raw" ]]; then
+    echo "[参数错误] ${label} 不能为空" >&2
+    return 1
+  fi
+  if printf '%s' "$raw" | LC_ALL=C grep -q '[[:cntrl:][:space:]]'; then
+    echo "[参数错误] ${label} 包含非法空白或控制字符" >&2
+    return 1
+  fi
+  if [[ "$raw" != https://* ]]; then
+    echo "[参数错误] 禁止非 HTTPS 协议（${label} 必须以 https:// 开头）: ${raw}" >&2
+    return 1
+  fi
+  local rest="${raw#https://}"
+  local authority="${rest%%/*}"
+  authority="${authority%%\?*}"
+  authority="${authority%%#*}"
+  if [[ -z "$authority" ]]; then
+    echo "[参数错误] ${label} 缺少有效主机名: ${raw}" >&2
+    return 1
+  fi
+  if [[ "$authority" == *"@"* ]]; then
+    echo "[参数错误] ${label} 禁止包含明文凭据" >&2
+    return 1
+  fi
+  local host="${authority%%:*}"
+  if [[ -z "$host" ]]; then
+    echo "[参数错误] ${label} 缺少有效主机名: ${raw}" >&2
+    return 1
+  fi
+  return 0
+}
+
+lookup_pinned_release() {
+  local ver="$1"
+  local plat="$2"
+  case "${ver}:${plat}" in
+    0.4.20:darwin-arm64) echo "c55f15488bd8eeac39ef6046307de2879d4dcb0052f66c87046e907462fb89c0 4638998" ;;
+    0.4.20:darwin-amd64) echo "f5892348b4f1a739e993bf7e43a1460d69395d1016da8c758fe38ff92b25c81c 4884145" ;;
+    0.4.19:darwin-arm64) echo "7f8726b08a86c8340a2fde4f1bf4be30444e951ebeeaae202d060b6c6c997857 4627386" ;;
+    0.4.19:darwin-amd64) echo "e31d48eb6771c63d50b1a7108c0692e2911e9d8668e18febd9a26d7df55d65c6 4872454" ;;
+    0.4.18:darwin-arm64) echo "3956d5dc502210d22b3dc43ad397ebc7c7faaca5c205eb672e7eb4032655767f 4626558" ;;
+    0.4.18:darwin-amd64) echo "fcd645a9c18c181a175443a19435938206b960b38d6f8861d9407c1c8b588109 4871408" ;;
+    0.4.17:darwin-arm64) echo "b03797c73184a39369eeecd6c8ae954fba4782ed9c4bba90807ada3ccdb8a282 4575700" ;;
+    0.4.17:darwin-amd64) echo "f1ab2aaf16f211fa0bcbadb0296824d67b351f4a75d5747375dbbdefbb16cd9f 4813155" ;;
+    *) echo "" ;;
+  esac
 }
 
 parse_args_and_init() {
@@ -114,7 +173,15 @@ if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "[参数错误] 无效的版本号格式: $VERSION（应为如 0.4.20）" >&2
   exit 2
 fi
-MIRROR="${MIRROR%/}"
+MIRROR="$(printf '%s' "$MIRROR" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+while [[ "$MIRROR" == */ ]]; do
+  MIRROR="${MIRROR%/}"
+done
+if [[ -n "$MIRROR" ]]; then
+  if ! validate_https_url "$MIRROR" "--mirror"; then
+    exit 2
+  fi
+fi
 if [[ "$SOURCE" == "mirror" && -z "$MIRROR" ]]; then
   echo "[参数错误] 使用 --source mirror 时必须同时指定 --mirror <URL> 或环境变量 AGY_USAGE_MIRROR_URL" >&2
   exit 2
@@ -166,6 +233,663 @@ sha256_file() {
   else
     echo ""
   fi
+}
+
+validate_zip_archive_safety() {
+  local zip_path="$1"
+  if command -v unzip >/dev/null 2>&1; then
+    local listing
+    if ! listing="$(unzip -Z -l "$zip_path" 2>/dev/null)"; then
+      echo "无法读取 ZIP 压缩包目录" >&2
+      return 1
+    fi
+    local bad_entry
+    bad_entry="$(printf '%s\n' "$listing" | awk -v max_bytes="$MAX_EXTRACTED_BYTES" '
+      BEGIN { total = 0 }
+      NR <= 2 { next }
+      /^[0-9]+ files?,/ { next }
+      /^-+$/ { next }
+      NF >= 9 {
+        mode = $1
+        size = $4 + 0
+        total += size
+        if (total > max_bytes) {
+          print "ZIP 解压后总大小超过安全上限"
+          exit 0
+        }
+        if (substr(mode, 1, 1) == "l") {
+          print "压缩包包含符号链接条目"
+          exit 0
+        }
+        # Reconstruct path from field 9 onward
+        p = ""
+        for (i = 9; i <= NF; i++) {
+          p = (i == 9 ? $i : p " " $i)
+        }
+        if (p ~ /^\// || p ~ /\\/ || p ~ /^[A-Za-z]:/ || p == ".." || p ~ /(^|\/)\.\.(\/|$)/) {
+          print "压缩包包含不安全路径条目: " p
+          exit 0
+        }
+      }
+    ')"
+    if [[ -n "$bad_entry" ]]; then
+      echo "$bad_entry" >&2
+      return 1
+    fi
+    return 0
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 - "$zip_path" "$MAX_EXTRACTED_BYTES" <<'PY'
+import sys, zipfile
+zip_path, max_bytes = sys.argv[1], int(sys.argv[2])
+total = 0
+with zipfile.ZipFile(zip_path, 'r') as zf:
+    for info in zf.infolist():
+        name = info.filename
+        if '\x00' in name or '\\' in name or name.startswith('/') or (len(name) >= 2 and name[1] == ':'):
+            sys.stderr.write(f"压缩包包含不安全路径条目: {name}\n")
+            sys.exit(1)
+        if any(part == '..' for part in name.split('/')):
+            sys.stderr.write(f"压缩包包含路径穿越条目: {name}\n")
+            sys.exit(1)
+        unix_mode = (info.external_attr >> 16) & 0o170000
+        if unix_mode == 0o120000:
+            sys.stderr.write(f"压缩包包含符号链接条目: {name}\n")
+            sys.exit(1)
+        total += info.file_size
+        if total > max_bytes:
+            sys.stderr.write("ZIP 解压后总大小超过安全上限\n")
+            sys.exit(1)
+PY
+    return $?
+  else
+    echo "缺少校验 ZIP 安全性的工具 (unzip / python3)" >&2
+    return 1
+  fi
+}
+
+openssl_supports_ed25519_rawin() {
+  command -v openssl >/dev/null 2>&1 || return 1
+  openssl version 2>/dev/null | grep -qiE '^OpenSSL 3\.' || return 1
+  openssl pkeyutl -help 2>&1 | grep -q -- '-rawin' || return 1
+  return 0
+}
+
+verify_ed25519_with_openssl() {
+  local pub_hex="$1"
+  local msg_file="$2"
+  local sig_hex="$3"
+  local work_dir="$4"
+  local spki_hex="302a300506032b6570032100${pub_hex}"
+  local pub_der="${work_dir}/pub.der"
+  local sig_bin="${work_dir}/sig.bin"
+
+  if command -v xxd >/dev/null 2>&1; then
+    printf '%s' "$spki_hex" | xxd -r -p > "$pub_der"
+    printf '%s' "$sig_hex" | xxd -r -p > "$sig_bin"
+  elif command -v perl >/dev/null 2>&1; then
+    perl -e 'print pack("H*", $ARGV[0])' "$spki_hex" > "$pub_der"
+    perl -e 'print pack("H*", $ARGV[0])' "$sig_hex" > "$sig_bin"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys; open(sys.argv[1],"wb").write(bytes.fromhex(sys.argv[2]))' "$pub_der" "$spki_hex"
+    python3 -c 'import sys; open(sys.argv[1],"wb").write(bytes.fromhex(sys.argv[2]))' "$sig_bin" "$sig_hex"
+  else
+    return 1
+  fi
+
+  openssl pkeyutl -verify -pubin -keyform DER -inkey "$pub_der" -rawin -in "$msg_file" -sigfile "$sig_bin" >/dev/null 2>&1
+}
+
+verify_manifest_with_node() {
+  local payload_dir="$1"
+  local expected_version="$2"
+  local expected_platform="$3"
+  local pub_hex="$4"
+  node - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" <<'JS'
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const [payloadDir, expectedVersion, expectedPlatform, pubHexRaw, schema, client, maxManifestStr, maxFileStr] = process.argv.slice(2);
+const maxManifest = Number(maxManifestStr);
+const maxFile = Number(maxFileStr);
+const pubHex = pubHexRaw.trim().toLowerCase();
+if (!/^[a-f0-9]{64}$/.test(pubHex)) {
+  console.error('内嵌 Ed25519 公钥格式无效');
+  process.exit(1);
+}
+const manifestPath = path.join(payloadDir, 'manifest.json');
+let mst;
+try { mst = fs.lstatSync(manifestPath); } catch { console.error('缺少 manifest.json'); process.exit(1); }
+if (!mst.isFile() || mst.isSymbolicLink() || mst.size <= 0 || mst.size > maxManifest) {
+  console.error('manifest.json 非普通文件或大小超限');
+  process.exit(1);
+}
+let m;
+try { m = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); } catch { console.error('manifest.json JSON 解析失败'); process.exit(1); }
+if (!m || typeof m !== 'object' || Array.isArray(m) || m.schema !== schema || m.client !== client || m.version !== expectedVersion || m.platform !== expectedPlatform) {
+  console.error('manifest.json 元数据不匹配');
+  process.exit(1);
+}
+if (typeof m.manifestHash !== 'string' || !/^[a-fA-F0-9]{64}$/.test(m.manifestHash)) {
+  console.error('manifestHash 格式无效');
+  process.exit(1);
+}
+if (typeof m.signature !== 'string' || !/^[a-fA-F0-9]{128}$/.test(m.signature.trim())) {
+  console.error('signature 格式无效');
+  process.exit(1);
+}
+if (!m.files || typeof m.files !== 'object' || Array.isArray(m.files)) {
+  console.error('manifest.json files 缺失');
+  process.exit(1);
+}
+const required = ['agy-usage', 'hooks.json', 'mcp_config.json', 'plugin.json'];
+for (const req of required) {
+  if (!Object.prototype.hasOwnProperty.call(m.files, req)) {
+    console.error(`manifest.json 缺少必选文件: ${req}`);
+    process.exit(1);
+  }
+}
+const names = Object.keys(m.files).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+const resolvedBase = path.resolve(payloadDir);
+const mh = crypto.createHash('sha256');
+let exeSha = '';
+for (const name of names) {
+  if (!name || name.includes('/') || name.includes('\\') || name.includes('..') || name.includes('\0')) {
+    console.error(`非法文件名: ${name}`);
+    process.exit(1);
+  }
+  const entry = m.files[name];
+  if (!entry || !Number.isInteger(entry.size) || entry.size <= 0 || typeof entry.sha256 !== 'string' || !/^[a-fA-F0-9]{64}$/.test(entry.sha256)) {
+    console.error(`文件条目无效: ${name}`);
+    process.exit(1);
+  }
+  const full = path.resolve(payloadDir, name);
+  if (!full.startsWith(resolvedBase + path.sep)) {
+    console.error(`文件路径越界: ${name}`);
+    process.exit(1);
+  }
+  let st;
+  try { st = fs.lstatSync(full); } catch { console.error(`缺少文件: ${name}`); process.exit(1); }
+  if (!st.isFile() || st.isSymbolicLink() || st.size !== entry.size || st.size > maxFile) {
+    console.error(`文件类型或大小不匹配: ${name}`);
+    process.exit(1);
+  }
+  const data = fs.readFileSync(full);
+  const sum = crypto.createHash('sha256').update(data).digest('hex').toLowerCase();
+  if (sum !== entry.sha256.toLowerCase()) {
+    console.error(`文件 SHA-256 不匹配: ${name}`);
+    process.exit(1);
+  }
+  if (name === 'agy-usage') exeSha = sum;
+  mh.update(`${name}:${st.size}:${sum}\n`, 'utf8');
+}
+const computed = mh.digest('hex').toLowerCase();
+if (computed !== m.manifestHash.toLowerCase()) {
+  console.error('manifestHash 校验失败');
+  process.exit(1);
+}
+const msg = Buffer.from(`${schema}\n${m.client}\n${m.version}\n${exeSha}\n${computed}\n`, 'utf8');
+const pub = crypto.createPublicKey({
+  key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(pubHex, 'hex')]),
+  format: 'der',
+  type: 'spki',
+});
+if (!crypto.verify(null, msg, pub, Buffer.from(m.signature.trim(), 'hex'))) {
+  console.error('Ed25519 签名验证失败');
+  process.exit(1);
+}
+console.log(`${computed} ${names.length} node`);
+JS
+}
+
+verify_manifest_with_python() {
+  local payload_dir="$1"
+  local expected_version="$2"
+  local expected_platform="$3"
+  local pub_hex="$4"
+  local use_openssl="${5:-0}"
+  local work_dir="$6"
+  python3 - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$use_openssl" "$work_dir" <<'PY'
+import hashlib, json, os, re, stat, sys
+
+payload_dir, expected_ver, expected_plat, pub_hex, schema, client, max_m, max_f, use_openssl, work_dir = sys.argv[1:11]
+max_m, max_f = int(max_m), int(max_f)
+pub_hex = pub_hex.strip().lower()
+if not re.fullmatch(r'[a-f0-9]{64}', pub_hex):
+    sys.stderr.write('内嵌 Ed25519 公钥格式无效\n')
+    sys.exit(1)
+
+mpath = os.path.join(payload_dir, 'manifest.json')
+try:
+    mst = os.lstat(mpath)
+except OSError:
+    sys.stderr.write('缺少 manifest.json\n')
+    sys.exit(1)
+if not stat.S_ISREG(mst.st_mode) or mst.st_size <= 0 or mst.st_size > max_m:
+    sys.stderr.write('manifest.json 非普通文件或大小超限\n')
+    sys.exit(1)
+
+try:
+    with open(mpath, 'rb') as f:
+        m = json.loads(f.read().decode('utf-8'))
+except Exception:
+    sys.stderr.write('manifest.json JSON 解析失败\n')
+    sys.exit(1)
+
+if not isinstance(m, dict) or m.get('schema') != schema or m.get('client') != client or m.get('version') != expected_ver or m.get('platform') != expected_plat:
+    sys.stderr.write('manifest.json 元数据不匹配\n')
+    sys.exit(1)
+
+mhash = m.get('manifestHash', '')
+sig_hex = (m.get('signature', '') or '').strip()
+if not isinstance(mhash, str) or not re.fullmatch(r'[a-fA-F0-9]{64}', mhash):
+    sys.stderr.write('manifestHash 格式无效\n')
+    sys.exit(1)
+if not isinstance(sig_hex, str) or not re.fullmatch(r'[a-fA-F0-9]{128}', sig_hex):
+    sys.stderr.write('signature 格式无效\n')
+    sys.exit(1)
+
+files = m.get('files')
+if not isinstance(files, dict) or not files:
+    sys.stderr.write('manifest.json files 缺失\n')
+    sys.exit(1)
+
+for req in ('agy-usage', 'hooks.json', 'mcp_config.json', 'plugin.json'):
+    if req not in files:
+        sys.stderr.write(f'manifest.json 缺少必选文件: {req}\n')
+        sys.exit(1)
+
+base_real = os.path.realpath(payload_dir)
+mh = hashlib.sha256()
+exe_sha = ''
+names = sorted(files.keys())
+for name in names:
+    if not name or '/' in name or '\\' in name or '..' in name or '\x00' in name:
+        sys.stderr.write(f'非法文件名: {name}\n')
+        sys.exit(1)
+    entry = files[name]
+    if not isinstance(entry, dict):
+        sys.stderr.write(f'文件条目无效: {name}\n')
+        sys.exit(1)
+    exp_size = entry.get('size')
+    exp_sha = entry.get('sha256', '')
+    if not isinstance(exp_size, int) or isinstance(exp_size, bool) or exp_size <= 0 or not isinstance(exp_sha, str) or not re.fullmatch(r'[a-fA-F0-9]{64}', exp_sha):
+        sys.stderr.write(f'文件条目无效: {name}\n')
+        sys.exit(1)
+    full = os.path.join(payload_dir, name)
+    try:
+        st = os.lstat(full)
+    except OSError:
+        sys.stderr.write(f'缺少文件: {name}\n')
+        sys.exit(1)
+    if not stat.S_ISREG(st.st_mode) or st.st_size != exp_size or st.st_size > max_f:
+        sys.stderr.write(f'文件类型或大小不匹配: {name}\n')
+        sys.exit(1)
+    if os.path.realpath(full) != os.path.join(base_real, name):
+        sys.stderr.write(f'文件路径越界: {name}\n')
+        sys.exit(1)
+    h = hashlib.sha256()
+    total = 0
+    with open(full, 'rb') as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_f:
+                sys.stderr.write(f'文件大小超限: {name}\n')
+                sys.exit(1)
+            h.update(chunk)
+    actual_sha = h.hexdigest().lower()
+    if total != exp_size or actual_sha != exp_sha.lower():
+        sys.stderr.write(f'文件 SHA-256 不匹配: {name}\n')
+        sys.exit(1)
+    if name == 'agy-usage':
+        exe_sha = actual_sha
+    mh.update(f'{name}:{total}:{actual_sha}\n'.encode('utf-8'))
+
+computed = mh.hexdigest().lower()
+if computed != mhash.lower():
+    sys.stderr.write('manifestHash 校验失败\n')
+    sys.exit(1)
+
+msg = f'{schema}\n{client}\n{expected_ver}\n{exe_sha}\n{computed}\n'.encode('utf-8')
+if use_openssl == '1':
+    msg_file = os.path.join(work_dir, 'msg.bin')
+    with open(msg_file, 'wb') as f:
+        f.write(msg)
+    print(f'{computed} {len(names)} {sig_hex.lower()}')
+    sys.exit(0)
+
+pub_bytes = bytes.fromhex(pub_hex)
+sig_bytes = bytes.fromhex(sig_hex)
+
+# Try native cryptography package first if installed, otherwise pure-Python RFC 8032.
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    Ed25519PublicKey.from_public_bytes(pub_bytes).verify(sig_bytes, msg)
+    print(f'{computed} {len(names)} python3-cryptography')
+    sys.exit(0)
+except ImportError:
+    pass
+except Exception:
+    sys.stderr.write('Ed25519 签名验证失败\n')
+    sys.exit(1)
+
+# Pure-Python RFC 8032 Ed25519 verifier (stdlib only).
+P = (1 << 255) - 19
+L = (1 << 252) + 27742317777372353535851937790883648493
+D = (-121665 * pow(121666, P - 2, P)) % P
+I_CONST = pow(2, (P - 1) // 4, P)
+BY = (4 * pow(5, P - 2, P)) % P
+
+def recover_x(y, sign):
+    if y >= P:
+        return None
+    x2 = ((y * y - 1) * pow(D * y * y + 1, P - 2, P)) % P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (P + 3) // 8, P)
+    if (x * x - x2) % P != 0:
+        x = (x * I_CONST) % P
+    if (x * x - x2) % P != 0:
+        return None
+    if (x & 1) != sign:
+        x = P - x
+    return x
+
+BX = recover_x(BY, 0)
+B = (BX, BY, 1, (BX * BY) % P)
+
+def point_add(p1, p2):
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % P
+    b = ((y1 + x1) * (y2 + x2)) % P
+    c = (2 * D * t1 * t2) % P
+    d = (2 * z1 * z2) % P
+    e = (b - a) % P
+    f = (d - c) % P
+    g = (d + c) % P
+    h = (b + a) % P
+    return ((e * f) % P, (g * h) % P, (f * g) % P, (e * h) % P)
+
+def point_mul(s, p):
+    q = (0, 1, 1, 0)
+    while s > 0:
+        if s & 1:
+            q = point_add(q, p)
+        p = point_add(p, p)
+        s >>= 1
+    return q
+
+def decode_point(b):
+    if len(b) != 32:
+        return None
+    y = int.from_bytes(b, 'little')
+    sign = (y >> 255) & 1
+    y &= (1 << 255) - 1
+    x = recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, (x * y) % P)
+
+def point_equal(p1, p2):
+    return (p1[0] * p2[2] - p2[0] * p1[2]) % P == 0 and (p1[1] * p2[2] - p2[1] * p1[2]) % P == 0
+
+A = decode_point(pub_bytes)
+R = decode_point(sig_bytes[:32])
+S = int.from_bytes(sig_bytes[32:], 'little')
+if A is None or R is None or S >= L:
+    sys.stderr.write('Ed25519 公钥或签名解码失败\n')
+    sys.exit(1)
+
+k = int.from_bytes(hashlib.sha512(sig_bytes[:32] + pub_bytes + msg).digest(), 'little') % L
+lhs = point_mul(S, B)
+rhs = point_add(R, point_mul(k, A))
+if not point_equal(lhs, rhs):
+    sys.stderr.write('Ed25519 签名验证失败\n')
+    sys.exit(1)
+print(f'{computed} {len(names)} python3-pure')
+PY
+}
+
+verify_manifest_with_perl() {
+  local payload_dir="$1"
+  local expected_version="$2"
+  local expected_platform="$3"
+  local pub_hex="$4"
+  perl - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" <<'PL'
+use strict;
+use warnings;
+use Digest::SHA qw(sha256_hex sha512);
+use JSON::PP qw(decode_json);
+use Math::BigInt;
+
+my ($payload_dir, $exp_ver, $exp_plat, $pub_hex, $schema, $client, $max_m, $max_f) = @ARGV;
+$pub_hex = lc($pub_hex);
+die "内嵌 Ed25519 公钥格式无效\n" unless $pub_hex =~ /^[a-f0-9]{64}$/;
+
+my $mpath = "$payload_dir/manifest.json";
+die "缺少 manifest.json\n" unless -e $mpath && !-l $mpath && -f $mpath;
+my $msize = -s $mpath;
+die "manifest.json 大小超限\n" if !$msize || $msize > $max_m;
+
+open my $mfh, '<:raw', $mpath or die "无法读取 manifest.json\n";
+local $/;
+my $mraw = <$mfh>;
+close $mfh;
+
+my $m = eval { decode_json($mraw) };
+die "manifest.json JSON 解析失败\n" if $@ || ref($m) ne 'HASH';
+die "manifest.json 元数据不匹配\n"
+  if ($m->{schema} // '') ne $schema
+  || ($m->{client} // '') ne $client
+  || ($m->{version} // '') ne $exp_ver
+  || ($m->{platform} // '') ne $exp_plat;
+
+my $mhash = lc($m->{manifestHash} // '');
+my $sig_hex = lc($m->{signature} // '');
+$sig_hex =~ s/^\s+|\s+$//g;
+die "manifestHash 格式无效\n" unless $mhash =~ /^[a-f0-9]{64}$/;
+die "signature 格式无效\n" unless $sig_hex =~ /^[a-f0-9]{128}$/;
+
+my $files = $m->{files};
+die "manifest.json files 缺失\n" unless ref($files) eq 'HASH' && keys(%$files) > 0;
+for my $req ('agy-usage', 'hooks.json', 'mcp_config.json', 'plugin.json') {
+  die "manifest.json 缺少必选文件: $req\n" unless exists $files->{$req};
+}
+
+my $mh_ctx = Digest::SHA->new(256);
+my $exe_sha = '';
+my @names = sort keys %$files;
+for my $name (@names) {
+  die "非法文件名: $name\n" if !$name || $name =~ m{[/\\\x00]} || $name =~ /\.\./;
+  my $entry = $files->{$name};
+  die "文件条目无效: $name\n" unless ref($entry) eq 'HASH';
+  my $esize = $entry->{size};
+  my $esha = lc($entry->{sha256} // '');
+  die "文件条目无效: $name\n" unless defined($esize) && $esize =~ /^[1-9][0-9]*$/ && $esha =~ /^[a-f0-9]{64}$/;
+  my $full = "$payload_dir/$name";
+  die "缺少或非普通文件: $name\n" unless -e $full && !-l $full && -f $full;
+  my $asize = -s $full;
+  die "文件大小不匹配: $name\n" if $asize != $esize || $asize > $max_f;
+  open my $fh, '<:raw', $full or die "无法读取文件: $name\n";
+  my $fctx = Digest::SHA->new(256);
+  $fctx->addfile($fh);
+  close $fh;
+  my $asha = lc($fctx->hexdigest);
+  die "文件 SHA-256 不匹配: $name\n" if $asha ne $esha;
+  $exe_sha = $asha if $name eq 'agy-usage';
+  $mh_ctx->add("$name:$asize:$asha\n");
+}
+
+my $computed = lc($mh_ctx->hexdigest);
+die "manifestHash 校验失败\n" if $computed ne $mhash;
+
+my $msg = "$schema\n$client\n$exp_ver\n$exe_sha\n$computed\n";
+my $pub_bytes = pack('H*', $pub_hex);
+my $sig_bytes = pack('H*', $sig_hex);
+
+# Pure-Perl RFC 8032 Ed25519 verifier (core modules only).
+my $P = Math::BigInt->new(1)->blsft(255)->bsub(19);
+my $L = Math::BigInt->new(1)->blsft(252)->badd('27742317777372353535851937790883648493');
+my $P_M2 = $P->copy->bsub(2);
+my $P_P3_8 = $P->copy->badd(3)->brsft(3);
+my $P_M1_4 = $P->copy->bsub(1)->brsft(2);
+
+sub modp {
+  my ($x) = @_;
+  my $r = $x->copy->bmod($P);
+  $r->badd($P) if $r->is_neg;
+  return $r;
+}
+sub invp {
+  my ($x) = @_;
+  return modp($x)->bmodpow($P_M2, $P);
+}
+
+my $D = modp(Math::BigInt->new(-121665)->bmul(invp(Math::BigInt->new(121666))));
+my $TWO_D = modp($D->copy->bmul(2));
+my $I_CONST = Math::BigInt->new(2)->bmodpow($P_M1_4, $P);
+my $BY = modp(Math::BigInt->new(4)->bmul(invp(Math::BigInt->new(5))));
+
+sub bytes_le_to_int {
+  my ($bytes) = @_;
+  my $hex = unpack('H*', reverse($bytes));
+  return Math::BigInt->from_hex('0x' . $hex);
+}
+
+sub recover_x {
+  my ($y, $sign) = @_;
+  return undef if $y->bcmp($P) >= 0;
+  my $y2 = modp($y->copy->bmul($y));
+  my $u = modp($y2->copy->bsub(1));
+  my $v = modp($D->copy->bmul($y2)->badd(1));
+  my $x2 = modp($u->copy->bmul(invp($v)));
+  if ($x2->is_zero) {
+    return $sign ? undef : Math::BigInt->bzero();
+  }
+  my $x = $x2->copy->bmodpow($P_P3_8, $P);
+  if (!modp($x->copy->bmul($x)->bsub($x2))->is_zero) {
+    $x = modp($x->copy->bmul($I_CONST));
+  }
+  return undef if !modp($x->copy->bmul($x)->bsub($x2))->is_zero;
+  if (($x->copy->band(1)->is_odd ? 1 : 0) != $sign) {
+    $x = $P->copy->bsub($x);
+  }
+  return $x;
+}
+
+sub decode_point {
+  my ($b) = @_;
+  return undef if length($b) != 32;
+  my @raw = unpack('C32', $b);
+  my $sign = ($raw[31] >> 7) & 1;
+  $raw[31] &= 0x7f;
+  my $y = bytes_le_to_int(pack('C32', @raw));
+  my $x = recover_x($y, $sign);
+  return undef unless defined $x;
+  return [$x, $y, Math::BigInt->bone(), modp($x->copy->bmul($y))];
+}
+
+sub point_add {
+  my ($p1, $p2) = @_;
+  my ($x1, $y1, $z1, $t1) = @$p1;
+  my ($x2, $y2, $z2, $t2) = @$p2;
+  my $a = modp($y1->copy->bsub($x1)->bmul($y2->copy->bsub($x2)));
+  my $b = modp($y1->copy->badd($x1)->bmul($y2->copy->badd($x2)));
+  my $c = modp($TWO_D->copy->bmul($t1)->bmul($t2));
+  my $d = modp($z1->copy->bmul($z2)->bmul(2));
+  my $e = modp($b->copy->bsub($a));
+  my $f = modp($d->copy->bsub($c));
+  my $g = modp($d->copy->badd($c));
+  my $h = modp($b->copy->badd($a));
+  return [modp($e->copy->bmul($f)), modp($g->copy->bmul($h)), modp($f->copy->bmul($g)), modp($e->copy->bmul($h))];
+}
+
+sub point_mul {
+  my ($s, $p) = @_;
+  my $q = [Math::BigInt->bzero(), Math::BigInt->bone(), Math::BigInt->bone(), Math::BigInt->bzero()];
+  my $k = $s->copy;
+  my $cur = $p;
+  while (!$k->is_zero) {
+    $q = point_add($q, $cur) if $k->is_odd;
+    $cur = point_add($cur, $cur);
+    $k->brsft(1);
+  }
+  return $q;
+}
+
+my $BX = recover_x($BY, 0);
+my $B = [$BX, $BY, Math::BigInt->bone(), modp($BX->copy->bmul($BY))];
+my $A = decode_point($pub_bytes);
+my $R_bytes = substr($sig_bytes, 0, 32);
+my $R = decode_point($R_bytes);
+my $S = bytes_le_to_int(substr($sig_bytes, 32, 32));
+die "Ed25519 公钥或签名解码失败\n" if !defined($A) || !defined($R) || $S->bcmp($L) >= 0;
+
+my $h_digest = sha512($R_bytes . $pub_bytes . $msg);
+my $k = bytes_le_to_int($h_digest)->bmod($L);
+my $lhs = point_mul($S, $B);
+my $rhs = point_add($R, point_mul($k, $A));
+
+my $eq_x = modp($lhs->[0]->copy->bmul($rhs->[2])->bsub($rhs->[0]->copy->bmul($lhs->[2])))->is_zero;
+my $eq_y = modp($lhs->[1]->copy->bmul($rhs->[2])->bsub($rhs->[1]->copy->bmul($lhs->[2])))->is_zero;
+die "Ed25519 签名验证失败\n" unless $eq_x && $eq_y;
+
+print "$computed " . scalar(@names) . " perl-pure\n";
+PL
+}
+
+verify_staged_manifest() {
+  local payload_dir="$1"
+  local expected_version="$2"
+  local expected_platform="$3"
+  local work_dir="$4"
+  local result=""
+
+  # Priority 1: OpenSSL 3 native Ed25519 verification (-rawin) paired with Python 3 manifest parser
+  if openssl_supports_ed25519_rawin && command -v python3 >/dev/null 2>&1; then
+    if result="$(verify_manifest_with_python "$payload_dir" "$expected_version" "$expected_platform" "$OFFICIAL_PUBLIC_KEY" 1 "$work_dir")"; then
+      local computed_hash file_count sig_hex
+      read -r computed_hash file_count sig_hex <<< "$result"
+      if verify_ed25519_with_openssl "$OFFICIAL_PUBLIC_KEY" "${work_dir}/msg.bin" "$sig_hex" "$work_dir"; then
+        echo "${computed_hash} ${file_count} openssl3"
+        return 0
+      else
+        echo "Ed25519 签名验证失败 (openssl3)" >&2
+        return 1
+      fi
+    else
+      return 1
+    fi
+  fi
+
+  # Priority 2: Node.js 18+ built-in node:crypto Ed25519 verifier
+  if command -v node >/dev/null 2>&1; then
+    local node_major
+    node_major="$(node -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || echo 0)"
+    if [[ "$node_major" -ge 18 ]]; then
+      verify_manifest_with_node "$payload_dir" "$expected_version" "$expected_platform" "$OFFICIAL_PUBLIC_KEY"
+      return $?
+    fi
+  fi
+
+  # Priority 3: Python 3 (cryptography if installed, else pure-Python stdlib RFC 8032)
+  if command -v python3 >/dev/null 2>&1; then
+    verify_manifest_with_python "$payload_dir" "$expected_version" "$expected_platform" "$OFFICIAL_PUBLIC_KEY" 0 "$work_dir"
+    return $?
+  fi
+
+  # Priority 4: Perl (pure-Perl stdlib RFC 8032, preinstalled on macOS)
+  if command -v perl >/dev/null 2>&1; then
+    verify_manifest_with_perl "$payload_dir" "$expected_version" "$expected_platform" "$OFFICIAL_PUBLIC_KEY"
+    return $?
+  fi
+
+  echo "未找到可用的 Ed25519 验签运行时（需要 OpenSSL 3 / Node.js 18+ / Python 3 / Perl），已严格拒绝安装" >&2
+  return 1
 }
 
 normalize_posix_path() {
@@ -586,85 +1310,153 @@ ZIP_PATH="${TEMP_DIR}/${FILENAME}"
 
 CANDIDATE_LABELS=()
 CANDIDATE_ZIP_URLS=()
-CANDIDATE_SUMS_URLS=()
 
 if [[ "$SOURCE" == "mirror" ]]; then
   CANDIDATE_LABELS+=("自定义镜像源")
   CANDIDATE_ZIP_URLS+=("${MIRROR}/${FILENAME}")
-  CANDIDATE_SUMS_URLS+=("${MIRROR}/SHA256SUMS.txt")
 elif [[ "$SOURCE" == "github" ]]; then
   CANDIDATE_LABELS+=("GitHub Release")
   CANDIDATE_ZIP_URLS+=("${GITHUB_RELEASE_BASE}/v${VERSION}/${FILENAME}")
-  CANDIDATE_SUMS_URLS+=("${GITHUB_RELEASE_BASE}/v${VERSION}/SHA256SUMS.txt")
 else
   if [[ -n "$MIRROR" ]]; then
     CANDIDATE_LABELS+=("自定义镜像源")
     CANDIDATE_ZIP_URLS+=("${MIRROR}/${FILENAME}")
-    CANDIDATE_SUMS_URLS+=("${MIRROR}/SHA256SUMS.txt")
   fi
   CANDIDATE_LABELS+=("GitHub Release")
   CANDIDATE_ZIP_URLS+=("${GITHUB_RELEASE_BASE}/v${VERSION}/${FILENAME}")
-  CANDIDATE_SUMS_URLS+=("${GITHUB_RELEASE_BASE}/v${VERSION}/SHA256SUMS.txt")
+fi
+
+PINNED_INFO="$(lookup_pinned_release "$VERSION" "$PLATFORM_ID")"
+PINNED_SHA=""
+PINNED_SIZE=""
+if [[ -n "$PINNED_INFO" ]]; then
+  read -r PINNED_SHA PINNED_SIZE <<< "$PINNED_INFO"
 fi
 
 VERIFIED=0
 VERIFIED_LABEL=""
 VERIFIED_URL=""
 VERIFIED_SHA=""
+VERIFIED_MANIFEST_HASH=""
+VERIFIED_FILE_COUNT=""
+VERIFIED_BACKEND=""
+VERIFIED_PAYLOAD_DIR=""
 ERRORS=()
 
 TOTAL="${#CANDIDATE_ZIP_URLS[@]}"
 for ((i=0; i<TOTAL; i++)); do
   LABEL="${CANDIDATE_LABELS[$i]}"
   ZIP_URL="${CANDIDATE_ZIP_URLS[$i]}"
-  SUMS_URL="${CANDIDATE_SUMS_URLS[$i]}"
+  STAGE_DIR="${TEMP_DIR}/stage-${i}"
+  VERIFY_WORK="${TEMP_DIR}/verify-${i}"
   echo ""
   echo "[$((i+1))/${TOTAL}] 尝试从${LABEL}下载: ${ZIP_URL}"
 
-  SUMS_TEXT="$(curl -fsSL --connect-timeout 15 --max-time 30 -A "agy-usage-installer/${INSTALLER_VERSION}" "$SUMS_URL" 2>/dev/null || true)"
-  EXPECTED_SHA="$(printf '%s\n' "$SUMS_TEXT" | awk -v f="$FILENAME" '
-    /^[[:space:]]*#/ || NF < 2 { next }
-    {
-      h = tolower($1);
-      n = $2;
-      sub(/^\*/, "", n);
-      sub(/^.*\//, "", n);
-      if (length(h) == 64 && h ~ /^[a-f0-9]+$/ && n == f) { print h; exit }
-    }')"
-
-  if [[ -z "$EXPECTED_SHA" ]]; then
-    echo "[失败] ${LABEL}: 未找到 ${FILENAME} 的受信任 SHA-256 校验值" >&2
-    ERRORS+=("${LABEL}: 缺少 ${FILENAME} 校验值")
+  if ! validate_https_url "$ZIP_URL" "下载地址"; then
+    ERRORS+=("${LABEL}: 非法或非 HTTPS 下载地址")
     continue
   fi
 
-  if ! curl -fsSL --connect-timeout 20 --max-time 180 -A "agy-usage-installer/${INSTALLER_VERSION}" -o "$ZIP_PATH" "$ZIP_URL"; then
+  rm -f "$ZIP_PATH"
+  rm -rf "$STAGE_DIR" "$VERIFY_WORK"
+
+  set +e
+  curl -fsSL \
+    --proto '=https' \
+    --proto-redir '=https' \
+    --max-redirs "$MAX_REDIRECTS" \
+    --max-filesize "$MAX_DOWNLOAD_BYTES" \
+    --connect-timeout 20 \
+    --max-time 180 \
+    -A "agy-usage-installer/${INSTALLER_VERSION}" \
+    "$ZIP_URL" \
+    | head -c $((MAX_DOWNLOAD_BYTES + 1)) > "$ZIP_PATH"
+  PIPE_STATUS=("${PIPESTATUS[@]}")
+  CURL_STATUS="${PIPE_STATUS[0]:-1}"
+  HEAD_STATUS="${PIPE_STATUS[1]:-1}"
+  set -e
+
+  FILE_SIZE=0
+  if [[ -f "$ZIP_PATH" ]]; then
+    FILE_SIZE="$(wc -c < "$ZIP_PATH" | tr -d '[:space:]')"
+  fi
+
+  if [[ "$FILE_SIZE" -gt "$MAX_DOWNLOAD_BYTES" || "$CURL_STATUS" -eq 63 ]]; then
     rm -f "$ZIP_PATH"
-    echo "[失败] ${LABEL}: 下载失败" >&2
+    echo "[失败] ${LABEL}: 下载体积超过硬上限 (${MAX_DOWNLOAD_BYTES} 字节)，已强制中止" >&2
+    ERRORS+=("${LABEL}: 下载体积超过 64 MiB 上限")
+    continue
+  fi
+
+  if [[ "$CURL_STATUS" -ne 0 || "$HEAD_STATUS" -ne 0 || "$FILE_SIZE" -le 0 ]]; then
+    rm -f "$ZIP_PATH"
+    echo "[失败] ${LABEL}: 下载失败（可能为网络错误、非 HTTPS 重定向降级或体积超限）" >&2
     ERRORS+=("${LABEL}: 下载失败")
     continue
   fi
 
   ACTUAL_SHA="$(sha256_file "$ZIP_PATH")"
-  if [[ -z "$ACTUAL_SHA" || "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+  if [[ -z "$ACTUAL_SHA" ]]; then
     rm -f "$ZIP_PATH"
-    echo "[失败] ${LABEL}: SHA-256 校验失败 (期望 ${EXPECTED_SHA}, 实际 ${ACTUAL_SHA:-empty})" >&2
-    ERRORS+=("${LABEL}: SHA-256 校验失败")
+    echo "[失败] ${LABEL}: 缺少 SHA-256 计算工具" >&2
+    ERRORS+=("${LABEL}: 缺少 SHA-256 计算工具")
     continue
   fi
 
-  FILE_SIZE="$(wc -c < "$ZIP_PATH" | tr -d '[:space:]')"
-  echo "[校验通过] ${FILE_SIZE} 字节，SHA-256: ${ACTUAL_SHA}"
+  if [[ -n "$PINNED_SHA" ]]; then
+    if [[ -n "$PINNED_SIZE" && "$FILE_SIZE" -ne "$PINNED_SIZE" ]]; then
+      rm -f "$ZIP_PATH"
+      echo "[失败] ${LABEL}: 文件大小校验失败 (期望 ${PINNED_SIZE} 字节，实际 ${FILE_SIZE} 字节)" >&2
+      ERRORS+=("${LABEL}: 文件大小校验失败")
+      continue
+    fi
+    if [[ "$ACTUAL_SHA" != "$PINNED_SHA" ]]; then
+      rm -f "$ZIP_PATH"
+      echo "[失败] ${LABEL}: SHA-256 校验失败 (期望 ${PINNED_SHA}, 实际 ${ACTUAL_SHA})" >&2
+      ERRORS+=("${LABEL}: SHA-256 校验失败")
+      continue
+    fi
+  fi
+
+  mkdir -p "$STAGE_DIR" "$VERIFY_WORK"
+  if ! inspect_and_extract_zip "$ZIP_PATH" "$STAGE_DIR"; then
+    rm -f "$ZIP_PATH"
+    rm -rf "$STAGE_DIR" "$VERIFY_WORK"
+    echo "[失败] ${LABEL}: 压缩包安全检查或解压失败（路径穿越、符号链接或体积超限）" >&2
+    ERRORS+=("${LABEL}: 压缩包安全检查或解压失败")
+    continue
+  fi
+
+  PAYLOAD_DIR="$STAGE_DIR"
+  if [[ ! -f "${STAGE_DIR}/plugin.json" ]]; then
+    SUB_DIRS=("${STAGE_DIR}"/*)
+    if [[ "${#SUB_DIRS[@]}" -eq 1 && -d "${SUB_DIRS[0]}" && -f "${SUB_DIRS[0]}/plugin.json" ]]; then
+      PAYLOAD_DIR="${SUB_DIRS[0]}"
+    fi
+  fi
+
+  MANIFEST_VERIFY_OUT=""
+  if ! MANIFEST_VERIFY_OUT="$(verify_staged_manifest "$PAYLOAD_DIR" "$VERSION" "$PLATFORM_ID" "$VERIFY_WORK")"; then
+    rm -f "$ZIP_PATH"
+    rm -rf "$STAGE_DIR" "$VERIFY_WORK"
+    echo "[失败] ${LABEL}: Ed25519 签名或文件完整性校验失败，已拒绝安装" >&2
+    ERRORS+=("${LABEL}: Ed25519 签名校验失败")
+    continue
+  fi
+
+  read -r VERIFIED_MANIFEST_HASH VERIFIED_FILE_COUNT VERIFIED_BACKEND <<< "$MANIFEST_VERIFY_OUT"
+  echo "[校验通过] ${FILE_SIZE} 字节，SHA-256: ${ACTUAL_SHA}，Ed25519 签名验证通过 (${VERIFIED_FILE_COUNT} 个文件, ${VERIFIED_BACKEND})"
   VERIFIED=1
   VERIFIED_LABEL="$LABEL"
   VERIFIED_URL="$ZIP_URL"
   VERIFIED_SHA="$ACTUAL_SHA"
+  VERIFIED_PAYLOAD_DIR="$PAYLOAD_DIR"
   break
 done
 
 if [[ "$VERIFIED" != "1" ]]; then
   echo "" >&2
-  echo "[中止] 所有下载源均失败或未通过 SHA-256 校验，已拒绝安装。" >&2
+  echo "[中止] 所有下载源均失败或未通过安全校验（HTTPS / 体积 / SHA-256 / Ed25519），已拒绝安装。" >&2
   for e in "${ERRORS[@]}"; do
     echo "  - $e" >&2
   done
@@ -679,6 +1471,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
   echo "  - 目标平台:     ${PLATFORM_ID}"
   echo "  - 下载源:       ${VERIFIED_LABEL} (${VERIFIED_URL})"
   echo "  - SHA-256 校验: 通过 (${VERIFIED_SHA})"
+  echo "  - Ed25519 验签: 通过 (manifestHash=${VERIFIED_MANIFEST_HASH}, ${VERIFIED_FILE_COUNT} 个文件, ${VERIFIED_BACKEND})"
   echo "  - 计划解压到:   ${TARGET_DIR}"
   if [[ -n "$AGY_BIN" ]]; then
     echo "  - agy 检测:     已找到 (${AGY_BIN})"
@@ -698,7 +1491,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
     echo "  - 加入家庭组:   安装后将交互询问邀请串（直接回车跳过）"
   fi
   echo ""
-  echo "[DRY-RUN 完成] 所有前置检查与下载校验均通过。"
+  echo "[DRY-RUN 完成] 所有前置检查、下载、SHA-256 与 Ed25519 签名校验均通过。"
   exit 0
 fi
 
@@ -707,40 +1500,16 @@ if ! validate_target_dir "$TARGET_DIR"; then
 fi
 
 echo ""
-echo "正在解压到 ${TARGET_DIR} ..."
-STAGE_DIR="${TEMP_DIR}/stage"
-mkdir -p "$STAGE_DIR"
-if ! inspect_and_extract_zip "$ZIP_PATH" "$STAGE_DIR"; then
-  exit 1
-fi
-
-PAYLOAD_DIR="$STAGE_DIR"
-if [[ ! -f "${STAGE_DIR}/plugin.json" ]]; then
-  SUB_DIRS=("${STAGE_DIR}"/*)
-  if [[ "${#SUB_DIRS[@]}" -eq 1 && -d "${SUB_DIRS[0]}" && -f "${SUB_DIRS[0]}/plugin.json" ]]; then
-    PAYLOAD_DIR="${SUB_DIRS[0]}"
-  fi
-fi
-
-for req in plugin.json manifest.json agy-usage; do
-  if [[ ! -f "${PAYLOAD_DIR}/${req}" ]]; then
-    echo "[错误] 压缩包内容不完整，缺少 ${req}" >&2
-    exit 1
-  fi
-done
-
-if ! validate_target_dir "$TARGET_DIR"; then
-  exit 1
-fi
+echo "正在部署已验签文件到 ${TARGET_DIR} ..."
 mkdir -p "$(dirname "$TARGET_DIR")"
 rm -rf "$TARGET_DIR"
 mkdir -p "$TARGET_DIR"
-cp -R "${PAYLOAD_DIR}/." "$TARGET_DIR/"
+cp -R "${VERIFIED_PAYLOAD_DIR}/." "$TARGET_DIR/"
 chmod 0755 "${TARGET_DIR}/agy-usage"
 if command -v xattr >/dev/null 2>&1; then
   xattr -dr com.apple.quarantine "$TARGET_DIR" 2>/dev/null || true
 fi
-echo "[完成] 插件文件已解压并设置可执行权限。"
+echo "[完成] 插件文件已通过 Ed25519 验签、完成部署并设置可执行权限。"
 
 if [[ -z "$AGY_BIN" ]]; then
   echo "" >&2
