@@ -1123,7 +1123,12 @@ func (dirs paths) loadAnchorsContext(ctx context.Context) anchorBook {
 	unlock()
 	if migrated {
 		if exUnlock, exErr := dirs.lockExclusive(ctx, desktopEvidenceLockFile, stateLockTimeout); exErr == nil {
-			_ = dirs.save(anchorFile, book)
+			if current, stillMigrated := dirs.loadAnchorsUnlocked(); stillMigrated {
+				_ = dirs.save(anchorFile, current)
+				book = current
+			} else if current.Login != "" {
+				book = current
+			}
 			exUnlock()
 		}
 	}
