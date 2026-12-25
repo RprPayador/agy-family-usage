@@ -1466,7 +1466,7 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 	skips := map[string]int{}
 	if audit := runEnvAudit(); audit.Blocked {
 		skips[proxyEnvBlocked.Error()]++
-		return map[string]call{}, skips
+		return map[string]call{}, skips, nil
 	}
 	owners := map[string]string{}
 	var sources []string
