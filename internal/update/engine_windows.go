@@ -110,7 +110,7 @@ func (engine Engine) Run(args []string) (int, bool) {
 	}
 	command := exec.Command(binary, args...)
 	command.Dir = folder
-	command.Env = append(os.Environ(), "AGY_USAGE_PLUGIN_ROOT="+pluginRootFromExe())
+	command.Env = sanitizedChildEnv(os.Environ(), pluginRootFromExe(), true)
 	command.Stdin, command.Stdout, command.Stderr = os.Stdin, os.Stdout, os.Stderr
 	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	err = command.Run()
@@ -119,15 +119,4 @@ func (engine Engine) Run(args []string) (int, bool) {
 		return exit.ExitCode(), true
 	}
 	return 0, err == nil
-}
-
-func pluginRootFromExe() string {
-	if existing := strings.TrimSpace(os.Getenv("AGY_USAGE_PLUGIN_ROOT")); existing != "" {
-		return existing
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return ""
-	}
-	return filepath.Dir(exe)
 }

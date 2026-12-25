@@ -54,7 +54,7 @@ func (member membership) panelReportOnce(ctx context.Context) (familyReport, err
 	var report familyReport
 	const limit = 1 << 20
 	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
-	if err != nil || len(body) > limit || !strict(body, &report) || report.Group == "" || report.Now <= 0 ||
+	if err != nil || len(body) > limit || !decodeResponse(body, &report) || report.Group == "" || report.Now <= 0 ||
 		len(report.Members) == 0 || len(report.Members) > 64 || len(report.Pools) > 32 || len(report.Limits) > 32 {
 		return familyReport{}, reportUnavailable
 	}
