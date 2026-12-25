@@ -14,7 +14,7 @@ import (
 
 const clientKind = "agy"
 
-var version = "0.4.19"
+var version = "0.4.20"
 var releasePublicKey string
 
 func (dirs paths) engine() familyupdate.Engine {
@@ -87,8 +87,7 @@ func runJoin(dirs paths, args []string) {
 	dirs.startWatch()
 }
 
-func runHook(dirs paths) {
-	raw, _ := io.ReadAll(io.LimitReader(os.Stdin, 256<<10))
+func (dirs paths) handleHookPayload(raw []byte, now time.Time) {
 	var payload struct {
 		ConversationID string `json:"conversationId"`
 		TranscriptPath string `json:"transcriptPath"`
@@ -97,7 +96,6 @@ func runHook(dirs paths) {
 		Steps          *int   `json:"initialNumSteps"`
 	}
 	_ = json.Unmarshal(raw, &payload)
-	now := time.Now()
 	if payload.Invocation != nil && payload.Steps != nil && (payload.Event == "PreInvocation" || payload.Event == "PostInvocation") {
 		appDir := appDataDir(payload.TranscriptPath, dirs.home)
 		var desktopRoot string
@@ -110,12 +108,23 @@ func runHook(dirs paths) {
 		if desktopRoot != "" {
 			var member membership
 			login := dirs.login()
-			if dirs.load(authorizationFile, &member) == nil && member.Scope.Desktop &&
-				member.Permit.matches(login, now.UnixMilli()) && dirs.currentStatus().State != readOnly.Error() {
-				_ = dirs.recordDesktopAt(desktopRoot, login, payload.ConversationID, *payload.Invocation, *payload.Steps, payload.Event, now)
+			if dirs.load(authorizationFile, &member) == nil &&
+				(member.Scope.Desktop || member.Scope == (scope{})) &&
+				member.Permit.matches(login, now.UnixMilli()) {
+				// View-only members (scope == {}) still record strictly local desktop
+				// anchors so personal breakdown covers Antigravity Desktop calls;
+				// view-only mode never uploads to /v1/usage.
+				if member.Scope == (scope{}) || dirs.currentStatus().State != readOnly.Error() {
+					_ = dirs.recordDesktopAt(desktopRoot, login, payload.ConversationID, *payload.Invocation, *payload.Steps, payload.Event, now)
+				}
 			}
 		}
 	}
+}
+
+func runHook(dirs paths) {
+	raw, _ := io.ReadAll(io.LimitReader(os.Stdin, 256<<10))
+	dirs.handleHookPayload(raw, time.Now())
 	dirs.startWatch()
 	os.Stdout.WriteString("{}\n")
 }

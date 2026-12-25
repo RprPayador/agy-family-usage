@@ -39,14 +39,30 @@ func currentIntegrity(dirs paths) integrityReport {
 	if err != nil {
 		return integrityReport{Version: version, Platform: familyupdate.PlatformID(), ManifestOK: false, ManifestIssues: []string{"executable"}}
 	}
-	return assessIntegrityAt(exePath, pluginRootDir(exePath), dirs.data, version, releasePublicKey)
+	home := dirs.home
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	return assessIntegrityAt(exePath, pluginRootDirWithHome(exePath, home), dirs.data, version, releasePublicKey)
 }
 
 func pluginRootDir(exePath string) string {
+	home, _ := os.UserHomeDir()
+	return pluginRootDirWithHome(exePath, home)
+}
+
+func pluginRootDirWithHome(exePath, home string) string {
 	if root := strings.TrimSpace(os.Getenv("AGY_USAGE_PLUGIN_ROOT")); root != "" {
 		return root
 	}
-	return filepath.Dir(exePath)
+	dir := filepath.Clean(filepath.Dir(exePath))
+	if strings.EqualFold(filepath.Base(dir), "plugin-updates") && home != "" {
+		candidate := filepath.Join(home, ".gemini", "config", "plugins", "agy-usage")
+		if info, err := os.Stat(filepath.Join(candidate, "plugin.json")); err == nil && info.Mode().IsRegular() {
+			return candidate
+		}
+	}
+	return dir
 }
 
 func assessIntegrityAt(exePath, pluginRoot, dataDir, ver, pubKey string) integrityReport {

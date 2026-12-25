@@ -15,6 +15,7 @@ import (
 const (
 	personalFile       = "personal.dat"
 	personalViewFile   = "personal-view.dat"
+	personalViewSchema = 2
 	personalBucketSpan = int64(5 * time.Minute / time.Millisecond)
 	maxPersonalBuckets = 16384
 	personalViewTTL    = int64(2 * time.Minute / time.Millisecond)
@@ -40,6 +41,7 @@ type personalWindow struct {
 
 type personalCache struct {
 	Binding string
+	Schema  int `json:"Schema,omitempty"`
 	At      int64
 	Samples []personalSample
 }
@@ -194,12 +196,17 @@ func (dirs paths) personal(member membership, login string, report *familyReport
 }
 
 func poolAcceptsModel(poolName string, explicit []string, allPools []localQuotaReading, model string) bool {
+	model = familyID(model)
+	if model == "" {
+		return false
+	}
 	if len(explicit) > 0 {
-		if !slices.Contains(explicit, model) {
+		q := modelMatchQuality(explicit, model)
+		if q == 0 {
 			return false
 		}
 		for _, other := range allPools {
-			if other.Pool != poolName && slices.Contains(other.Models, model) {
+			if other.Pool != poolName && modelMatchQuality(other.Models, model) >= q {
 				return false
 			}
 		}
@@ -282,7 +289,7 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	}
 	binding := member.localBinding(login)
 	var cached personalCache
-	if dirs.load(personalViewFile, &cached) == nil && cached.Binding == binding &&
+	if dirs.load(personalViewFile, &cached) == nil && cached.Binding == binding && cached.Schema == personalViewSchema &&
 		cached.At >= member.Permit.From && now-cached.At >= 0 && now-cached.At <= personalViewTTL {
 		matched := []personalWindow{}
 		covered := true
@@ -317,7 +324,7 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	calls = dirs.mergeVerifiedCallsReadOnly(login, calls, time.UnixMilli(since), time.UnixMilli(now))
 	prices := loadPrices(dirs.cache)
 	remaining := maxPersonalBuckets
-	resultCache := personalCache{Binding: binding, At: now}
+	resultCache := personalCache{Binding: binding, Schema: personalViewSchema, At: now}
 	for _, ap := range active {
 		bins := personalBins{}
 		var unpriced int

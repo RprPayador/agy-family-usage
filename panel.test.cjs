@@ -907,11 +907,60 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
 
     // Empty post-reset personal buckets show early-reset range without falling back to pre-reset data.
     await refresh({
-      local: { ...local, version: "0.4.19" },
+      local: { ...local, version: "0.4.20" },
       report: earlyReport,
       personal: [{ pool: "Gemini", start: earlyStart, reset: earlyReset, partial: false, buckets: [] }]
     });
     assert.match(await find("#range").innerText(), /12\/19 12:08 – 12\/19 16:38/);
     assert.match(await find("#personal").innerText(), /本周期暂无可核验的个人用量明细/);
+  });
+
+  test(`${engine} keeps rendered report with non-destructive banner on transient offline refresh, while fresh open and auth errors stay strict`, async context => {
+    // 1. Fresh open returning offline still shows offline state with family/personal hidden.
+    const freshOffline = await openPanel(context, engine, {
+      local: { ...local, version: "0.4.20" },
+      reportState: "offline",
+      personal: []
+    });
+    assert.equal(await freshOffline.find("#state").innerText(), "家庭服务暂时无法连接。");
+    assert.ok(await freshOffline.find("#family").isHidden());
+    assert.ok(await freshOffline.find("#personal").isHidden());
+
+    // 2. Valid rendered report -> transient offline refresh preserves rendered data + shows warning banner.
+    const validData = sample();
+    const {find, refresh, capture} = await openPanel(context, engine, validData);
+    assert.ok(await find("#family").isVisible());
+    assert.ok(await find("#personal").isVisible());
+    assert.match(await find("#pools").innerText(), /62\.75%/);
+    assert.match(await find("#members").innerText(), /\$43\.84/);
+
+    await refresh({
+      local: { ...local, version: "0.4.20" },
+      reportState: "offline",
+      personal: []
+    });
+    assert.ok(await find("#family").isVisible(), "family view must remain visible on transient offline refresh");
+    assert.ok(await find("#personal").isVisible(), "personal view must remain visible on transient offline refresh");
+    assert.match(await find("#pools").innerText(), /62\.75%/);
+    assert.match(await find("#members").innerText(), /\$43\.84/);
+    assert.equal(await find("#state.stale-warn").isVisible(), true);
+    assert.match(await find("#state").innerText(), /家庭服务暂时无法连接.*保留上次/);
+    await capture("transient-offline-sidebar", 360, "light");
+    await capture("transient-offline-wide", 1080, "light");
+
+    // 3. Subsequent successful refresh clears the stale warning banner.
+    await refresh(validData);
+    assert.equal(await find("#state.stale-warn").count(), 0);
+    assert.ok(await find("#family").isVisible());
+
+    // 4. Auth revocation ("denied") MUST wipe previously rendered report immediately and show setup.
+    await refresh({
+      local: { ...local, version: "0.4.20" },
+      reportState: "denied",
+      personal: []
+    });
+    assert.ok(await find("#setup").isVisible());
+    assert.ok(await find("#family").isHidden());
+    assert.ok(await find("#personal").isHidden());
   });
 }

@@ -93,6 +93,13 @@ section {
 #state:empty { display: none }
 #state { color: var(--warn); font-size: 12px }
 #state.busy { color: var(--mute) }
+#state.stale-warn {
+  color: var(--warn);
+  background: var(--warm);
+  border: 1px solid color-mix(in srgb, var(--warn) 34%, transparent);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
 #subtitle { margin-top: 2px }
 #subtitle.sync::before {
   content: "";
@@ -2353,6 +2360,7 @@ function drawFamilyDashboard(family, pools, now) {
   return colorMap;
 }
 
+let hasRenderedReport = false;
 function draw(result) {
   const local = result.local;
   const family = result.report;
@@ -2360,6 +2368,19 @@ function draw(result) {
   const localAllowed = !!(local.scope?.cli || local.scope?.desktop);
   const status = result.reportState || local.state;
   const canJoin = !enrolled || ["denied", "expired", "identity"].includes(status);
+  if (!family && !canJoin && result.reportState === "offline" && hasRenderedReport) {
+    node("setup").hidden = true;
+    node("membership").hidden = !enrolled;
+    node("leaveConfirm").hidden = true;
+    node("state").className = "stale-warn";
+    node("state").textContent = "家庭服务暂时无法连接，当前保留上次已加载的数据，可稍后点击刷新重试。";
+    node("version").textContent = [
+      validTime(local.sent) && `上次同步 ${showDate(local.sent)}`, local.version && `插件 ${local.version}`,
+      local.update === "failed" ? "升级失败，将重试" : local.update && `已下载 ${local.update}`
+    ].filter(Boolean).join(" · ");
+    return;
+  }
+  hasRenderedReport = !!family && !canJoin;
   node("setup").hidden = !canJoin;
   node("membership").hidden = !enrolled;
   node("leaveConfirm").hidden = true;
@@ -2858,6 +2879,7 @@ async function act(op, extra = {}) {
     if (!data?.local) throw Error("没有收到报表");
     draw(data);
   } catch {
+    hasRenderedReport = false;
     node("family").hidden = node("personal").hidden = true;
     node("state").className = "";
     node("state").textContent = "无法读取插件。请确认 AGY Family Usage 已启用，再刷新。";
@@ -2893,7 +2915,7 @@ node("leaveNo").onclick = () => { node("leaveConfirm").hidden = true; };
 node("leaveYes").onclick = () => { node("leaveConfirm").hidden = true; act("leave", { consent: true }); };
 (async () => {
   try {
-    const host = await request("ui/initialize", { appInfo: { name: "家庭组用量", version: "0.4.19" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
+    const host = await request("ui/initialize", { appInfo: { name: "家庭组用量", version: "0.4.20" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
     theme(host?.hostContext?.theme);
     send({ method: "ui/notifications/initialized" });
     new ResizeObserver(() => send({ method: "ui/notifications/size-changed", params: { height: document.body.offsetHeight, width: document.documentElement.clientWidth } })).observe(document.body);
