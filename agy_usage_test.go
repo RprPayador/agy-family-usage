@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -379,14 +380,17 @@ func (grant permit) accepts(snap snapshot) bool {
 // fakeFamily is a local stand-in for internal/family that enforces the same
 // snapshot and permit rules and keeps one cumulative sample per member.
 type fakeFamily struct {
-	mu      sync.Mutex
-	secret  string
-	upload  string
-	permit  permit
-	uploads []snapshot
-	fail    bool
-	revoked bool
-	sample  map[string]sample
+	mu            sync.Mutex
+	secret        string
+	upload        string
+	permit        permit
+	uploads       []snapshot
+	fail          bool
+	usageStatus   int
+	dropUsage     bool
+	usageRequests int
+	revoked       bool
+	sample        map[string]sample
 }
 
 type sample struct {
@@ -446,6 +450,21 @@ func (family *fakeFamily) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	case "/v1/usage":
 		if token != family.upload {
 			rw.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		family.usageRequests++
+		if family.dropUsage {
+			if hj, ok := rw.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			rw.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if family.usageStatus != 0 {
+			rw.WriteHeader(family.usageStatus)
 			return
 		}
 		if family.fail {
@@ -1366,4 +1385,265 @@ func TestGemini4HeliumAndHydrogenStayAtListPriceBesideCarbon25x(t *testing.T) {
 	if carbon.Input/neon.Input != 10.0/3 || carbon.Output/neon.Output != 50.0/15 {
 		t.Errorf("carbon:neon = %+v : %+v, want 10/3 on input and output", carbon, neon)
 	}
+}
+
+func setupSyncFixture(t *testing.T, now time.Time) (*fakeFamily, *httptest.Server, paths) {
+	t.Helper()
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	t.Cleanup(server.Close)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(t, cli, account, "response-00001")
+	writeStep(t, cli, "conv-1", "response-00001", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 100000, Output: 30000, Read: 1000000})
+	invite := server.URL + "#" + family.secret + family.permit.Code
+	if st, err := dirs.join(invite, scope{CLI: true}); err != nil || st.State != "waiting" {
+		t.Fatalf("join failed: %v %+v", err, st)
+	}
+	cacheQuota(t, dirs, now)
+	return family, server, dirs
+}
+
+func TestUsageRejectedDoesNotEnqueuePending(t *testing.T) {
+	now := time.Now()
+	family, server, dirs := setupSyncFixture(t, now)
+	family.usageStatus = http.StatusBadRequest
+
+	before := time.Now()
+	st := dirs.syncRun(true)
+	if st.State != "rejected" || st.Pending || st.Retry != 0 || len(family.uploads) != 0 {
+		t.Fatalf("expected rejected without pending or backoff, got %+v uploads=%d", st, len(family.uploads))
+	}
+	if st.Next < before.Add(290*time.Second).UnixMilli() {
+		t.Fatalf("expected normal interval scheduling (>=290s), got next=%d (before=%d)", st.Next, before.UnixMilli())
+	}
+	var saved stateData
+	if err := dirs.load(stateFile, &saved); err != nil {
+		t.Fatalf("load state.dat: %v", err)
+	}
+	if saved.Pending != nil || saved.Retry != 0 || saved.LastState != "rejected" {
+		t.Fatalf("unexpected persisted state after 400 rejection: %+v", saved)
+	}
+
+	// Verify only HTTP 400 maps to rejected, while other non-401/403 4xx
+	// responses (e.g. proxy/CDN/routing errors 404/405/410/413/422) stay offline.
+	member := membership{
+		Server:     server.URL,
+		redemption: redemption{Permit: family.permit, Upload: family.upload},
+	}
+	family.usageStatus = http.StatusBadRequest
+	if err := member.post(t.Context(), "/v1/usage", member.Upload, &snapshot{Basis: basis, At: now.UnixMilli()}, nil); !errors.Is(err, rejected) {
+		t.Fatalf("HTTP 400 mapped to %v, want rejected", err)
+	}
+	for _, code := range []int{
+		http.StatusNotFound,
+		http.StatusMethodNotAllowed,
+		http.StatusGone,
+		http.StatusRequestEntityTooLarge,
+		http.StatusUnprocessableEntity,
+	} {
+		family.usageStatus = code
+		err := member.post(t.Context(), "/v1/usage", member.Upload, &snapshot{Basis: basis, At: now.UnixMilli()}, nil)
+		if !errors.Is(err, offline) {
+			t.Fatalf("HTTP %d mapped to %v, want offline", code, err)
+		}
+	}
+}
+
+func TestUsagePoisonPendingClearedOn400AndFreshSnapshotSent(t *testing.T) {
+	now := time.Now()
+	family, _, dirs := setupSyncFixture(t, now)
+
+	// Pre-populate state.dat with a poison pending snapshot that passes the 24h
+	// local validity check but fails server-side validation (HTTP 400).
+	poison := &snapshot{
+		Basis: basis,
+		At:    now.Add(-2 * time.Minute).UnixMilli(),
+		Windows: []window{
+			{Pool: "invalid-pool-name", Codes: []string{family.permit.Code}},
+		},
+	}
+	initial := stateData{
+		Version:   version,
+		Interval:  300,
+		Retry:     30000,
+		LastState: "offline",
+		Pending:   poison,
+	}
+	if err := dirs.save(stateFile, initial); err != nil {
+		t.Fatalf("save poison state.dat: %v", err)
+	}
+
+	st := dirs.syncRun(true)
+	if st.State != "sent" || st.Pending || st.Retry != 0 {
+		t.Fatalf("expected poison pending cleared and fresh snapshot sent, got %+v", st)
+	}
+	if family.usageRequests != 2 || len(family.uploads) != 1 {
+		t.Fatalf("expected 2 /v1/usage attempts (poison 400 + fresh 204) and 1 accepted upload, got requests=%d uploads=%d", family.usageRequests, len(family.uploads))
+	}
+	var saved stateData
+	if err := dirs.load(stateFile, &saved); err != nil {
+		t.Fatalf("load state.dat: %v", err)
+	}
+	if saved.Pending != nil || saved.Retry != 0 || saved.LastState != "sent" {
+		t.Fatalf("expected clean persisted state after recovery, got %+v", saved)
+	}
+}
+
+func TestUsagePoisonPendingClearedEvenWhenFreshSnapshotAlsoRejected(t *testing.T) {
+	now := time.Now()
+	family, _, dirs := setupSyncFixture(t, now)
+
+	poison := &snapshot{
+		Basis: basis,
+		At:    now.Add(-2 * time.Minute).UnixMilli(),
+		Windows: []window{
+			{Pool: "invalid-pool-name", Codes: []string{family.permit.Code}},
+		},
+	}
+	if err := dirs.save(stateFile, stateData{
+		Version:   version,
+		Interval:  300,
+		Retry:     30000,
+		LastState: "offline",
+		Pending:   poison,
+	}); err != nil {
+		t.Fatalf("save poison state.dat: %v", err)
+	}
+
+	// Simulate persistent 400 (e.g. local clock still skewed >5m).
+	family.usageStatus = http.StatusBadRequest
+	st := dirs.syncRun(true)
+	if st.State != "rejected" || st.Pending || st.Retry != 0 {
+		t.Fatalf("expected rejected with cleared pending and reset retry, got %+v", st)
+	}
+	if family.usageRequests != 2 || len(family.uploads) != 0 {
+		t.Fatalf("expected exactly 2 /v1/usage attempts without looping, got requests=%d uploads=%d", family.usageRequests, len(family.uploads))
+	}
+	var saved stateData
+	if err := dirs.load(stateFile, &saved); err != nil {
+		t.Fatalf("load state.dat: %v", err)
+	}
+	if saved.Pending != nil || saved.Retry != 0 || saved.LastState != "rejected" {
+		t.Fatalf("expected cleared pending in state.dat, got %+v", saved)
+	}
+
+	// Once clock recovers, next sync succeeds immediately.
+	family.usageStatus = 0
+	st = dirs.syncRun(true)
+	if st.State != "sent" || st.Pending || len(family.uploads) != 1 {
+		t.Fatalf("expected immediate recovery once 400 clears, got %+v uploads=%d", st, len(family.uploads))
+	}
+}
+
+func TestUsageTransientErrorsKeepOfflineQueueAndBackoff(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		drop   bool
+	}{
+		{name: "http_500", status: http.StatusInternalServerError},
+		{name: "http_429", status: http.StatusTooManyRequests},
+		{name: "http_408", status: http.StatusRequestTimeout},
+		{name: "http_404", status: http.StatusNotFound},
+		{name: "http_405", status: http.StatusMethodNotAllowed},
+		{name: "network_disconnect", drop: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			family, _, dirs := setupSyncFixture(t, now)
+			family.mu.Lock()
+			family.usageStatus = tc.status
+			family.dropUsage = tc.drop
+			family.mu.Unlock()
+
+			st := dirs.syncRun(true)
+			if st.State != "offline" || !st.Pending || st.Retry != 15000 {
+				t.Fatalf("first transient failure did not queue offline with 15s backoff: %+v", st)
+			}
+			st = dirs.syncRun(true)
+			if st.State != "offline" || !st.Pending || st.Retry != 30000 {
+				t.Fatalf("second transient failure did not double backoff to 30s: %+v", st)
+			}
+			var saved stateData
+			if err := dirs.load(stateFile, &saved); err != nil || saved.Pending == nil {
+				t.Fatalf("expected pending snapshot persisted during transient failure, err=%v saved=%+v", err, saved)
+			}
+
+			family.mu.Lock()
+			family.usageStatus = 0
+			family.dropUsage = false
+			family.mu.Unlock()
+			st = dirs.syncRun(true)
+			if st.State != "sent" || st.Pending || st.Retry != 0 || len(family.uploads) != 1 {
+				t.Fatalf("pending snapshot did not flush after recovery: %+v uploads=%d", st, len(family.uploads))
+			}
+		})
+	}
+}
+
+func TestPolicyHelloRejectedFallback(t *testing.T) {
+	now := time.Now()
+	permit := testPermit(now)
+	upload := strings.Repeat("b", 64)
+
+	runCase := func(t *testing.T, acceptRejected bool, wantStates []string) {
+		t.Helper()
+		var mu sync.Mutex
+		var states []string
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			if req.URL.Path != "/v1/policy" || req.Method != http.MethodPost {
+				rw.WriteHeader(http.StatusNotFound)
+				return
+			}
+			body, _ := io.ReadAll(io.LimitReader(req.Body, 8192))
+			var hello clientHello
+			if !strict(body, &hello) {
+				rw.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			states = append(states, hello.State)
+			mu.Unlock()
+			if hello.State == rejected.Error() && !acceptRejected {
+				rw.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if hello.State != "" && hello.State != rejected.Error() {
+				rw.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			rw.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(rw).Encode(clientPolicy{IntervalSeconds: 300, UploadAllowed: true})
+		}))
+		defer server.Close()
+
+		member := membership{
+			Server:     server.URL,
+			redemption: redemption{Permit: permit, Upload: upload},
+		}
+		plan, err := member.policy(t.Context(), clientKind, version, rejected.Error())
+		if err != nil || plan.IntervalSeconds != 300 || !plan.UploadAllowed {
+			t.Fatalf("policy negotiation failed: err=%v plan=%+v", err, plan)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(states) != len(wantStates) {
+			t.Fatalf("policy states = %v, want %v", states, wantStates)
+		}
+		for i := range wantStates {
+			if states[i] != wantStates[i] {
+				t.Fatalf("policy states[%d] = %q, want %q (all=%v)", i, states[i], wantStates[i], states)
+			}
+		}
+	}
+
+	t.Run("legacy_server_falls_back_to_empty_state", func(t *testing.T) {
+		runCase(t, false, []string{"rejected", ""})
+	})
+	t.Run("upgraded_server_accepts_rejected_directly", func(t *testing.T) {
+		runCase(t, true, []string{"rejected"})
+	})
 }
