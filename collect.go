@@ -505,16 +505,19 @@ func (book *bookFile) update(report snapshot) {
 			list = rememberWindow(list, bookWindow{Start: line.Reset - week, End: line.Reset, amount: line.amount})
 		}
 		for _, prior := range line.Previous {
+			list = slices.DeleteFunc(list, func(saved bookWindow) bool {
+				return saved.Start == prior.Start && saved.End > prior.End
+			})
 			list = rememberWindow(list, bookWindow{Start: prior.Start, End: prior.End, amount: prior.amount})
 		}
 		slices.SortFunc(list, func(left, right bookWindow) int {
-			if left.End == right.End {
-				return 0
+			if left.End != right.End {
+				if left.End > right.End {
+					return -1
+				}
+				return 1
 			}
-			if left.End > right.End {
-				return -1
-			}
-			return 1
+			return cmp.Compare(right.Start, left.Start)
 		})
 		if len(list) > 6 {
 			list = list[:6]
@@ -561,11 +564,16 @@ func (dirs paths) collect(member membership, login string, pools []reading, call
 			if len(line.Previous) >= 4 {
 				break
 			}
-			if prior.End > current || prior.Start < member.Permit.usageFrom() || prior.Start >= prior.End || prior.End-prior.Start > week {
+			clippedEnd := min(prior.End, current)
+			if prior.Start <= 0 || prior.Start < member.Permit.usageFrom() || prior.Start >= clippedEnd || clippedEnd-prior.Start > week {
 				continue
 			}
-			line.Previous = append(line.Previous, closed{Start: prior.Start, End: prior.End, amount: amount{}})
-			cached = append(cached, prior.amount)
+			savedAmount := prior.amount
+			if clippedEnd < prior.End {
+				savedAmount = amount{}
+			}
+			line.Previous = append(line.Previous, closed{Start: prior.Start, End: clippedEnd, amount: amount{}})
+			cached = append(cached, savedAmount)
 			current = prior.Start
 		}
 		for _, row := range calls {
