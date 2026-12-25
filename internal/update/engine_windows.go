@@ -30,6 +30,14 @@ func (release Release) binary() string {
 	return release.Client + "-" + release.Version + "-" + release.SHA256[:16] + ReleaseExtForPlatform(release.effectivePlatform())
 }
 
+func (release Release) descriptor() string {
+	return release.Client + "-" + release.Version + "-" + release.SHA256[:16] + ".json"
+}
+
+func hideBundleWindow(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+}
+
 func (engine Engine) startFile() string {
 	return engine.Client + ".json"
 }
@@ -60,6 +68,9 @@ func (engine Engine) Install(ctx context.Context, release Release, data []byte) 
 	}
 	descriptor, err := json.Marshal(release)
 	if err != nil {
+		return err
+	}
+	if err := writeBeside(folder, release.descriptor(), descriptor); err != nil {
 		return err
 	}
 	return writeBeside(folder, engine.startFile(), descriptor)

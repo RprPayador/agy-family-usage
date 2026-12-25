@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-usage",
   "displayName": "AGY Family Usage",
-  "version": "0.4.16",
+  "version": "0.4.19",
   "description": "Automatically reports authorized AGY weekly usage with Ed25519 manifest integrity verification and silently follows the family administrator's sync and update policy.",
   "author": {
     "name": "RprPayador"

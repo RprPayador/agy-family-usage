@@ -515,3 +515,183 @@ func TestViewOnlyReadOnlyPersonalScan(test *testing.T) {
 		test.Fatalf("revoked view-only membership leaked personal data: %+v", revoked)
 	}
 }
+
+func TestScanPersonalReadOnlyEarlyReset(test *testing.T) {
+	now := time.Now().Truncate(5 * time.Minute)
+	dirs := testPaths(test)
+	stubIdentity(test, account)
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	test.Cleanup(server.Close)
+	if _, err := dirs.join(server.URL+"#"+family.secret+family.permit.Code, scope{}); err != nil {
+		test.Fatal(err)
+	}
+	var member membership
+	if err := dirs.load(authorizationFile, &member); err != nil {
+		test.Fatal(err)
+	}
+
+	reset := now.Add(53 * time.Hour).Truncate(time.Second)
+	earlyStart := now.Add(-4 * time.Hour).Truncate(5 * time.Minute)
+	if earlyStart.UnixMilli() <= reset.UnixMilli()-week {
+		test.Fatal("test fixture requires earlyStart > reset - week")
+	}
+
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(test, cli, account, "resp-pre-early", "resp-post-neon", "resp-post-helium")
+	// Pre-early-reset call: MUST be excluded even though it is within reset - week.
+	writeStep(test, cli, "conv-pre", "resp-pre-early", "gemini-4-neon-d", earlyStart.Add(-30*time.Minute), tokens{Input: 999999, Output: 88888, Read: 777777})
+	// Post-early-reset calls: MUST be included.
+	writeStep(test, cli, "conv-post", "resp-post-neon", "gemini-4-neon-d", earlyStart.Add(15*time.Minute), tokens{Input: 1000, Output: 200, Read: 5000})
+	writeStep(test, cli, "conv-post", "resp-post-helium", "gemini-4-helium", earlyStart.Add(30*time.Minute), tokens{Input: 400, Output: 50, Read: 1000})
+
+	// Seed a stale personal-view.dat from the pre-reset window (Start = reset - week)
+	// to verify early-reset invalidates old cache immediately.
+	staleCache := personalCache{
+		Binding: member.localBinding(account),
+		At:      now.Add(-30 * time.Second).UnixMilli(),
+		Samples: []personalSample{{
+			personalWindow: personalWindow{
+				Pool:  "Gemini",
+				Start: reset.UnixMilli() - week,
+				Reset: reset.UnixMilli(),
+				Buckets: []personalBucket{{
+					At: earlyStart.Add(-30 * time.Minute).UnixMilli(), Model: "gemini-4-neon",
+					Input: 999999, Output: 88888, Cache: 777777, Requests: 1, USD: 99.9,
+				}},
+			},
+		}},
+	}
+	if err := dirs.save(personalViewFile, staleCache); err != nil {
+		test.Fatal(err)
+	}
+
+	used := 4.92
+	report := &familyReport{
+		Group:         "Ultra-EarlyReset",
+		Now:           now.UnixMilli(),
+		UploadAllowed: true,
+		Pools: []memberPool{{
+			Name:  "Gemini",
+			Start: earlyStart.UnixMilli(),
+			Reset: reset.UnixMilli(),
+			Read:  now.Add(-time.Minute).UnixMilli(),
+			Used:  &used,
+		}},
+		Members: []memberRow{{Name: "Owner", You: true}},
+	}
+	localPools := []localQuotaReading{{
+		Pool:   "Gemini",
+		Read:   now.UnixMilli(),
+		Reset:  reset.UnixMilli(),
+		Used:   used,
+		Models: []string{"gemini-4-neon", "gemini-4-helium"},
+	}}
+
+	// Verify overlayLocalQuota preserves server early-reset pool.Start.
+	overlayLocalQuota(report, localPools, member, now.UnixMilli(), now.UnixMilli())
+	if report.Pools[0].Start != earlyStart.UnixMilli() {
+		test.Fatalf("overlayLocalQuota clobbered early-reset Start: got %d want %d", report.Pools[0].Start, earlyStart.UnixMilli())
+	}
+
+	got := dirs.scanPersonalReadOnly(test.Context(), member, account, report, localPools, now.UnixMilli())
+	if len(got) != 1 {
+		test.Fatalf("expected 1 personal window for early-reset Gemini pool, got %+v", got)
+	}
+	win := got[0]
+	if win.Pool != "Gemini" || win.Start != earlyStart.UnixMilli() || win.Reset != reset.UnixMilli() {
+		test.Fatalf("unexpected early-reset window bounds: %+v", win)
+	}
+	if len(win.Buckets) != 2 {
+		test.Fatalf("expected exactly 2 post-reset buckets (excluding pre-reset call), got %+v", win.Buckets)
+	}
+	var totalIn, totalOut, totalCache int64
+	for _, b := range win.Buckets {
+		if b.At < earlyStart.UnixMilli() {
+			test.Fatalf("pre-reset bucket leaked into early-reset scan: %+v", b)
+		}
+		totalIn += b.Input
+		totalOut += b.Output
+		totalCache += b.Cache
+	}
+	if totalIn != 1400 || totalOut != 250 || totalCache != 6000 {
+		test.Fatalf("unexpected post-reset token totals: in=%d out=%d cache=%d", totalIn, totalOut, totalCache)
+	}
+
+	// Invalid Start bounds MUST be rejected cleanly.
+	for name, badStart := range map[string]int64{
+		"before_week": reset.UnixMilli() - week - 1,
+		"future_now":  now.UnixMilli() + 1000,
+		"at_reset":    reset.UnixMilli(),
+	} {
+		test.Run("invalid_"+name, func(test *testing.T) {
+			badReport := *report
+			badReport.Pools = []memberPool{{
+				Name: "Gemini", Start: badStart, Reset: reset.UnixMilli(),
+				Read: now.UnixMilli(), Used: &used,
+			}}
+			if res := dirs.scanPersonalReadOnly(test.Context(), member, account, &badReport, localPools, now.UnixMilli()); len(res) != 0 {
+				test.Fatalf("invalid pool.Start (%s) was not rejected: %+v", name, res)
+			}
+		})
+	}
+}
+
+func TestPersonalEarlyResetSlicesBuckets(test *testing.T) {
+	now := time.Now()
+	base := now.Truncate(5 * time.Minute)
+	dirs := testPaths(test)
+	stubIdentity(test, account)
+	family := newFakeFamily(now)
+	family.permit.HistoryFrom = base.Add(-6 * time.Hour).UnixMilli()
+	server := httptest.NewServer(family)
+	test.Cleanup(server.Close)
+	if _, err := dirs.join(server.URL+"#"+family.secret+family.permit.Code, scope{CLI: true}); err != nil {
+		test.Fatal(err)
+	}
+	var member membership
+	if err := dirs.load(authorizationFile, &member); err != nil {
+		test.Fatal(err)
+	}
+	cacheQuota(test, dirs, now)
+
+	earlyStart := base.Add(-20 * time.Minute)
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(test, cli, account, "resp-before-slice", "resp-after-slice")
+	writeStep(test, cli, "conv-slice", "resp-before-slice", "gemini-4-neon-d", earlyStart.Add(-15*time.Minute), tokens{Input: 5000, Output: 500, Read: 10000})
+	writeStep(test, cli, "conv-slice", "resp-after-slice", "gemini-4-helium", earlyStart.Add(10*time.Minute), tokens{Input: 300, Output: 40, Read: 600})
+
+	if st := dirs.syncRun(false); st.State != "sent" {
+		test.Fatalf("sync failed: %+v", st)
+	}
+
+	// 1. Non-early-reset baseline (pool.Start == 0): both buckets remain visible.
+	baseReport := dirs.readReport(false).Report
+	baseGot := dirs.personal(member, account, baseReport, time.Now().UnixMilli(), 300)
+	if len(baseGot) != 1 || len(baseGot[0].Buckets) != 2 {
+		test.Fatalf("baseline personal expected 2 buckets, got %+v", baseGot)
+	}
+
+	// 2. Early-reset window (pool.Start == earlyStart): slices personal.dat to only >= earlyStart.
+	earlyReport := dirs.readReport(false).Report
+	earlyReport.Pools[0].Start = earlyStart.UnixMilli()
+	earlyGot := dirs.personal(member, account, earlyReport, time.Now().UnixMilli(), 300)
+	if len(earlyGot) != 1 {
+		test.Fatalf("expected 1 sliced personal window, got %+v", earlyGot)
+	}
+	if earlyGot[0].Start != earlyStart.UnixMilli() || len(earlyGot[0].Buckets) != 1 {
+		test.Fatalf("expected Start=%d with 1 post-reset bucket, got %+v", earlyStart.UnixMilli(), earlyGot[0])
+	}
+	b := earlyGot[0].Buckets[0]
+	if b.At < earlyStart.UnixMilli() || b.Model != "gemini-4-helium" || b.Input != 300 || b.Output != 40 || b.Cache != 600 {
+		test.Fatalf("sliced bucket mismatch: %+v", b)
+	}
+
+	// 3. Early-reset after all local buckets: returns empty post-reset bucket slice, never leaks pre-reset data.
+	emptyReport := dirs.readReport(false).Report
+	emptyReport.Pools[0].Start = base.UnixMilli()
+	emptyGot := dirs.personal(member, account, emptyReport, time.Now().UnixMilli(), 300)
+	if len(emptyGot) != 1 || emptyGot[0].Start != emptyReport.Pools[0].Start || len(emptyGot[0].Buckets) != 0 {
+		test.Fatalf("expected empty post-reset bucket slice without leakage, got %+v", emptyGot)
+	}
+}

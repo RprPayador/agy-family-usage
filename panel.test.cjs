@@ -773,7 +773,7 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
       ]
     };
     const {find, capture} = await openPanel(context, engine, {
-      local: { ...local, state: "view-only", scope: {}, version: "0.4.16" },
+      local: { ...local, state: "view-only", scope: {}, version: "0.4.18" },
       report: unpricedReport,
       personal: []
     });
@@ -791,5 +791,127 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.match(modelsText, /未定价 ×3/);
     assert.doesNotMatch(await find("main").innerText(), /\$0\.00|NaN/);
     await capture("unpriced-models", 420, "light");
+  });
+
+  test(`${engine} handles early-reset pool start, excludes $0 members from stacked chart, and aligns personal view`, async context => {
+    const earlyStart = now - 4 * hour - 30 * minute;
+    const earlyReset = now + 53 * hour;
+    const obs = [
+      { at: earlyStart + 15 * minute, used: 0.4, usd: 8.0 },
+      { at: earlyStart + 2 * hour, used: 2.5, usd: 28.5 },
+      { at: now - 5 * minute, used: 4.92, usd: 56.56 }
+    ];
+    const earlyReport = {
+      group: "Ultra-EarlyReset",
+      now,
+      uploadAllowed: true,
+      pools: [{
+        name: "Gemini",
+        start: earlyStart,
+        reset: earlyReset,
+        read: now - 2 * minute,
+        used: 4.92,
+        capacityX: 20,
+        estimate: 1150.0,
+        quotaSource: "agy-cli",
+        observations: obs
+      }],
+      members: [
+        {
+          name: "095", you: true,
+          usage: [{
+            pool: "Gemini", at: now - 2 * minute, input: 14.0, output: 19.19, cache: 6.0,
+            inputTokens: 6_600_000, outputTokens: 680_000, cacheTokens: 110_000_000, totalTokens: 117_280_000,
+            windowPct: 1.77, sharePct: 69.29, timelineSource: "buckets",
+            timeline: [
+              { at: earlyStart, usd: 0, deltaUsd: 0, totalTokens: 0, windowPct: 0 },
+              { at: earlyStart + 2 * hour, usd: 20.0, deltaUsd: 20.0, totalTokens: 60_000_000, windowPct: 0.9 },
+              { at: now - 5 * minute, usd: 39.19, deltaUsd: 19.19, totalTokens: 117_280_000, windowPct: 1.77 }
+            ],
+            models: [
+              { model: "gemini-4-neon", input: 10.0, output: 15.19, cache: 5.0, inputTokens: 5_000_000, outputTokens: 500_000, cacheTokens: 90_000_000, unpriced: 0 },
+              { model: "gemini-4-helium", input: 4.0, output: 4.0, cache: 1.0, inputTokens: 1_600_000, outputTokens: 180_000, cacheTokens: 20_000_000, unpriced: 0 }
+            ],
+            unpriced: 0, incomplete: false
+          }]
+        },
+        {
+          name: "阿澄",
+          usage: [{
+            pool: "Gemini", at: now - 2 * minute, input: 6.0, output: 9.37, cache: 2.0,
+            totalTokens: 38_000_000, windowPct: 0.78, sharePct: 30.71, timelineSource: "buckets",
+            timeline: [
+              { at: earlyStart, usd: 0, deltaUsd: 0, totalTokens: 0, windowPct: 0 },
+              { at: earlyStart + 2 * hour, usd: 8.5, deltaUsd: 8.5, totalTokens: 18_000_000, windowPct: 0.38 },
+              { at: now - 5 * minute, usd: 17.37, deltaUsd: 8.87, totalTokens: 38_000_000, windowPct: 0.78 }
+            ],
+            unpriced: 0, incomplete: false
+          }]
+        },
+        {
+          name: "子墨",
+          usage: [{
+            pool: "Gemini", at: now - 2 * minute, input: 0, output: 0, cache: 0,
+            windowPct: 0, sharePct: 0,
+            timeline: [
+              { at: earlyStart + 10 * minute, usd: 164.2, totalTokens: 118_000_000, windowPct: 7.4 },
+              { at: now - 5 * minute, usd: 164.2, totalTokens: 118_000_000, windowPct: 7.4 }
+            ],
+            unpriced: 0, incomplete: false
+          }]
+        },
+        { name: "予安", viewOnly: true, usage: [] }
+      ],
+      limits: { Gemini: { reset: earlyReset, capacityX: 20, estimate: 1150.0 } }
+    };
+    const earlyPersonal = [{
+      pool: "Gemini",
+      start: earlyStart,
+      reset: earlyReset,
+      partial: false,
+      buckets: [
+        bucket(earlyStart - 30 * minute, "gemini-4-neon", 99999, 9999, 99999, 9),
+        bucket(earlyStart + 30 * minute, "gemini-4-neon", 100, 200, 300, 3),
+        bucket(now - 20 * minute, "gemini-4-helium", 40, 50, 60, 2)
+      ]
+    }];
+
+    const {find, button, refresh, capture} = await openPanel(context, engine, {
+      local: { ...local, state: "view-only", scope: {}, version: "0.4.19" },
+      report: earlyReport,
+      personal: earlyPersonal
+    });
+    const poolsText = await find("#pools").innerText();
+    assert.match(poolsText, /12\/19 12:08 → 12\/21 21:38/);
+    assert.match(poolsText, /\$56\.56/);
+
+    // Stacked trend must include only the 2 active members (excluding $0 member with stale pre-reset timeline).
+    const trendText = await find("#familyTrend").innerText();
+    assert.match(trendText, /2 人堆叠/);
+    assert.match(trendText, /全组 \$56\.56/);
+    assert.doesNotMatch(trendText, /子墨|164\.20|220\.76/);
+
+    // Only the 2 spending members render a mini timeline; $0 member must not render stale $164.20 curve.
+    assert.equal(await find("#members .mem-tl").count(), 2);
+    assert.match(await find("#members .mem-tl .chart-x-axis").first().innerText(), /12\/19 12:08/);
+
+    // Personal view uses local 5-minute buckets starting at earlyStart and excludes pre-earlyStart bucket.
+    assert.ok(await find("#fromReport").isHidden());
+    assert.match(await find("#range").innerText(), /12\/19 12:08 – 12\/19 16:38/);
+    assert.deepEqual(await find("#totals strong").allInnerTexts(), ["750", "140", "250", "360", "5"]);
+    await button("1 小时").click();
+    assert.deepEqual(await find("#totals strong").allInnerTexts(), ["150", "40", "50", "60", "2"]);
+    await button("本周期").click();
+    await capture("early-reset-sidebar", 360, "light");
+    await capture("early-reset-wide", 1080, "light");
+
+    // Empty post-reset personal buckets show early-reset range without falling back to pre-reset data.
+    await refresh({
+      local: { ...local, version: "0.4.19" },
+      report: earlyReport,
+      personal: [{ pool: "Gemini", start: earlyStart, reset: earlyReset, partial: false, buckets: [] }]
+    });
+    assert.match(await find("#range").innerText(), /12\/19 12:08 – 12\/19 16:38/);
+    assert.match(await find("#personal").innerText(), /本周期暂无可核验的个人用量明细/);
   });
 }

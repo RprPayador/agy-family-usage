@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-INSTALLER_VERSION="0.4.16"
-DEFAULT_VERSION="0.4.16"
+INSTALLER_VERSION="0.4.19"
+DEFAULT_VERSION="0.4.19"
 GITHUB_RELEASE_BASE="https://github.com/RprPayador/agy-family-usage/releases/download"
 
 INVITE="${AGY_USAGE_INVITE:-}"
@@ -106,7 +106,7 @@ if [[ "$SOURCE" != "auto" && "$SOURCE" != "github" && "$SOURCE" != "mirror" ]]; 
   exit 2
 fi
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "[参数错误] 无效的版本号格式: $VERSION（应为如 0.4.16）" >&2
+  echo "[参数错误] 无效的版本号格式: $VERSION（应为如 0.4.19）" >&2
   exit 2
 fi
 MIRROR="${MIRROR%/}"
