@@ -64,34 +64,119 @@ func protect(data []byte, encrypt bool) ([]byte, error) {
 	return bytes.Clone(unsafe.Slice(output.Data, output.Size)), nil
 }
 
+func platformSeal(data []byte, encrypt bool) ([]byte, error) {
+	return protect(data, encrypt)
+}
+
+// platformDataDirACL restricts dirs.data with a protected DACL granting full
+// access only to the current Windows user SID.
+func platformDataDirACL(dir string) error {
+	token, err := windows.OpenCurrentProcessToken()
+	if err != nil {
+		return err
+	}
+	defer token.Close()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return err
+	}
+	entries := []windows.EXPLICIT_ACCESS{
+		{
+			AccessPermissions: windows.GENERIC_ALL,
+			AccessMode:        windows.SET_ACCESS,
+			Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_USER,
+				TrusteeValue: windows.TrusteeValueFromSID(user.User.Sid),
+			},
+		},
+	}
+	dacl, err := windows.ACLFromEntries(entries, nil)
+	if err != nil {
+		return err
+	}
+	return windows.SetNamedSecurityInfo(
+		dir,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	)
+}
+
+func ensureDataDir(dir string) error {
+	if os.MkdirAll(dir, 0700) != nil {
+		return invalidStorage
+	}
+	if dataDirACL != nil {
+		if dataDirACL(dir) != nil {
+			return invalidStorage
+		}
+	}
+	return nil
+}
+
 func (dirs paths) save(name string, value any) error {
-	if os.MkdirAll(dirs.data, 0700) != nil {
+	if ensureDataDir(dirs.data) != nil {
 		return invalidStorage
 	}
 	data, err := json.Marshal(value)
 	if err != nil {
 		return invalidStorage
 	}
-	sealed, err := protect(data, true)
+	sealed, err := storageSealer(data, true)
 	if err != nil {
-		return err
+		return invalidStorage
 	}
 	return writeAtomic(filepath.Join(dirs.data, name), sealed)
 }
 
 func (dirs paths) load(name string, value any) error {
-	sealed, err := readFile(filepath.Join(dirs.data, name), 16<<20)
+	sealed, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return os.ErrNotExist
 	}
 	if err != nil {
 		return invalidStorage
 	}
-	plain, err := protect(sealed, false)
+	plain, err := storageSealer(sealed, false)
 	if err != nil || !strict(plain, value) {
 		return invalidStorage
 	}
 	return nil
+}
+
+// loadMigrating loads a protected JSON ledger file via storageSealer. When
+// unsealing fails (for example, an existing Windows user upgrading from an
+// earlier release that wrote plaintext JSON), it falls back to decoding a
+// well-formed legacy JSON object and returns migrated=true so the caller can
+// validate domain invariants and atomically re-encrypt the file via dirs.save().
+// Files that are neither valid sealed ciphertext nor valid legacy JSON fail closed.
+func (dirs paths) loadMigrating(name string, value any) (migrated bool, err error) {
+	sealed, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, os.ErrNotExist
+	}
+	if err != nil {
+		return false, invalidStorage
+	}
+	if plain, unsealErr := storageSealer(sealed, false); unsealErr == nil {
+		if !strict(plain, value) {
+			return false, invalidStorage
+		}
+		return false, nil
+	}
+	if !decodeLegacyJSON(sealed, value) {
+		return false, invalidStorage
+	}
+	return true, nil
+}
+
+func (dirs paths) unseal(_ string, raw []byte) ([]byte, error) {
+	return storageSealer(raw, false)
 }
 
 // lock takes an exclusive per-user lock so only one sync runs at a time.
@@ -104,7 +189,7 @@ func closeLock(handle lockHandle) {
 }
 
 func (dirs paths) lockNamed(file string) (lockHandle, error) {
-	if os.MkdirAll(dirs.data, 0700) != nil {
+	if ensureDataDir(dirs.data) != nil {
 		return 0, invalidStorage
 	}
 	name, err := windows.UTF16PtrFromString(filepath.Join(dirs.data, file))

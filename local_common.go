@@ -25,6 +25,24 @@ func (dirs paths) trustedDataDir() string {
 	return ""
 }
 
+// storageSealer and dataDirACL are platform-backed hooks (DPAPI + Windows DACL
+// on Windows; AEAD envelope + owner-only mode on Unix) that tests can replace
+// to verify encryption, tamper fail-closed behavior, and directory ACL enforcement.
+var (
+	storageSealer = platformSeal
+	dataDirACL    = platformDataDirACL
+)
+
+const maxProtectedFileBytes = 32 << 20
+
+func decodeLegacyJSON(data []byte, target any) bool {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return false
+	}
+	return decodeResponse(trimmed, target)
+}
+
 func readFile(path string, limit int64) ([]byte, error) {
 	info, err := os.Lstat(path)
 	if err != nil {

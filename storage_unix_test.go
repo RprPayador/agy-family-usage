@@ -438,3 +438,54 @@ func TestStorageDataDirHardeningAndEnvValidation(t *testing.T) {
 		t.Fatalf("expected existing default data dir converged to 0700, got %o", info.Mode().Perm())
 	}
 }
+
+func TestStorageLoadMigratingUnixAEADAndCrossFileSwap(t *testing.T) {
+	store := newMemoryKeyStore()
+	defer setUnixKeyStore(store)()
+
+	dirs := paths{data: filepath.Join(t.TempDir(), "ledgers")}
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed legacy plaintext JSON ledgers (with an extra legacy field to verify forward-compat decodeLegacyJSON).
+	if err := os.WriteFile(filepath.Join(dirs.data, anchorFile), []byte(`{"login":"bind-a","legacy_extra":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirs.data, historyFile), []byte(`{"binding":"bind-h","pools":{}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Legacy plaintext loads with migrated=true and re-encrypts to AEAD envelope.
+	var anchor anchorBook
+	migrated, err := dirs.loadMigrating(anchorFile, &anchor)
+	if err != nil || !migrated || anchor.Login != "bind-a" {
+		t.Fatalf("loadMigrating(anchors.json) = (%v, %v, %+v), want (true, nil, bind-a)", migrated, err, anchor)
+	}
+	if err := dirs.save(anchorFile, anchor); err != nil {
+		t.Fatalf("save(anchors.json) failed: %v", err)
+	}
+	rawAnchor, err := os.ReadFile(filepath.Join(dirs.data, anchorFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasEnvelopeMagic(rawAnchor) {
+		t.Fatalf("migrated anchors.json missing AEAD envelope magic")
+	}
+
+	// 2. Subsequent loadMigrating on AEAD envelope returns migrated=false.
+	var reloadedAnchor anchorBook
+	migrated, err = dirs.loadMigrating(anchorFile, &reloadedAnchor)
+	if err != nil || migrated || reloadedAnchor.Login != "bind-a" {
+		t.Fatalf("reloaded loadMigrating(anchors.json) = (%v, %v, %+v), want (false, nil, bind-a)", migrated, err, reloadedAnchor)
+	}
+
+	// 3. Cross-file swap (anchors.json ciphertext placed into history.json) fails closed due to AAD filename binding.
+	if err := os.WriteFile(filepath.Join(dirs.data, historyFile), rawAnchor, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var swapped bookFile
+	if migrated, err := dirs.loadMigrating(historyFile, &swapped); !errors.Is(err, invalidStorage) || migrated {
+		t.Fatalf("cross-file swap loadMigrating(history.json) = (%v, %v), want (false, invalidStorage)", migrated, err)
+	}
+}

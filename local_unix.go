@@ -219,7 +219,11 @@ func ensureDataDir(dir string) error {
 	if !ok || owner != uint32(currentUIDFunc()) {
 		return invalidStorage
 	}
-	if info.Mode().Perm() != 0700 {
+	if dataDirACL != nil {
+		if dataDirACL(cleaned) != nil {
+			return invalidStorage
+		}
+	} else if info.Mode().Perm() != 0700 {
 		if os.Chmod(cleaned, 0700) != nil {
 			return invalidStorage
 		}
@@ -289,10 +293,24 @@ func layout() (paths, error) {
 	return paths{home: home, roaming: roaming, local: local, data: data, defaultData: defaultData, cache: cache, config: config}, nil
 }
 
-// save encrypts state files using a versioned AES-256-GCM envelope backed by
-// the platform keystore (macOS Keychain or Linux Secret Service / machine-bound
-// fallback) and writes them atomically with 0600 permissions inside a validated
-// 0700 directory.
+// platformSeal is the default fallback for the cross-platform storageSealer
+// hook; on Unix, dirs.save/load/loadMigrating use per-dataDir AEAD envelopes
+// bound to the filename via AAD instead of a stateless byte sealer.
+func platformSeal(data []byte, encrypt bool) ([]byte, error) {
+	if len(data) == 0 {
+		return nil, invalidStorage
+	}
+	return data, nil
+}
+
+func platformDataDirACL(dir string) error {
+	return os.Chmod(dir, 0700)
+}
+
+// save encrypts state and ledger files using a versioned AES-256-GCM envelope
+// backed by the platform keystore (macOS Keychain or Linux Secret Service /
+// machine-bound fallback) and writes them atomically with 0600 permissions
+// inside a validated 0700 directory.
 func (dirs paths) save(name string, value any) error {
 	if err := ensureDataDir(dirs.data); err != nil {
 		return err
@@ -337,7 +355,7 @@ func (dirs paths) migrateLegacyFile(name string, value any) error {
 	}
 	defer unlock()
 
-	current, readErr := readFile(filepath.Join(dirs.data, name), 16<<20)
+	current, readErr := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
 	if errors.Is(readErr, os.ErrNotExist) {
 		return nil
 	}
@@ -362,7 +380,7 @@ func (dirs paths) load(name string, value any) error {
 	if err := validateExistingDataDir(dirs.data); err != nil {
 		return err
 	}
-	raw, err := readFile(filepath.Join(dirs.data, name), 16<<20)
+	raw, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return os.ErrNotExist
 	}
@@ -393,6 +411,60 @@ func (dirs paths) load(name string, value any) error {
 		return invalidStorage
 	}
 	return dirs.migrateLegacyFile(name, value)
+}
+
+// loadMigrating loads a protected JSON ledger file using Unix AEAD envelopes.
+// When the file does not have an AEAD envelope header (for example, an existing
+// user upgrading from an earlier release that wrote plaintext JSON ledgers), it
+// falls back to decoding a well-formed legacy JSON object and returns
+// migrated=true so the caller can validate domain invariants and atomically
+// re-encrypt the file via dirs.save(). Tampered envelopes and corrupted files
+// fail closed.
+func (dirs paths) loadMigrating(name string, value any) (migrated bool, err error) {
+	if err := validateExistingDataDir(dirs.data); err != nil {
+		return false, err
+	}
+	raw, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, os.ErrNotExist
+	}
+	if err != nil {
+		return false, invalidStorage
+	}
+	if hasEnvelopeMagic(raw) {
+		key, err := getMasterKey(dirs.data)
+		if err != nil {
+			return false, err
+		}
+		defer zeroBytes(key)
+
+		plain, err := openEnvelope(key, name, raw)
+		if err != nil {
+			return false, invalidStorage
+		}
+		defer zeroBytes(plain)
+
+		if !strict(plain, value) {
+			return false, invalidStorage
+		}
+		return false, nil
+	}
+	if !decodeLegacyJSON(raw, value) {
+		return false, invalidStorage
+	}
+	return true, nil
+}
+
+func (dirs paths) unseal(name string, raw []byte) ([]byte, error) {
+	if !hasEnvelopeMagic(raw) {
+		return nil, invalidStorage
+	}
+	key, err := getMasterKey(dirs.data)
+	if err != nil {
+		return nil, err
+	}
+	defer zeroBytes(key)
+	return openEnvelope(key, name, raw)
 }
 
 func (dirs paths) clearStorageKey() {

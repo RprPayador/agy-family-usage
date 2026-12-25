@@ -113,7 +113,7 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 	if dirs.login() != login {
 		return reportStatus{State: "identity"}, identityMissing
 	}
-	if os.MkdirAll(dirs.data, 0700) != nil || dirs.save(authorizationFile, member) != nil {
+	if ensureDataDir(dirs.data) != nil || dirs.save(authorizationFile, member) != nil {
 		return reportStatus{State: "storage"}, invalidStorage
 	}
 	// A fresh invitation starts a clean schedule; anchors and verified-calls are
@@ -296,10 +296,10 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	}
 	book := dirs.loadBook(member)
 	usageFrom := time.UnixMilli(member.Permit.usageFrom())
-	calls, skips := dirs.evidence(ctx, member.Scope, login, dirs.loadAnchors(), usageFrom, now)
+	liveCalls, skips, rejectedIDs := dirs.evidenceWithConflicts(ctx, member.Scope, login, dirs.loadAnchors(), usageFrom, now)
+	calls := liveCalls
 	if ctx.Err() == nil {
-		_ = dirs.persistDesktopProofs(login, calls, now)
-		calls = dirs.mergeAndPersistVerifiedCalls(login, calls, usageFrom, now)
+		calls = dirs.mergeVerifiedCallsReadOnly(login, liveCalls, rejectedIDs, usageFrom, now)
 	}
 	st.Skipped = skips
 	saved.Skipped = skips
@@ -317,6 +317,10 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	}
 	if err := verify(); err != nil {
 		return dirs.fail(&saved, st, err, now)
+	}
+	if ctx.Err() == nil {
+		_ = dirs.persistDesktopProofs(login, liveCalls, now)
+		_ = dirs.mergeAndPersistVerifiedCalls(login, liveCalls, rejectedIDs, usageFrom, now)
 	}
 	err = member.post(ctx, "/v1/usage", member.Upload, &report, nil)
 	if err == nil || errors.Is(err, offline) {
@@ -474,8 +478,12 @@ const (
 func (dirs paths) readCachedQuota(member membership, login string, maxAge time.Duration) (quotaCache, bool) {
 	binding := member.localBinding(login)
 	var cached quotaCache
-	if readJSON(filepath.Join(dirs.data, quotaCacheFile), 2<<20, &cached) && cached.Binding == binding && cached.Raw != "" {
+	migrated, err := dirs.loadMigrating(quotaCacheFile, &cached)
+	if err == nil && cached.Binding == binding && cached.Raw != "" {
 		if age := time.Now().UnixMilli() - cached.At; cached.At >= member.Permit.From && age >= 0 && age <= maxAge.Milliseconds() {
+			if migrated {
+				_ = dirs.save(quotaCacheFile, cached)
+			}
 			return cached, true
 		}
 	}
@@ -500,9 +508,7 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 		return quotaCache{}, guardErr
 	}
 	cached := quotaCache{At: time.Now().UnixMilli(), Raw: string(raw), Binding: binding}
-	if os.MkdirAll(dirs.data, 0700) == nil {
-		_ = writeJSON(filepath.Join(dirs.data, quotaCacheFile), cached)
-	}
+	_ = dirs.save(quotaCacheFile, cached)
 	return cached, nil
 }
 

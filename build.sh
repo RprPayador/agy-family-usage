@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUTPUT="${SCRIPT_DIR}/dist"
 UPDATE_PUBLIC_KEY=""
 SIGNING_KEY=""
+ALLOW_UNSIGNED=0
 PLATFORMS=("windows-amd64" "darwin-arm64" "darwin-amd64")
 
 while [[ $# -gt 0 ]]; do
@@ -13,6 +14,7 @@ while [[ $# -gt 0 ]]; do
     --public-key) UPDATE_PUBLIC_KEY="$2"; shift 2 ;;
     --signing-key) SIGNING_KEY="$2"; shift 2 ;;
     --platforms) IFS=',' read -r -a PLATFORMS <<< "$2"; shift 2 ;;
+    --allow-unsigned) ALLOW_UNSIGNED=1; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -22,8 +24,47 @@ OUTPUT="$(cd "$OUTPUT" && pwd)"
 cd "$SCRIPT_DIR"
 
 VER="$(node -e 'const fs=require("fs");console.log(JSON.parse(fs.readFileSync("plugin.json","utf8")).version)')"
+if [[ -z "$SIGNING_KEY" && "$ALLOW_UNSIGNED" != "1" ]]; then
+  echo "Release builds require --signing-key to generate signed manifest.json artifacts (pass --allow-unsigned only for local development builds)." >&2
+  exit 1
+fi
+
 if [[ -n "$SIGNING_KEY" && -z "$UPDATE_PUBLIC_KEY" ]]; then
   UPDATE_PUBLIC_KEY="$(go run ./cmd/agy-release public "$SIGNING_KEY" | tr -d '[:space:]')"
+fi
+
+if [[ -n "$UPDATE_PUBLIC_KEY" ]]; then
+  if [[ ! "$UPDATE_PUBLIC_KEY" =~ ^[a-f0-9]{64}$ ]]; then
+    echo "Invalid Ed25519 public key: ${UPDATE_PUBLIC_KEY}" >&2
+    exit 1
+  fi
+  node - "$SCRIPT_DIR" "$UPDATE_PUBLIC_KEY" <<'JS'
+const fs = require('node:fs');
+const path = require('node:path');
+const [root, expected] = process.argv.slice(2);
+const checks = [
+  ['installer/install.ps1', /\$OfficialPublicKey\s*=\s*'([a-f0-9]{64})'/],
+  ['installer/install.sh', /OFFICIAL_PUBLIC_KEY="([a-f0-9]{64})"/],
+  ['installer/bin/cli.mjs', /OFFICIAL_PUBLIC_KEY\s*=\s*[\r\n\s]*'([a-f0-9]{64})'/],
+];
+for (const [rel, re] of checks) {
+  const full = path.join(root, rel);
+  if (!fs.existsSync(full)) {
+    console.error(`Missing installer file for public key verification: ${rel}`);
+    process.exit(1);
+  }
+  const m = fs.readFileSync(full, 'utf8').match(re);
+  if (!m) {
+    console.error(`Embedded Ed25519 public key not found in ${rel}`);
+    process.exit(1);
+  }
+  if (m[1].toLowerCase() !== expected.toLowerCase()) {
+    console.error(`Public key mismatch in ${rel}: embedded=${m[1]}, expected=${expected}`);
+    process.exit(1);
+  }
+}
+console.log(`Verified embedded Ed25519 public key (${expected}) across all 3 installers.`);
+JS
 fi
 
 LDFLAGS="-s -w -X main.version=${VER}"

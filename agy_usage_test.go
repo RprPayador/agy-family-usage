@@ -160,7 +160,7 @@ func cacheQuotaDocument(t *testing.T, dirs paths, now time.Time, document []byte
 		t.Fatal(err)
 	}
 	cached := quotaCache{At: now.UnixMilli(), Raw: string(document), Binding: member.localBinding(account)}
-	if err := writeJSON(filepath.Join(dirs.data, quotaCacheFile), cached); err != nil {
+	if err := dirs.save(quotaCacheFile, cached); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1055,12 +1055,159 @@ func TestAddPartRecordsUnpricedModelNamesAndUnknownFallback(t *testing.T) {
 		t.Fatalf("expected 2 unpriced model entries, got %+v", bill.Models)
 	}
 	m0 := bill.Models[0]
-	if m0.Model != "gemini-brand-new-x" || m0.Unpriced != 2 || m0.InputTokens != 2000 || m0.OutputTokens != 500 || m0.CacheTokens != 5500 || !m0.Overlap || !m0.Incomplete || m0.total() != 0 {
+	if m0.Model != "gemini-brand-new" || m0.Unpriced != 2 || m0.InputTokens != 2000 || m0.OutputTokens != 500 || m0.CacheTokens != 5500 || !m0.Overlap || !m0.Incomplete || m0.total() != 0 {
 		t.Fatalf("unexpected aggregated unpriced model entry: %+v", m0)
 	}
 	m1 := bill.Models[1]
 	if m1.Model != "unknown" || m1.Unpriced != 1 || m1.InputTokens != 500 || m1.OutputTokens != 100 || m1.total() != 0 {
 		t.Fatalf("unexpected empty-model fallback entry: %+v", m1)
+	}
+}
+
+func TestNormalizationAndPricing66Vectors(t *testing.T) {
+	prices := loadPrices(t.TempDir())
+
+	type vector struct {
+		input      string
+		wantFamily string
+		wantPriced bool
+		wantIn     float64
+		wantOut    float64
+		wantRead   float64
+	}
+
+	vectors := []vector{
+		// 1-10: Iterative deployment suffix stripping combined with effort/experiment/tiered/trial suffixes.
+		{input: "gemini-4-argon-d-high", wantFamily: "gemini-4-argon", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "gemini-4-argon-d", wantFamily: "gemini-4-argon", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "gemini-4-carbon-a-control", wantFamily: "gemini-4-carbon", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.5},
+		{input: "gemini-4-carbon-d-high", wantFamily: "gemini-4-carbon", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.5},
+		{input: "gemini-4-neon-b-tiered-high", wantFamily: "gemini-4-neon", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.15},
+		{input: "gemini-3.8-flash-n", wantFamily: "gemini-3.8-flash", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.15},
+		{input: "gemini-3.8-flash-n-high", wantFamily: "gemini-3.8-flash", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.15},
+		{input: "gemini-4-helium-x-trial", wantFamily: "gemini-4-helium", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "gemini-4-hydrogen-z-control-high", wantFamily: "gemini-4-hydrogen", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "gemini-4-carbon-ultra-d-high", wantFamily: "gemini-4-carbon-ultra", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.5},
+
+		// 11-16: Case and leading/trailing whitespace normalization.
+		{input: "  GEMINI-4-ARGON-D-HIGH  ", wantFamily: "gemini-4-argon", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "  Gemini-4-Carbon  ", wantFamily: "gemini-4-carbon", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.5},
+		{input: "  Claude-Sonnet-4-6-20260514  ", wantFamily: "claude-sonnet-4-6-20260514", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.3},
+		{input: "  GPT-6.1-Sol-2026-09-29  ", wantFamily: "gpt-6.1-sol-2026-09-29", wantPriced: true, wantIn: 2, wantOut: 10, wantRead: 0.1},
+		{input: "  Claude-Haiku-4-5-20251001  ", wantFamily: "claude-haiku-4-5-20251001", wantPriced: true, wantIn: 1, wantOut: 5, wantRead: 0.1},
+		{input: "  CLAUDE-MYTHOS-5-2-HIGH  ", wantFamily: "claude-fable-5-2", wantPriced: true, wantIn: 8, wantOut: 40, wantRead: 0.2},
+
+		// 17-22: Snapshot date suffix fallback (-YYYYMMDD and -YYYY-MM-DD).
+		{input: "claude-sonnet-4-6-20260514", wantFamily: "claude-sonnet-4-6-20260514", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.3},
+		{input: "gpt-6.1-sol-2026-09-29", wantFamily: "gpt-6.1-sol-2026-09-29", wantPriced: true, wantIn: 2, wantOut: 10, wantRead: 0.1},
+		{input: "claude-opus-5-5-20261001", wantFamily: "claude-opus-5-5-20261001", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "anthropic/claude-sonnet-4.6-20260514-high", wantFamily: "claude-sonnet-4-6-20260514", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.3},
+		{input: "openai/gpt-6.1-sol-2026-09-29-medium", wantFamily: "gpt-6.1-sol-2026-09-29", wantPriced: true, wantIn: 2, wantOut: 10, wantRead: 0.1},
+		{input: "claude-mythos-5-2-20261001", wantFamily: "claude-fable-5-2-20261001", wantPriced: true, wantIn: 8, wantOut: 40, wantRead: 0.2},
+
+		// 23-29: Unified claude-mythos-* -> claude-fable-* mapping in familyID and addPart.
+		{input: "claude-mythos-5", wantFamily: "claude-fable-5", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 1},
+		{input: "claude-mythos-5-1", wantFamily: "claude-fable-5-1", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.25},
+		{input: "claude-mythos-5-2", wantFamily: "claude-fable-5-2", wantPriced: true, wantIn: 8, wantOut: 40, wantRead: 0.2},
+		{input: "claude-mythos-5-2-high", wantFamily: "claude-fable-5-2", wantPriced: true, wantIn: 8, wantOut: 40, wantRead: 0.2},
+		{input: "anthropic/claude-mythos-5.1-extra-high", wantFamily: "claude-fable-5-1", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.25},
+		{input: "Claude Mythos 5.2 (High)", wantFamily: "claude-fable-5-2", wantPriced: true, wantIn: 8, wantOut: 40, wantRead: 0.2},
+		{input: "Claude Mythos 5.1 (Medium)", wantFamily: "claude-fable-5-1", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.25},
+
+		// 30-33: Exact date keys in prices.json preserved without stripping.
+		{input: "claude-haiku-4-5-20251001", wantFamily: "claude-haiku-4-5-20251001", wantPriced: true, wantIn: 1, wantOut: 5, wantRead: 0.1},
+		{input: "claude-opus-4-5-20251101", wantFamily: "claude-opus-4-5-20251101", wantPriced: true, wantIn: 5, wantOut: 25, wantRead: 0.5},
+		{input: "gpt-4o-2024-08-06", wantFamily: "gpt-4o-2024-08-06", wantPriced: true, wantIn: 2.5, wantOut: 10, wantRead: 1.25},
+		{input: "gpt-4o-2024-11-20", wantFamily: "gpt-4o-2024-11-20", wantPriced: true, wantIn: 2.5, wantOut: 10, wantRead: 1.25},
+
+		// 34-36: -exp-MM-DD and -exp keys preserved untouched (not in bundled prices.json).
+		{input: "gemini-2.0-pro-exp-02-05", wantFamily: "gemini-2.0-pro-exp-02-05", wantPriced: false},
+		{input: "gemini-2.5-pro-exp-03-25", wantFamily: "gemini-2.5-pro-exp-03-25", wantPriced: false},
+		{input: "gemini-2.0-flash-exp", wantFamily: "gemini-2.0-flash-exp", wantPriced: false},
+
+		// 37-54: Gemini family aliases, role aliases, display names, prefixes, and experiments.
+		{input: "antigravity/gemini-4-neon-high", wantFamily: "gemini-4-neon", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.15},
+		{input: "agy-cli/gemini-4-hydrogen-tiered-high", wantFamily: "gemini-4-hydrogen", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "agy-cli-plugin/gemini-4-hydrogen-high-tiered", wantFamily: "gemini-4-hydrogen", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "google/gemini-3.8-flash-tiered", wantFamily: "gemini-3.8-flash", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.15},
+		{input: "gemini-4-argon-trial-xhigh", wantFamily: "gemini-4-argon", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "gemini-helium-tiered-high", wantFamily: "gemini-4-helium", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "gemini-pro-orchestrator", wantFamily: "gemini-4-carbon", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.5},
+		{input: "gemini-pro-orchestrator-argon", wantFamily: "gemini-4-argon", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "gemini-pro-orchestrator-g1-pro", wantFamily: "gemini-4-argon", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "gemini-pro-orchestrator-neon", wantFamily: "gemini-4-neon", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.15},
+		{input: "gemini-pro-orchestrator-helium", wantFamily: "gemini-4-helium", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "gemini-flash-worker-agy-extra-high", wantFamily: "gemini-4-hydrogen", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "Gemini 4 Neon (XHigh)", wantFamily: "gemini-4-neon", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.15},
+		{input: "Orchestrator (Carbon)", wantFamily: "gemini-4-carbon", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.5},
+		{input: "Orchestrator (Argon)", wantFamily: "gemini-4-argon", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "Gemini Flash", wantFamily: "gemini-4-hydrogen", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.075},
+		{input: "gemini-3.1-pro", wantFamily: "gemini-3.1-pro-preview", wantPriced: true, wantIn: 2, wantOut: 12, wantRead: 0.2},
+		{input: "gemini-3-flash-agent", wantFamily: "gemini-3.5-flash", wantPriced: true, wantIn: 1.5, wantOut: 7.5, wantRead: 0.15},
+
+		// 55-66: Claude & GPT families plus carbon prefix fallback.
+		{input: "Claude Opus 5.5 (High)", wantFamily: "claude-opus-5-5", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "anthropic/claude-opus-5.6-extra-low", wantFamily: "claude-opus-5-6", wantPriced: true, wantIn: 4, wantOut: 20, wantRead: 0.2},
+		{input: "claude-sonnet-5.6-thinking", wantFamily: "claude-sonnet-5-6", wantPriced: true, wantIn: 2, wantOut: 10, wantRead: 0.1},
+		{input: "claude-fable-5-1", wantFamily: "claude-fable-5-1", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.25},
+		{input: "claude-haiku-5-5", wantFamily: "claude-haiku-5-5", wantPriced: true, wantIn: 0.1, wantOut: 0.5, wantRead: 0.01},
+		{input: "openai/gpt-oss-120b-medium", wantFamily: "gpt-oss-120b", wantPriced: true, wantIn: 0.15, wantOut: 0.6, wantRead: 0.015},
+		{input: "GPT-OSS 120B (Medium)", wantFamily: "gpt-oss-120b", wantPriced: true, wantIn: 0.15, wantOut: 0.6, wantRead: 0.015},
+		{input: "gpt-6.2-astra", wantFamily: "gpt-6.2-astra", wantPriced: true, wantIn: 8, wantOut: 40, wantRead: 0.4},
+		{input: "gpt-6.1-terra", wantFamily: "gpt-6.1-terra", wantPriced: true, wantIn: 1, wantOut: 5, wantRead: 0.05},
+		{input: "gpt-5.4-mini", wantFamily: "gpt-5.4-mini", wantPriced: true, wantIn: 0.75, wantOut: 4.5, wantRead: 0.075},
+		{input: "gemini-4-carbon-pro", wantFamily: "gemini-4-carbon-pro", wantPriced: true, wantIn: 10, wantOut: 50, wantRead: 0.5},
+		{input: "gemini-4-neon-treatment-a-high", wantFamily: "gemini-4-neon", wantPriced: true, wantIn: 3, wantOut: 15, wantRead: 0.15},
+	}
+
+	if len(vectors) != 66 {
+		t.Fatalf("expected 66 vectors, got %d", len(vectors))
+	}
+
+	for _, tc := range vectors {
+		if got := familyID(tc.input); got != tc.wantFamily {
+			t.Errorf("familyID(%q) = %q, want %q", tc.input, got, tc.wantFamily)
+		}
+		r := prices.forCall(call{Model: tc.input})
+		var bill amount
+		_, priced := bill.addPart(call{
+			Model:  tc.input,
+			tokens: tokens{Input: 1000, Output: 500, Read: 2000},
+		}, prices)
+		if priced != tc.wantPriced {
+			t.Errorf("addPart(%q) priced = %v, want %v (rate=%+v)", tc.input, priced, tc.wantPriced, r)
+			continue
+		}
+		if len(bill.Models) != 1 || bill.Models[0].Model != tc.wantFamily {
+			t.Errorf("addPart(%q) reported model = %+v, want %q", tc.input, bill.Models, tc.wantFamily)
+		}
+		if tc.wantPriced {
+			if r.Input != tc.wantIn || r.Output != tc.wantOut || r.Read != tc.wantRead {
+				t.Errorf("forCall(%q) = {In:%v Out:%v Read:%v}, want {In:%v Out:%v Read:%v}",
+					tc.input, r.Input, r.Output, r.Read, tc.wantIn, tc.wantOut, tc.wantRead)
+			}
+			if bill.Unpriced != 0 || bill.total() <= 0 {
+				t.Errorf("addPart(%q) unexpected bill: %+v", tc.input, bill)
+			}
+		}
+	}
+
+	// Verify exact date keys in the catalog take precedence over unsuffixed base keys,
+	// even when input has uppercase letters or surrounding whitespace.
+	custom := catalog{
+		"gpt-4o":                    {rate: rate{Input: 2.5, Output: 10, Read: 1.25}},
+		"gpt-4o-2024-08-06":         {rate: rate{Input: 9.9, Output: 19.9, Read: 0.99}},
+		"claude-haiku-4-5":          {rate: rate{Input: 1, Output: 5, Read: 0.1}},
+		"claude-haiku-4-5-20251001": {rate: rate{Input: 1.5, Output: 7.5, Read: 0.15}},
+	}
+	if r := custom.forCall(call{Model: "  GPT-4o-2024-08-06  "}); r.Input != 9.9 || r.Output != 19.9 || r.Read != 0.99 {
+		t.Fatalf("exact dated key gpt-4o-2024-08-06 did not take precedence: %+v", r)
+	}
+	if r := custom.forCall(call{Model: "  Claude-Haiku-4-5-20251001  "}); r.Input != 1.5 || r.Output != 7.5 || r.Read != 0.15 {
+		t.Fatalf("exact dated key claude-haiku-4-5-20251001 did not take precedence: %+v", r)
+	}
+	if r := custom.forCall(call{Model: "gpt-4o-2026-09-29"}); r.Input != 2.5 || r.Output != 10 || r.Read != 1.25 {
+		t.Fatalf("undated fallback for gpt-4o-2026-09-29 failed: %+v", r)
 	}
 }
 

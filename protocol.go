@@ -79,9 +79,10 @@ type scope struct {
 
 type membership struct {
 	redemption
-	Server string
-	Cert   string
-	Scope  scope
+	Server      string
+	Cert        string
+	Scope       scope
+	SessionSalt string `json:"sessionSalt,omitempty"`
 }
 
 type amount struct {
@@ -302,9 +303,12 @@ type familyReport struct {
 }
 
 type clientPolicy struct {
-	IntervalSeconds int                   `json:"intervalSeconds"`
-	UploadAllowed   bool                  `json:"uploadAllowed"`
-	Update          *familyupdate.Release `json:"update,omitempty"`
+	IntervalSeconds    int                   `json:"intervalSeconds"`
+	UploadAllowed      bool                  `json:"uploadAllowed"`
+	Update             *familyupdate.Release `json:"update,omitempty"`
+	Challenge          string                `json:"challenge,omitempty"`
+	ChallengeExpiresAt int64                 `json:"challengeExpiresAt,omitempty"`
+	ChallengeKeySalt   string                `json:"challengeKeySalt,omitempty"`
 }
 
 type clientHello struct {
@@ -620,7 +624,48 @@ func (member membership) request(ctx context.Context, path, token string, report
 	return offline
 }
 
+func isAttestedPath(path string) bool {
+	return path == "/v1/policy" || path == "/v1/check" || path == "/v1/usage"
+}
+
+func (member membership) sessionCacheKey() string {
+	if member.Server == "" || member.Upload == "" {
+		return ""
+	}
+	return digest(member.Server + "\x00" + member.Upload + "\x00" + member.Permit.Salt + "\x00" + member.Permit.Code)
+}
+
+func (member membership) effectiveSessionSalt(cachedSalt string) string {
+	if trimmed := strings.TrimSpace(cachedSalt); trimmed != "" {
+		return trimmed
+	}
+	return strings.TrimSpace(member.SessionSalt)
+}
+
+func isChallengeRetryResponse(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	if resp.StatusCode != http.StatusConflict && resp.StatusCode != http.StatusForbidden {
+		return false
+	}
+	integrityHdr := strings.ToLower(strings.TrimSpace(resp.Header.Get(hdrIntegrityResult)))
+	return integrityHdr == integrityChallengeExpired || integrityHdr == integrityChallengeRequired
+}
+
+func (member membership) captureChallengeFromResponse(h http.Header) (nonce string, sessionSalt string) {
+	nonce, expiresAt, sessionSalt := parseChallengeHeaders(h)
+	if key := member.sessionCacheKey(); key != "" && (nonce != "" || sessionSalt != "") {
+		storeChallenge(key, nonce, expiresAt, sessionSalt, attestNow())
+	}
+	return nonce, sessionSalt
+}
+
 func (member membership) raw(ctx context.Context, method, path, token string, data []byte, headers map[string]string) (*http.Response, error) {
+	return member.rawWithIntegrity(ctx, method, path, token, data, headers, nil, true)
+}
+
+func (member membership) rawWithIntegrity(ctx context.Context, method, path, token string, data []byte, headers map[string]string, repOverride *integrityReport, allowRetry bool) (*http.Response, error) {
 	pair, err := member.transportPair()
 	if err != nil || !isHex(token, 64) {
 		return nil, invalidInvite
@@ -630,14 +675,19 @@ func (member membership) raw(ctx context.Context, method, path, token string, da
 		timeout = time.Minute
 	}
 	var integrityHdrs map[string]string
-	if path == "/v1/policy" || path == "/v1/check" || path == "/v1/usage" {
+	if isAttestedPath(path) {
 		var rep integrityReport
-		if dirs, err := layout(); err == nil {
+		if repOverride != nil {
+			rep = *repOverride
+		} else if dirs, err := layout(); err == nil {
 			rep = currentIntegrity(dirs)
 		} else {
 			rep = currentIntegrity(paths{})
 		}
-		integrityHdrs = rep.headers()
+		now := attestNow()
+		nonce, cachedSalt := takeChallenge(member.sessionCacheKey(), now)
+		sessionSalt := member.effectiveSessionSalt(cachedSalt)
+		integrityHdrs = rep.attestHeaders(method, path, data, token, member.Permit, nonce, sessionSalt, now)
 	}
 	buildReq := func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, method, member.Server+path, bytes.NewReader(data))
@@ -685,6 +735,21 @@ func (member membership) raw(ctx context.Context, method, path, token string, da
 	if err != nil {
 		return nil, offline
 	}
+	respNonce, _ := member.captureChallengeFromResponse(response.Header)
+	if isChallengeRetryResponse(response) {
+		response.Body.Close()
+		if !allowRetry || !isAttestedPath(path) {
+			return nil, integrityRejected
+		}
+		if respNonce == "" && path != "/v1/policy" {
+			if _, refreshErr := member.policyOnce(ctx, clientKind, version, "", false); refreshErr != nil {
+				return nil, refreshErr
+			}
+		} else if respNonce == "" && path == "/v1/policy" {
+			return nil, integrityRejected
+		}
+		return member.rawWithIntegrity(ctx, method, path, token, data, headers, repOverride, false)
+	}
 	if response.StatusCode == 403 && response.Header.Get(hdrIntegrityResult) == "rejected" {
 		response.Body.Close()
 		return nil, integrityRejected
@@ -701,6 +766,10 @@ func (member membership) raw(ctx context.Context, method, path, token string, da
 }
 
 func (member membership) policy(ctx context.Context, client, version, state string) (clientPolicy, error) {
+	return member.policyOnce(ctx, client, version, state, true)
+}
+
+func (member membership) policyOnce(ctx context.Context, client, version, state string, allowRetry bool) (clientPolicy, error) {
 	var rep integrityReport
 	if dirs, err := layout(); err == nil {
 		rep = currentIntegrity(dirs)
@@ -720,18 +789,17 @@ func (member membership) policy(ctx context.Context, client, version, state stri
 	if err != nil {
 		return clientPolicy{}, offline
 	}
-	hdrs := rep.headers()
-	hdrs["Content-Type"] = "application/json"
-	response, err := member.raw(ctx, http.MethodPost, "/v1/policy", member.Upload, hello, hdrs)
+	hdrs := map[string]string{"Content-Type": "application/json"}
+	response, err := member.rawWithIntegrity(ctx, http.MethodPost, "/v1/policy", member.Upload, hello, hdrs, &rep, allowRetry)
 	if err != nil {
 		return clientPolicy{}, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusBadRequest && strings.HasPrefix(state, "quota:") {
-		return member.policy(ctx, client, version, noQuota.Error())
+		return member.policyOnce(ctx, client, version, noQuota.Error(), allowRetry)
 	}
 	if response.StatusCode == http.StatusBadRequest && state == rejected.Error() {
-		return member.policy(ctx, client, version, "")
+		return member.policyOnce(ctx, client, version, "", allowRetry)
 	}
 	if response.StatusCode != http.StatusOK {
 		return clientPolicy{}, offline
@@ -740,6 +808,9 @@ func (member membership) policy(ctx context.Context, client, version, state stri
 	var policy clientPolicy
 	if err != nil || !decodeResponse(body, &policy) || policy.IntervalSeconds < 60 || policy.IntervalSeconds > 3600 {
 		return clientPolicy{}, offline
+	}
+	if key := member.sessionCacheKey(); key != "" && (strings.TrimSpace(policy.Challenge) != "" || strings.TrimSpace(policy.ChallengeKeySalt) != "") {
+		storeChallenge(key, policy.Challenge, normalizeChallengeExpiry(policy.ChallengeExpiresAt), policy.ChallengeKeySalt, attestNow())
 	}
 	return policy, nil
 }
@@ -832,15 +903,38 @@ func (member *membership) redeemHistory(ctx context.Context, invite, login strin
 	if len(tag) != 64 || !hmac.Equal([]byte(code), []byte(tag[:16])) {
 		return identityMissing
 	}
-	var result redemption
-	if err := member.request(ctx, "/v1/redeem", proof(secret, login), nil, &result, history, false); err != nil {
+	headers := map[string]string{}
+	if history {
+		headers["X-Magpie-Family-History"] = "allow"
+	}
+	response, err := member.raw(ctx, http.MethodPost, "/v1/redeem", proof(secret, login), nil, headers)
+	if err != nil {
 		return err
+	}
+	defer response.Body.Close()
+	var result redemption
+	if response.StatusCode != http.StatusOK {
+		if response.StatusCode == http.StatusBadRequest {
+			return rejected
+		}
+		return offline
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 4097))
+	if err != nil || len(body) > 4096 || !decodeResponse(body, &result) {
+		return offline
 	}
 	if !isHex(result.Upload, 64) || result.Permit.Salt != digest(secret) || result.Permit.Code != code ||
 		!result.Permit.matches(login, time.Now().UnixMilli()) || !history && result.Permit.HistoryFrom > 0 {
 		return denied
 	}
 	member.redemption = result
+	respNonce, respExp, respSalt := parseChallengeHeaders(response.Header)
+	if respSalt != "" {
+		member.SessionSalt = respSalt
+	}
+	if key := member.sessionCacheKey(); key != "" && (respNonce != "" || respSalt != "") {
+		storeChallenge(key, respNonce, respExp, respSalt, attestNow())
+	}
 	return nil
 }
 
