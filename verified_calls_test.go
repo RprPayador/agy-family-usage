@@ -27,11 +27,11 @@ func TestVerifiedCallsLedgerPersistsCLIAndDesktopZeroPII(t *testing.T) {
 	writeDesktopLog(t, dirs, desktopResponseLine(tDesk.Add(200*time.Millisecond), "resp-desk-persist-001"))
 	writeStep(t, desktop, "desk-conv", "resp-desk-persist-001", "gemini-4-carbon", tDesk, tokens{Input: 380000, Output: 100000, Read: 250000})
 
-	live, _, conflicted := dirs.evidenceWithConflicts(t.Context(), scope{CLI: true, Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	live, _, rejectedIDs := dirs.evidenceWithConflicts(t.Context(), scope{CLI: true, Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(live) != 2 {
 		t.Fatalf("expected 2 live verified calls (CLI+Desktop), got %d", len(live))
 	}
-	merged := dirs.mergeAndPersistVerifiedCalls(account, live, conflicted, now.Add(-time.Hour), now)
+	merged := dirs.mergeAndPersistVerifiedCalls(account, live, rejectedIDs, now.Add(-time.Hour), now)
 	if len(merged) != 2 {
 		t.Fatalf("expected 2 merged calls, got %d", len(merged))
 	}
@@ -40,16 +40,32 @@ func TestVerifiedCallsLedgerPersistsCLIAndDesktopZeroPII(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verified-calls.json not written: %v", err)
 	}
-	text := string(raw)
+	// On raw ciphertext (e.g. Windows DPAPI), check only multi-byte plaintext PII/path
+	// substrings because single-byte characters like '@' (0x40) appear randomly in ciphertext.
+	rawText := string(raw)
+	for _, forbidden := range []string{account, dirs.home, dirs.roaming, "conversations", "cli-conv", "desk-conv", "DesktopRoot"} {
+		if strings.Contains(rawText, forbidden) {
+			t.Fatalf("verified-calls.json raw bytes leaked forbidden string %q", forbidden)
+		}
+	}
+	// Unseal and enforce full character/structure-level zero-PII checks on the plaintext JSON.
+	plain, err := storageSealer(raw, false)
+	if err != nil {
+		t.Fatalf("failed to unseal verified-calls.json: %v", err)
+	}
+	if !json.Valid(plain) {
+		t.Fatalf("unsealed verified-calls.json is not valid JSON: %s", string(plain))
+	}
+	text := string(plain)
 	for _, forbidden := range []string{"@", account, dirs.home, dirs.roaming, "conversations", "cli-conv", "desk-conv", "DesktopRoot", "Began", "End"} {
 		if strings.Contains(text, forbidden) {
-			t.Fatalf("verified-calls.json leaked forbidden string %q: %s", forbidden, text)
+			t.Fatalf("verified-calls.json plaintext leaked forbidden string %q: %s", forbidden, text)
 		}
 	}
 
-	var book verifiedCallBook
-	if err := json.Unmarshal(raw, &book); err != nil {
-		t.Fatalf("invalid verified-calls.json: %v", err)
+	book, loaded := dirs.loadVerifiedCalls()
+	if !loaded {
+		t.Fatal("failed to load verified-calls.json via dirs.loadVerifiedCalls")
 	}
 	if book.Login != verifiedCallsBinding(account) {
 		t.Fatalf("unexpected login binding: got %q want %q", book.Login, verifiedCallsBinding(account))
@@ -259,7 +275,7 @@ func TestVerifiedCallsAccountIsolationStopAndJoinHistory(t *testing.T) {
 		Login: verifiedCallsBinding(otherAccount),
 		Calls: callA,
 	}
-	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), foreignBook); err != nil {
+	if err := dirs.save(verifiedCallsFile, foreignBook); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := dirs.join(inviteA, scope{CLI: true}); err != nil {
@@ -313,7 +329,7 @@ func TestVerifiedCallsRetention14DaysAndCapEviction(t *testing.T) {
 	if err := os.MkdirAll(dirs.data, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), seed); err != nil {
+	if err := dirs.save(verifiedCallsFile, seed); err != nil {
 		t.Fatal(err)
 	}
 
@@ -450,7 +466,7 @@ func TestUpgrade0413RecalculatesLegacyVerifiedCallsAndSurfacesUnknownModel(t *te
 	if err := os.MkdirAll(dirs.data, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), verifiedCallBook{
+	if err := dirs.save(verifiedCallsFile, verifiedCallBook{
 		Login: verifiedCallsBinding(account),
 		Calls: legacyCalls,
 	}); err != nil {
@@ -576,7 +592,7 @@ func TestUpgrade0414RecalculatesLDDGemini4NeonControl182Calls(t *testing.T) {
 	if err := os.MkdirAll(dirs.data, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), verifiedCallBook{
+	if err := dirs.save(verifiedCallsFile, verifiedCallBook{
 		Login: verifiedCallsBinding(account),
 		Calls: lddCalls,
 	}); err != nil {
@@ -766,7 +782,7 @@ func TestUpgrade0416RecalculatesLegacyVerifiedCallsWithNewCarbonRates(t *testing
 	if err := os.MkdirAll(dirs.data, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), verifiedCallBook{
+	if err := dirs.save(verifiedCallsFile, verifiedCallBook{
 		Login: verifiedCallsBinding(account),
 		Calls: legacyCalls,
 	}); err != nil {

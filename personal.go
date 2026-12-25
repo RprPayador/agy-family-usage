@@ -321,11 +321,11 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	since := earliest
 	scanCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	calls, skips, conflictedIDs := dirs.evidenceWithConflicts(scanCtx, scope{CLI: true, Desktop: true}, login, dirs.loadAnchorsContext(scanCtx), time.UnixMilli(since), time.UnixMilli(now))
+	calls, skips, rejectedIDs := dirs.evidenceWithConflicts(scanCtx, scope{CLI: true, Desktop: true}, login, dirs.loadAnchorsContext(scanCtx), time.UnixMilli(since), time.UnixMilli(now))
 	if scanCtx.Err() != nil || dirs.guard(member, login, time.Now()) != nil {
 		return visible
 	}
-	calls = dirs.mergeVerifiedCallsReadOnlyContext(scanCtx, login, calls, conflictedIDs, time.UnixMilli(since), time.UnixMilli(now))
+	calls = dirs.mergeVerifiedCallsReadOnlyContext(scanCtx, login, calls, rejectedIDs, time.UnixMilli(since), time.UnixMilli(now))
 	prices := loadPrices(dirs.cache)
 	remaining := maxPersonalBuckets
 	resultCache := personalCache{Binding: binding, Schema: personalViewSchema, At: now}

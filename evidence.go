@@ -60,7 +60,7 @@ const (
 	maxDesktopProofs          = 20000
 	verifiedCallMaxAge        = 14 * 24 * time.Hour
 	maxVerifiedCalls          = 100000
-	maxStepDBBytes            = 256 << 20
+	maxGenMetadataRow         = 33554432
 	stepsMaxAttempts          = 3
 	maxStepDBCacheEntries     = 512
 	stepTempDirPrefix         = "agy-steps-"
@@ -69,7 +69,22 @@ const (
 	stepTempCleanupInterval   = 10 * time.Minute
 )
 
+// SQLite conversation scanning budgets (variables so unit tests can exercise
+// limits with small fixtures).
 var (
+	maxCLISessionDirs        = 256
+	maxConversationDBFiles   = 512
+	maxConversationDBBytes   = int64(256 << 20)
+	maxConversationStepsRows = 50000
+	maxGenMetadataTotalBytes = int64(64 << 20)
+	maxConversationDBTimeout = 10 * time.Second
+	newConversationDBContext = func(ctx context.Context) (context.Context, context.CancelFunc) {
+		if maxConversationDBTimeout > 0 {
+			return context.WithTimeout(ctx, maxConversationDBTimeout)
+		}
+		return ctx, func() {}
+	}
+
 	errStepDBTooLarge   = errors.New("step database exceeds snapshot size limit")
 	errStepDBNotRegular = errors.New("step database path is not a regular file")
 )
@@ -84,7 +99,6 @@ var (
 	consumer                 = regexp.MustCompile(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+ server_oauth\.go:\d+\] applyAuthResult: email=([^,\s]+), authMethod=consumer, quotaProject=$`)
 	direct                   = regexp.MustCompile(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+ http_helpers\.go:\d+\] URL: https://(?:daily-)?cloudcode-pa\.googleapis\.com/v1internal:(?:streamGenerateContent\?alt=sse|generateContent) Trace: [\w-]+ ResponseID: ([\w-]{12,128})$`)
 	desktopTime              = regexp.MustCompile(`^I(\d{4} \d\d:\d\d:\d\d\.\d+)`)
-	desktopLineTime          = regexp.MustCompile(`^[IWEF](\d{4} \d\d:\d\d:\d\d\.\d+)`)
 	desktopLogPrefix         = []byte("ERROR: logging before google.Init: ")
 	desktopAuthModulePattern = regexp.MustCompile(`(?i)(?:^|\s)[a-z0-9_/-]*(?:auth|oauth|login|session)[a-z0-9_.-]*\.go:\d+\]`)
 	desktopSignOutPattern    = regexp.MustCompile(`(?i)\b(?:logout|signout|sign_out|sign-out)\b`)
@@ -183,18 +197,31 @@ func familyID(model string) string {
 }
 
 func logIDs(path, login string) ([]string, bool) {
+	ids, valid, _ := scanCLILog(path, login)
+	return ids, valid
+}
+
+// scanCLILog scans a CLI server log and returns:
+//   - ids: ResponseIDs observed in complete log lines
+//   - valid: true only when the log is complete, within size limits, and
+//     every applyAuthResult matches login before any ResponseID
+//   - authConflict: true only when an explicit applyAuthResult line contradicts
+//     login (foreign account, non-consumer authMethod, or non-empty quotaProject).
+//     Active-log partial EOF lines, size limits, I/O errors, or missing auth lines
+//     keep authConflict=false so previously verified calls are not evicted.
+func scanCLILog(path, login string) (ids []string, valid bool, authConflict bool) {
 	login = normalize(login)
 	if login == "" {
-		return nil, false
+		return nil, false, false
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	defer file.Close()
 	reader := bufio.NewReaderSize(file, desktopLogBufBytes)
-	var ids []string
-	authenticated, valid := false, true
+	authenticated := false
+	valid = true
 	var scanned int64
 	var overlap [desktopLogOverlap]byte
 	var bridge [desktopLogOverlap * 2]byte
@@ -202,7 +229,7 @@ func logIDs(path, login string) ([]string, bool) {
 		line, err := reader.ReadSlice('\n')
 		scanned += int64(len(line))
 		if scanned > maxDesktopLogBytes {
-			return ids, false
+			return ids, false, authConflict
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			if bytes.Contains(line, []byte("applyAuthResult:")) {
@@ -215,7 +242,7 @@ func logIDs(path, login string) ([]string, bool) {
 				chunk, err = reader.ReadSlice('\n')
 				scanned += int64(len(chunk))
 				if scanned > maxDesktopLogBytes {
-					return ids, false
+					return ids, false, authConflict
 				}
 				if len(chunk) > 0 {
 					headLen := min(len(chunk), desktopLogOverlap)
@@ -234,29 +261,32 @@ func logIDs(path, login string) ([]string, bool) {
 				}
 			}
 			if errors.Is(err, io.EOF) {
-				return ids, valid && authenticated
+				return ids, valid && authenticated, authConflict
 			}
 			if err != nil {
-				return ids, false
+				return ids, false, authConflict
 			}
 			continue
 		}
 		if errors.Is(err, io.EOF) {
 			// Safely ignore any trailing partial line not terminated by '\n'.
-			return ids, valid && authenticated
+			return ids, valid && authenticated, authConflict
 		}
 		if err != nil {
-			return ids, false
+			return ids, false, authConflict
 		}
 		line = bytes.TrimRight(line, "\r\n")
 		if bytes.Contains(line, []byte("applyAuthResult:")) {
 			match := consumer.FindSubmatch(line)
-			valid = valid && match != nil && normalize(string(match[1])) == login
+			if match == nil || normalize(string(match[1])) != login {
+				valid = false
+				authConflict = true
+			}
 			authenticated = true
 		} else if bytes.Contains(line, []byte(" ResponseID: ")) {
 			if match := direct.FindSubmatch(line); match != nil {
 				if len(ids) >= maxLogIDEntries {
-					return ids, false
+					return ids, false, authConflict
 				}
 				valid = valid && authenticated
 				ids = append(ids, string(match[1]))
@@ -274,6 +304,9 @@ func (dirs paths) cliDirs() []string {
 	gemini := filepath.Join(dirs.home, ".gemini")
 	all := []string{filepath.Join(gemini, "antigravity-cli"), filepath.Join(gemini, "antigravity-acp")}
 	addUnique := func(slot string) {
+		if len(all) >= maxCLISessionDirs {
+			return
+		}
 		if !slices.ContainsFunc(all, func(other string) bool { return pathEqual(slot, other) }) {
 			all = append(all, slot)
 		}
@@ -497,10 +530,18 @@ type cachedStepRecord struct {
 	missingMeta bool
 }
 
+type stepReadDiag struct {
+	missingMeta        int
+	stepsTruncated     bool
+	genBudgetTruncated bool
+}
+
 type stepDBCacheEntry struct {
-	fp       stepDBFingerprint
-	records  []cachedStepRecord
-	lastUsed time.Time
+	fp                 stepDBFingerprint
+	records            []cachedStepRecord
+	stepsTruncated     bool
+	genBudgetTruncated bool
+	lastUsed           time.Time
 }
 
 type stepDBCache struct {
@@ -523,22 +564,25 @@ func stepCacheKey(path string) string {
 	return clean
 }
 
-func (c *stepDBCache) get(key string, fp stepDBFingerprint) ([]cachedStepRecord, bool) {
+func (c *stepDBCache) get(key string, fp stepDBFingerprint) ([]cachedStepRecord, stepReadDiag, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
-		return nil, false
+		return nil, stepReadDiag{}, false
 	}
 	entry, ok := c.entries[key]
 	if !ok || entry.fp != fp {
-		return nil, false
+		return nil, stepReadDiag{}, false
 	}
 	entry.lastUsed = time.Now()
 	c.entries[key] = entry
-	return entry.records, true
+	return entry.records, stepReadDiag{
+		stepsTruncated:     entry.stepsTruncated,
+		genBudgetTruncated: entry.genBudgetTruncated,
+	}, true
 }
 
-func (c *stepDBCache) put(key string, fp stepDBFingerprint, records []cachedStepRecord) {
+func (c *stepDBCache) put(key string, fp stepDBFingerprint, records []cachedStepRecord, diag stepReadDiag) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
@@ -546,9 +590,11 @@ func (c *stepDBCache) put(key string, fp stepDBFingerprint, records []cachedStep
 	}
 	now := time.Now()
 	c.entries[key] = stepDBCacheEntry{
-		fp:       fp,
-		records:  records,
-		lastUsed: now,
+		fp:                 fp,
+		records:            records,
+		stepsTruncated:     diag.stepsTruncated,
+		genBudgetTruncated: diag.genBudgetTruncated,
+		lastUsed:           now,
 	}
 	if len(c.entries) <= maxStepDBCacheEntries {
 		return
@@ -722,46 +768,57 @@ func copyStepFile(src, dst string, remaining *int64, optional bool) (retryable b
 	return false, nil
 }
 
-func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, stepDBFingerprint, bool, bool, error) {
+func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, stepDBFingerprint, stepReadDiag, bool, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, stepDBFingerprint{}, false, false, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
 	}
 	maybeCleanupStaleStepTempDirs(time.Now())
 
 	beforeFP, _, err := statStepDB(path)
 	if err != nil {
 		retryable := !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errStepDBNotRegular)
-		return nil, stepDBFingerprint{}, false, retryable, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
+	}
+	if beforeFP.db.size > maxConversationDBBytes {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, errStepDBTooLarge
 	}
 
 	tmpDir, err := os.MkdirTemp("", stepTempDirPrefix)
 	if err != nil {
-		return nil, stepDBFingerprint{}, false, false, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
 	}
 	defer func() {
 		_ = removeStepTempDir(tmpDir)
 	}()
 
 	stepSnapshotCopies.Add(1)
-	remaining := int64(maxStepDBBytes)
+	remaining := maxConversationDBBytes
 	snapDB := filepath.Join(tmpDir, "conv.db")
 	if retryable, err := copyStepFile(path, snapDB, &remaining, false); err != nil {
-		return nil, stepDBFingerprint{}, false, retryable, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
 	}
-	for _, suffix := range []string{"-wal", "-shm"} {
-		if err := ctx.Err(); err != nil {
-			return nil, stepDBFingerprint{}, false, false, err
-		}
-		if retryable, err := copyStepFile(path+suffix, snapDB+suffix, &remaining, true); err != nil {
-			return nil, stepDBFingerprint{}, false, retryable, err
-		}
+	// Skip copying the WAL-index sidecar ("-shm"): on Windows, SQLite holds
+	// mandatory byte-range locks (ERROR_LOCK_VIOLATION) on -shm during active
+	// writes, while opening the isolated .db + -wal snapshot automatically
+	// rebuilds a fresh -shm index inside tmpDir.
+	if err := ctx.Err(); err != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
+	}
+	if retryable, err := copyStepFile(path+"-wal", snapDB+"-wal", &remaining, true); err != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, stepDBFingerprint{}, false, false, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
 	}
 
 	afterFP, _, afterErr := statStepDB(path)
 	consistent := afterErr == nil && afterFP == beforeFP
+
+	dbCtx, cancel := newConversationDBContext(ctx)
+	defer cancel()
+	if err := dbCtx.Err(); err != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
+	}
 
 	dsn := url.URL{
 		Scheme:   "file",
@@ -770,19 +827,27 @@ func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, 
 	}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
-		return nil, stepDBFingerprint{}, false, true, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, true, err
 	}
 	defer db.Close()
 
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := db.BeginTx(dbCtx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, stepDBFingerprint{}, false, ctx.Err() == nil, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, dbCtx.Err() == nil, err
 	}
 	defer tx.Rollback()
 
-	rows, err := tx.QueryContext(ctx, "SELECT metadata FROM steps WHERE length(metadata) BETWEEN 1 AND 1048576 ORDER BY idx")
+	var diag stepReadDiag
+	rowLimit := maxConversationStepsRows
+	if rowLimit <= 0 {
+		diag.stepsTruncated = true
+		return nil, afterFP, diag, consistent, false, nil
+	}
+	// Query newest rows first (DESC) with rowLimit+1 so we preserve the latest
+	// calls and detect truncation explicitly when the table exceeds rowLimit.
+	rows, err := tx.QueryContext(dbCtx, "SELECT metadata FROM steps WHERE length(metadata) BETWEEN 1 AND 1048576 ORDER BY idx DESC LIMIT ?", rowLimit+1)
 	if err != nil {
-		return nil, stepDBFingerprint{}, false, ctx.Err() == nil, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, dbCtx.Err() == nil, err
 	}
 	defer rows.Close()
 
@@ -791,44 +856,104 @@ func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, 
 		gen int64
 	}
 	final := map[string]record{}
+	scannedRows := 0
 	for rows.Next() {
+		if dbCtx.Err() != nil {
+			return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, dbCtx.Err()
+		}
+		if scannedRows >= rowLimit {
+			diag.stepsTruncated = true
+			break
+		}
+		scannedRows++
 		var raw []byte
 		if err := rows.Scan(&raw); err != nil {
-			return nil, stepDBFingerprint{}, false, ctx.Err() == nil, err
+			return nil, stepDBFingerprint{}, stepReadDiag{}, false, dbCtx.Err() == nil, err
 		}
 		row, gen, ok := step(raw)
 		if !ok {
 			continue
 		}
+		// Because we iterate newest-to-oldest, the first seen row for a given
+		// response ID holds the final tokens/End/gen, while earlier rows only
+		// move Began backwards to the earliest step timestamp.
 		if prior, exists := final[row.ID]; exists {
-			row.Began = prior.row.Began
+			if row.Began.Before(prior.row.Began) {
+				prior.row.Began = row.Began
+				final[row.ID] = prior
+			}
+			continue
 		}
 		final[row.ID] = record{row, gen}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, stepDBFingerprint{}, false, ctx.Err() == nil, err
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, dbCtx.Err() == nil, err
+	}
+	if dbCtx.Err() != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, dbCtx.Err()
 	}
 
-	records := make([]cachedStepRecord, 0, len(final))
+	ordered := make([]record, 0, len(final))
 	for _, last := range final {
+		ordered = append(ordered, last)
+	}
+	// Process newest generations first so hitting the gen_metadata byte budget
+	// retains the most recent calls rather than dropping them.
+	slices.SortFunc(ordered, func(a, b record) int {
+		if c := cmp.Compare(b.gen, a.gen); c != 0 {
+			return c
+		}
+		if !a.row.At.Equal(b.row.At) {
+			if b.row.At.Before(a.row.At) {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(b.row.ID, a.row.ID)
+	})
+
+	records := make([]cachedStepRecord, 0, len(ordered))
+	var genBytes int64
+	for _, last := range ordered {
+		if dbCtx.Err() != nil {
+			return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, dbCtx.Err()
+		}
 		row := last.row
 		if last.gen < 0 || row.At.Before(row.Began) || row.End.Before(row.At) {
 			continue
 		}
+		remaining := maxGenMetadataTotalBytes - genBytes
+		if remaining <= 0 {
+			diag.genBudgetTruncated = true
+			break
+		}
+		rowCap := min(int64(maxGenMetadataRow), remaining)
 		var raw []byte
-		if err := tx.QueryRowContext(ctx, "SELECT data FROM gen_metadata WHERE idx = ? AND length(data) <= 33554432", last.gen).Scan(&raw); err != nil {
-			if ctx.Err() != nil {
-				return nil, stepDBFingerprint{}, false, false, ctx.Err()
+		if err := tx.QueryRowContext(dbCtx, "SELECT data FROM gen_metadata WHERE idx = ? AND length(data) <= ?", last.gen, rowCap).Scan(&raw); err != nil {
+			if dbCtx.Err() != nil {
+				return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, dbCtx.Err()
 			}
-			records = append(records, cachedStepRecord{row: row, missingMeta: true})
+			if rowCap < int64(maxGenMetadataRow) {
+				diag.genBudgetTruncated = true
+			} else {
+				records = append(records, cachedStepRecord{row: row, missingMeta: true})
+			}
 			continue
+		}
+		genBytes += int64(len(raw))
+		if genBytes > maxGenMetadataTotalBytes {
+			diag.genBudgetTruncated = true
+			break
 		}
 		records = append(records, cachedStepRecord{
 			row:   row,
 			model: servedModel(raw),
 		})
 	}
-	return records, afterFP, consistent, false, nil
+	if err := dbCtx.Err(); err != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
+	}
+	return records, afterFP, diag, consistent, false, nil
 }
 
 func filterStepRecords(records []cachedStepRecord, since, now time.Time, accept func(call) bool) ([]call, int) {
@@ -852,12 +977,20 @@ func filterStepRecords(records []cachedStepRecord, since, now time.Time, accept 
 }
 
 func steps(ctx context.Context, path string, since, now time.Time, accept func(call) bool) ([]call, int, error) {
+	calls, diag, err := stepsWithDiag(ctx, path, since, now, accept)
+	return calls, diag.missingMeta, err
+}
+
+func stepsWithDiag(ctx context.Context, path string, since, now time.Time, accept func(call) bool) ([]call, stepReadDiag, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, stepReadDiag{}, err
+	}
 	fp, latestMod, err := statStepDB(path)
 	if err != nil {
-		return nil, 0, err
+		return nil, stepReadDiag{}, err
 	}
 	if latestMod.Before(since) {
-		return nil, 0, nil
+		return nil, stepReadDiag{}, nil
 	}
 
 	type acceptKey struct {
@@ -876,10 +1009,11 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 	}
 
 	cacheKey := stepCacheKey(path)
-	if cached, ok := globalStepDBCache.get(cacheKey, fp); ok {
+	if cached, cachedDiag, ok := globalStepDBCache.get(cacheKey, fp); ok {
 		calls, missingMeta := filterStepRecords(cached, since, now, checkAccept)
 		if missingMeta == 0 {
-			return calls, 0, nil
+			cachedDiag.missingMeta = 0
+			return calls, cachedDiag, nil
 		}
 	}
 
@@ -891,16 +1025,16 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return nil, 0, ctx.Err()
+				return nil, stepReadDiag{}, ctx.Err()
 			case <-timer.C:
 			}
 			backoff *= 3
 		}
-		records, snapFP, consistent, retryable, err := readStepRecordsOnce(ctx, path)
+		records, snapFP, diag, consistent, retryable, err := readStepRecordsOnce(ctx, path)
 		if err != nil {
 			lastErr = err
 			if !retryable || ctx.Err() != nil {
-				return nil, 0, lastErr
+				return nil, stepReadDiag{}, lastErr
 			}
 			continue
 		}
@@ -908,25 +1042,32 @@ func steps(ctx context.Context, path string, since, now time.Time, accept func(c
 			continue
 		}
 		calls, missingMeta := filterStepRecords(records, since, now, checkAccept)
+		diag.missingMeta = missingMeta
 		if missingMeta > 0 && attempt < stepsMaxAttempts-1 && ctx.Err() == nil {
 			continue
 		}
 		if consistent && missingMeta == 0 {
-			globalStepDBCache.put(cacheKey, snapFP, records)
+			globalStepDBCache.put(cacheKey, snapFP, records, diag)
 		}
-		return calls, missingMeta, nil
+		return calls, diag, nil
 	}
-	return nil, 0, lastErr
+	return nil, stepReadDiag{}, lastErr
 }
 
 type desktopProof struct {
 	Owner           string
 	From, At, Until int64
+	LogEvent        bool `json:"LogEvent,omitempty"`
 }
 
 func (record desktopProof) accepts(response, login string, row call) bool {
-	return record.Owner == digest(response+login) && record.From > 0 &&
-		record.From <= row.Began.UnixNano() && row.Began.UnixNano() <= record.At &&
+	if record.Owner != digest(response+login) || record.From <= 0 {
+		return false
+	}
+	if record.LogEvent {
+		return record.At > 0 && desktopLogEventAccepts(time.Unix(0, record.At), row)
+	}
+	return record.From <= row.Began.UnixNano() && row.Began.UnixNano() <= record.At &&
 		record.At <= row.End.UnixNano() && row.End.UnixNano() <= record.Until
 }
 
@@ -964,12 +1105,13 @@ func (dirs paths) desktopSources() []desktopSource {
 	}
 }
 
-func (dirs paths) loadAnchorsUnlocked() anchorBook {
+func (dirs paths) loadAnchorsUnlocked() (anchorBook, bool) {
 	var book anchorBook
-	if !readJSON(filepath.Join(dirs.data, anchorFile), 16<<20, &book) {
-		return anchorBook{}
+	migrated, err := dirs.loadMigrating(anchorFile, &book)
+	if err != nil || (migrated && book.Login == "") {
+		return anchorBook{}, false
 	}
-	return book
+	return book, migrated
 }
 
 func (dirs paths) loadAnchorsContext(ctx context.Context) anchorBook {
@@ -977,8 +1119,15 @@ func (dirs paths) loadAnchorsContext(ctx context.Context) anchorBook {
 	if err != nil {
 		return anchorBook{}
 	}
-	defer unlock()
-	return dirs.loadAnchorsUnlocked()
+	book, migrated := dirs.loadAnchorsUnlocked()
+	unlock()
+	if migrated {
+		if exUnlock, exErr := dirs.lockExclusive(ctx, desktopEvidenceLockFile, stateLockTimeout); exErr == nil {
+			_ = dirs.save(anchorFile, book)
+			exUnlock()
+		}
+	}
+	return book
 }
 
 func (dirs paths) loadAnchors() anchorBook {
@@ -1188,7 +1337,7 @@ func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard
 		return noEvidence
 	}
 	logPath := filepath.Join(root, "logs", "language_server.log")
-	book := dirs.loadAnchorsUnlocked()
+	book, _ := dirs.loadAnchorsUnlocked()
 	binding := anchorBinding(login)
 	if book.Login != binding {
 		book = anchorBook{Login: binding}
@@ -1238,7 +1387,7 @@ func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard
 	if os.MkdirAll(dirs.data, 0700) != nil {
 		return invalidStorage
 	}
-	return writeJSON(filepath.Join(dirs.data, anchorFile), book)
+	return dirs.save(anchorFile, book)
 }
 
 func (dirs paths) persistDesktopProofs(login string, calls map[string]call, at time.Time) error {
@@ -1282,9 +1431,9 @@ func (dirs paths) persistDesktopProofsContext(ctx context.Context, login string,
 	if len(allowed) == 0 {
 		return identityMissing
 	}
-	book := dirs.loadAnchorsUnlocked()
+	book, migrated := dirs.loadAnchorsUnlocked()
 	binding := anchorBinding(login)
-	dirty := false
+	dirty := migrated
 	if book.Login != binding {
 		book = anchorBook{Login: binding}
 		dirty = true
@@ -1355,6 +1504,134 @@ func (dirs paths) persistDesktopProofsContext(ctx context.Context, login string,
 		return nil
 	}
 	if dirs.login() != login {
+		return identityMissing
+	}
+	return dirs.save(anchorFile, book)
+}
+
+type desktopLogStamp struct {
+	login   string
+	size    int64
+	modTime int64
+}
+
+// persistDesktopLogProofs performs a lightweight scan of active desktop
+// language_server.log files and anchors newly observed direct ResponseIDs into
+// anchors.json so legitimate calls survive an unexpected restart or log rotation.
+func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]desktopLogStamp) error {
+	var member membership
+	if err := dirs.load(authorizationFile, &member); err != nil {
+		return err
+	}
+	viewOnly := member.Scope == (scope{})
+	if (!member.Scope.Desktop && !viewOnly) || now.UnixMilli() >= member.Permit.Until {
+		return nil
+	}
+	login := dirs.login()
+	if login == "" || !member.Permit.matches(login, now.UnixMilli()) {
+		return identityMissing
+	}
+	since := time.UnixMilli(member.Permit.usageFrom())
+	if viewOnly {
+		if viewSince := now.Add(-time.Duration(week) * time.Millisecond); viewSince.Before(since) {
+			since = viewSince
+		}
+	}
+	binding := anchorBinding(login)
+	for _, src := range dirs.desktopSources() {
+		logPath := filepath.Join(src.root, "logs", "language_server.log")
+		info, err := os.Lstat(logPath)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxDesktopLogBytes {
+			continue
+		}
+		stamp := desktopLogStamp{
+			login:   login,
+			size:    info.Size(),
+			modTime: info.ModTime().UnixNano(),
+		}
+		if seenLogs != nil && seenLogs[src.root] == stamp {
+			continue
+		}
+		res := desktopLogOwnership(src.root, login, since, now)
+		if len(res.verified) == 0 {
+			if seenLogs != nil && desktopProfileEmail(src.root) == login {
+				seenLogs[src.root] = stamp
+			}
+			continue
+		}
+		if err := dirs.persistDesktopLogEntries(src.root, login, binding, res.verified, now); err != nil {
+			continue
+		}
+		if seenLogs != nil {
+			seenLogs[src.root] = stamp
+		}
+	}
+	return nil
+}
+
+func (dirs paths) persistDesktopLogEntries(root, login, binding string, verified map[string]time.Time, now time.Time) error {
+	handle, err := dirs.lockNamed("desktop-evidence.lock")
+	if err != nil {
+		return err
+	}
+	defer closeLock(handle)
+	if dirs.login() != login || desktopProfileEmail(root) != login {
+		return identityMissing
+	}
+	book := dirs.loadAnchors()
+	dirty := false
+	if book.Login != binding {
+		book = anchorBook{Login: binding}
+		dirty = true
+	}
+	if book.Pending == nil {
+		book.Pending = map[string]desktopInvocation{}
+	}
+	if book.Proofs == nil {
+		book.Proofs = map[string]desktopProof{}
+	}
+	for key, item := range book.Pending {
+		if now.Sub(time.Unix(0, item.Started)) > time.Hour {
+			delete(book.Pending, key)
+			dirty = true
+		}
+	}
+	for key, item := range book.Proofs {
+		if now.Sub(time.Unix(0, item.At)) > desktopProofMaxAge {
+			delete(book.Proofs, key)
+			dirty = true
+		}
+	}
+	for rawID, event := range verified {
+		if rawID == "" || event.IsZero() || now.Sub(event) > desktopProofMaxAge {
+			continue
+		}
+		id := digest(rawID)
+		if _, exists := book.Proofs[id]; exists {
+			continue
+		}
+		from := event.Add(-desktopLogSkew).UnixNano()
+		at := event.UnixNano()
+		until := event.Add(desktopLogSkew).UnixNano()
+		if from <= 0 || at < from || until < at {
+			continue
+		}
+		book.Proofs[id] = desktopProof{
+			Owner:    digest(id + login),
+			From:     from,
+			At:       at,
+			Until:    until,
+			LogEvent: true,
+		}
+		dirty = true
+	}
+	if evictOldestProofs(book.Proofs, maxDesktopProofs) {
+		dirty = true
+	}
+	if !dirty {
+		return nil
+	}
+	if dirs.login() != login || desktopProfileEmail(root) != login {
 		return identityMissing
 	}
 	if os.MkdirAll(dirs.data, 0700) != nil {
@@ -1498,9 +1775,7 @@ func desktopLogEventAccepts(event time.Time, row call) bool {
 }
 
 type desktopLogResult struct {
-	verified    map[string]time.Time
-	logStart    time.Time
-	cleanPreLog bool
+	verified map[string]time.Time
 }
 
 func checkDesktopOverlongChunk(data []byte, overlongForeign, overlongBoundary, isAuthModule, hasSignOut *bool) {
@@ -1567,11 +1842,9 @@ func scanOverlongDesktopLine(reader *bufio.Reader, firstChunk []byte, scanned *i
 }
 
 // desktopLogOwnership returns desktop ResponseIDs recorded in language_server.log
-// after the most recent account-continuity boundary (login/logout/switch), along
-// with logStart and cleanPreLog (true only when the entire log observed zero
-// auth boundaries and zero foreign auth events while app_storage.json stayed
-// bound to login). Fail-closed on missing or mismatched profile, symlink log,
-// or conflicting duplicate entries.
+// after the most recent account-continuity boundary (login/logout/switch) while
+// app_storage.json stays bound to login. Fail-closed on missing or mismatched
+// profile, symlink/oversized log, or conflicting duplicate entries.
 func desktopLogOwnership(root, login string, since, now time.Time) desktopLogResult {
 	login = normalize(login)
 	if login == "" || desktopProfileEmail(root) != login {
@@ -1591,9 +1864,6 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 	reader := bufio.NewReaderSize(file, desktopLogBufBytes)
 	seen := map[string]time.Time{}
 	authState := desktopAuthDefaultTrusted
-	hadBoundary := false
-	hadForeign := false
-	var logStart time.Time
 	minEvent := since.Add(-desktopLogSkew)
 	maxEvent := now.Add(desktopLogSkew)
 	var scanned int64
@@ -1605,26 +1875,15 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 			return desktopLogResult{}
 		}
 		if errors.Is(readErr, bufio.ErrBufferFull) {
-			if trimmed := trimDesktopLogLine(line); len(trimmed) > 0 {
-				if stamp := desktopLineTime.FindSubmatch(trimmed); stamp != nil {
-					if ts, ok := parseDesktopTime(stamp[1], now); ok && !ts.After(maxEvent) {
-						if logStart.IsZero() || ts.Before(logStart) {
-							logStart = ts
-						}
-					}
-				}
-			}
 			overlongForeign, overlongBoundary, overErr := scanOverlongDesktopLine(reader, line, &scanned, maxDesktopLogBytes, nil)
 			if overlongForeign {
 				authState = advanceDesktopAuthState(authState, desktopAuthForeign)
 				clear(seen)
-				hadForeign = true
 			} else if overlongBoundary {
 				// advanceDesktopAuthState keeps desktopAuthForeignBlocked sticky across
 				// overlong boundary lines so we stay fail-closed.
 				authState = advanceDesktopAuthState(authState, desktopAuthBoundary)
 				clear(seen)
-				hadBoundary = true
 			}
 			if errors.Is(overErr, io.EOF) {
 				break
@@ -1645,22 +1904,13 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 		if len(trimmed) == 0 {
 			continue
 		}
-		if stamp := desktopLineTime.FindSubmatch(trimmed); stamp != nil {
-			if ts, ok := parseDesktopTime(stamp[1], now); ok && !ts.After(maxEvent) {
-				if logStart.IsZero() || ts.Before(logStart) {
-					logStart = ts
-				}
-			}
-		}
 		ev := classifyDesktopAuth(trimmed, login)
 		authState = advanceDesktopAuthState(authState, ev)
 		switch ev {
 		case desktopAuthBoundary:
 			clear(seen)
-			hadBoundary = true
 		case desktopAuthForeign:
 			clear(seen)
-			hadForeign = true
 		case desktopAuthSame:
 		case desktopAuthNone:
 			if authState != desktopAuthForeignBlocked && bytes.Contains(trimmed, []byte(" ResponseID: ")) {
@@ -1686,9 +1936,7 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 		return desktopLogResult{}
 	}
 	return desktopLogResult{
-		verified:    seen,
-		logStart:    logStart,
-		cleanPreLog: !hadBoundary && !hadForeign && !logStart.IsZero(),
+		verified: seen,
 	}
 }
 
@@ -1735,10 +1983,11 @@ func (book anchorBook) addDesktop(raw []byte, login string, priorState desktopAu
 					mergedUntil = until.UnixNano()
 				}
 				book.Proofs[id] = desktopProof{
-					Owner: owner,
-					From:  mergedFrom,
-					At:    previous.At,
-					Until: mergedUntil,
+					Owner:    owner,
+					From:     mergedFrom,
+					At:       previous.At,
+					Until:    mergedUntil,
+					LogEvent: previous.LogEvent,
 				}
 				continue
 			}
@@ -1794,10 +2043,19 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 
 func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, login string, book anchorBook, since, now time.Time) (map[string]call, map[string]int, map[string]bool) {
 	skips := map[string]int{}
+	if audit := runEnvAudit(); audit.Blocked {
+		skips[proxyEnvBlocked.Error()]++
+		return map[string]call{}, skips, nil
+	}
+	rejectedIDs := map[string]bool{}
 	owners := map[string]string{}
 	var sources []string
 	if selected.CLI {
-		sources = dirs.cliDirs()
+		if detectEnvSignInOverride(environSource()) != "" {
+			skips["env-signin-override"]++
+		} else {
+			sources = dirs.cliDirs()
+		}
 	}
 	for _, dir := range sources {
 		folder := filepath.Join(dir, "log")
@@ -1813,10 +2071,24 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 			if err != nil || info.ModTime().Before(since) {
 				continue
 			}
-			ids, valid := logIDs(filepath.Join(folder, file.Name()), login)
+			ids, valid, authConflict := scanCLILog(filepath.Join(folder, file.Name()), login)
 			for _, id := range ids {
-				if owner, exists := owners[id]; !valid || exists && owner != dir {
+				if authConflict {
 					owners[id] = ""
+					if id != "" {
+						rejectedIDs[id] = true
+					}
+					continue
+				}
+				if !valid {
+					owners[id] = ""
+					continue
+				}
+				if owner, exists := owners[id]; exists && owner != dir {
+					owners[id] = ""
+					if owner != "" && id != "" {
+						rejectedIDs[id] = true
+					}
 				} else {
 					owners[id] = dir
 				}
@@ -1849,7 +2121,7 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 	}
 	bound := book.Login != "" && book.Login == anchorBinding(login)
 	found := map[string]call{}
-	conflictedIDs := map[string]bool{}
+	dbFilesScanned := 0
 	for _, dir := range sources {
 		desktopRoot, isDesktop := desktopRoots[dir]
 		dl := desktopLogs[dir]
@@ -1862,12 +2134,20 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 			if !file.Type().IsRegular() || !strings.HasSuffix(file.Name(), ".db") {
 				continue
 			}
+			if dbFilesScanned >= maxConversationDBFiles {
+				skips["db-limit"]++
+				continue
+			}
+			dbFilesScanned++
 			accept := func(row call) bool {
 				if owner, exists := owners[row.ID]; exists {
 					if owner == dir {
 						return true
 					}
 					skips["foreign-owner"]++
+					if owner != "" && row.ID != "" {
+						rejectedIDs[row.ID] = true
+					}
 					return false
 				}
 				if isDesktop {
@@ -1878,27 +2158,33 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 					if saved[response].accepts(response, login, row) {
 						return true
 					}
-					if event, inLog := dl.verified[row.ID]; inLog {
-						if desktopLogEventAccepts(event, row) {
-							return true
-						}
-					} else if dl.cleanPreLog && !row.End.After(dl.logStart.Add(desktopLogSkew)) {
+					if event, inLog := dl.verified[row.ID]; inLog && desktopLogEventAccepts(event, row) {
 						return true
 					}
 				}
 				skips["unverified-conversation"]++
 				return false
 			}
-			rows, missingMeta, err := steps(ctx, filepath.Join(folder, file.Name()), since, now, accept)
+			rows, diag, err := stepsWithDiag(ctx, filepath.Join(folder, file.Name()), since, now, accept)
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, skips, nil
 				}
-				skips["db-read-error"]++
+				if errors.Is(err, context.DeadlineExceeded) {
+					skips["db-timeout"]++
+				} else {
+					skips["db-read-error"]++
+				}
 				continue
 			}
-			if missingMeta > 0 {
-				skips["gen-metadata-missing"] += missingMeta
+			if diag.missingMeta > 0 {
+				skips["gen-metadata-missing"] += diag.missingMeta
+			}
+			if diag.stepsTruncated {
+				skips["steps-row-limit"]++
+			}
+			if diag.genBudgetTruncated {
+				skips["gen-metadata-budget"]++
 			}
 			for _, row := range rows {
 				if isDesktop {
@@ -1907,18 +2193,20 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 				if prior, ok := found[row.ID]; ok && (prior.Model != row.Model || prior.tokens != row.tokens || !prior.At.Equal(row.At)) {
 					row.Model = ""
 					skips["conflicting-duplicate"]++
-					conflictedIDs[row.ID] = true
+					if row.ID != "" {
+						rejectedIDs[row.ID] = true
+					}
 				}
 				found[row.ID] = row
 			}
 		}
 	}
 	for id, row := range found {
-		if row.Model == "" {
+		if row.Model == "" || rejectedIDs[id] {
 			delete(found, id)
 		}
 	}
-	return found, skips, conflictedIDs
+	return found, skips, rejectedIDs
 }
 
 type verifiedCallBook struct {
@@ -1932,8 +2220,12 @@ func verifiedCallsBinding(login string) string {
 
 func (dirs paths) loadVerifiedCalls() (verifiedCallBook, bool) {
 	var book verifiedCallBook
-	if !readJSON(filepath.Join(dirs.data, verifiedCallsFile), 32<<20, &book) {
+	migrated, err := dirs.loadMigrating(verifiedCallsFile, &book)
+	if err != nil || (migrated && book.Login == "") {
 		return verifiedCallBook{}, false
+	}
+	if migrated {
+		_ = dirs.save(verifiedCallsFile, book)
 	}
 	return book, true
 }
@@ -1980,18 +2272,32 @@ func sanitizeVerifiedCall(id string, row call) (call, bool) {
 	}, true
 }
 
-func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]call, conflictedIDs map[string]bool, since, now time.Time) map[string]call {
-	merged, err := dirs.mergeAndPersistVerifiedCallsWithErr(context.Background(), login, live, conflictedIDs, since, now)
+func filterRejectedLiveCalls(live map[string]call, rejectedIDs map[string]bool) map[string]call {
+	if len(rejectedIDs) == 0 || len(live) == 0 {
+		return live
+	}
+	filtered := make(map[string]call, len(live))
+	for id, row := range live {
+		if rejectedIDs[id] {
+			continue
+		}
+		filtered[id] = row
+	}
+	return filtered
+}
+
+func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]call, rejectedIDs map[string]bool, since, now time.Time) map[string]call {
+	merged, err := dirs.mergeAndPersistVerifiedCallsWithErr(context.Background(), login, live, rejectedIDs, since, now)
 	if err != nil {
 		return nil
 	}
 	return merged
 }
 
-func (dirs paths) mergeAndPersistVerifiedCallsWithErr(ctx context.Context, login string, live map[string]call, conflictedIDs map[string]bool, since, now time.Time) (map[string]call, error) {
+func (dirs paths) mergeAndPersistVerifiedCallsWithErr(ctx context.Context, login string, live map[string]call, rejectedIDs map[string]bool, since, now time.Time) (map[string]call, error) {
 	login = normalize(login)
 	if login == "" {
-		return live, nil
+		return filterRejectedLiveCalls(live, rejectedIDs), nil
 	}
 	unlock, err := dirs.lockExclusive(ctx, verifiedCallsLockFile, stateLockTimeout)
 	if err != nil {
@@ -1999,7 +2305,7 @@ func (dirs paths) mergeAndPersistVerifiedCallsWithErr(ctx context.Context, login
 	}
 	defer unlock()
 	if dirs.login() != login {
-		return live, nil
+		return filterRejectedLiveCalls(live, rejectedIDs), nil
 	}
 	binding := verifiedCallsBinding(login)
 	path := filepath.Join(dirs.data, verifiedCallsFile)
@@ -2020,7 +2326,7 @@ func (dirs paths) mergeAndPersistVerifiedCallsWithErr(ctx context.Context, login
 
 	merged := make(map[string]call, len(live))
 	for id, row := range book.Calls {
-		if conflictedIDs[id] {
+		if rejectedIDs[id] {
 			delete(book.Calls, id)
 			dirty = true
 			continue
@@ -2036,7 +2342,7 @@ func (dirs paths) mergeAndPersistVerifiedCallsWithErr(ctx context.Context, login
 		}
 	}
 	for id, row := range live {
-		if conflictedIDs[id] || id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
+		if rejectedIDs[id] || id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
 			continue
 		}
 		if row.ID == "" {
@@ -2047,13 +2353,13 @@ func (dirs paths) mergeAndPersistVerifiedCallsWithErr(ctx context.Context, login
 
 	cutoff := now.Add(-verifiedCallMaxAge)
 	for id, row := range book.Calls {
-		if row.At.Before(cutoff) {
+		if rejectedIDs[id] || row.At.Before(cutoff) {
 			delete(book.Calls, id)
 			dirty = true
 		}
 	}
 	for id, row := range live {
-		if conflictedIDs[id] {
+		if rejectedIDs[id] {
 			continue
 		}
 		clean, ok := sanitizeVerifiedCall(id, row)
@@ -2073,43 +2379,32 @@ func (dirs paths) mergeAndPersistVerifiedCallsWithErr(ctx context.Context, login
 		dirty = true
 	}
 	if dirty && dirs.login() == login {
-		if os.MkdirAll(dirs.data, 0700) == nil {
-			_ = writeJSON(path, book)
-		}
+		_ = dirs.save(verifiedCallsFile, book)
 	}
 	return merged, nil
 }
 
-func (dirs paths) mergeVerifiedCallsReadOnly(login string, live map[string]call, conflictedIDs map[string]bool, since, now time.Time) map[string]call {
-	return dirs.mergeVerifiedCallsReadOnlyContext(context.Background(), login, live, conflictedIDs, since, now)
+func (dirs paths) mergeVerifiedCallsReadOnly(login string, live map[string]call, rejectedIDs map[string]bool, since, now time.Time) map[string]call {
+	return dirs.mergeVerifiedCallsReadOnlyContext(context.Background(), login, live, rejectedIDs, since, now)
 }
 
-func (dirs paths) mergeVerifiedCallsReadOnlyContext(ctx context.Context, login string, live map[string]call, conflictedIDs map[string]bool, since, now time.Time) map[string]call {
+func (dirs paths) mergeVerifiedCallsReadOnlyContext(ctx context.Context, login string, live map[string]call, rejectedIDs map[string]bool, since, now time.Time) map[string]call {
 	login = normalize(login)
 	if login == "" || dirs.login() != login {
-		return live
+		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
 	unlock, err := dirs.lockShared(ctx, verifiedCallsLockFile, stateLockTimeout)
 	if err != nil {
-		return live
+		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
 	defer unlock()
 	book, loaded := dirs.loadVerifiedCalls()
 	if !loaded || book.Login != verifiedCallsBinding(login) || len(book.Calls) == 0 {
-		if len(conflictedIDs) == 0 {
-			return live
-		}
-		filtered := make(map[string]call, len(live))
-		for id, row := range live {
-			if !conflictedIDs[id] {
-				filtered[id] = row
-			}
-		}
-		return filtered
+		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
 	merged := make(map[string]call, len(live))
 	for id, row := range book.Calls {
-		if conflictedIDs[id] {
+		if rejectedIDs[id] {
 			continue
 		}
 		clean, ok := sanitizeVerifiedCall(id, row)
@@ -2121,7 +2416,7 @@ func (dirs paths) mergeVerifiedCallsReadOnlyContext(ctx context.Context, login s
 		}
 	}
 	for id, row := range live {
-		if conflictedIDs[id] || id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
+		if rejectedIDs[id] || id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
 			continue
 		}
 		if row.ID == "" {

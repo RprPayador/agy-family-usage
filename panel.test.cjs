@@ -40,7 +40,8 @@ function sample() {
   return {local, report, personal};
 }
 
-async function openPanel(context, engine, initial) {
+async function openPanel(context, engine, initial, options = {}) {
+  const { useMessagePort = false, panelToken = "" } = options;
   const browser = await (engine === "webkit" ? webkit : chromium).launch({headless:true});
   context.after(() => browser.close());
   const page = await browser.newPage({viewport:{width:1080, height:920}, colorScheme:"light", timezoneId:"Asia/Shanghai", offline:true});
@@ -50,20 +51,45 @@ async function openPanel(context, engine, initial) {
   page.on("request", request => errors.push(request.url()));
   context.after(() => assert.deepEqual(errors, []));
   await page.setContent(`<style>*{border:0;margin:0}iframe{width:100%;display:block}</style><iframe sandbox="allow-scripts"></iframe>`);
-  await page.evaluate(({html, initial}) => {
+  let html = await fs.readFile(path.join(__dirname, "panel.html"), "utf8");
+  if (panelToken) html = html.replace("__AGY_PANEL_TOKEN__", panelToken);
+  await page.evaluate(({html, initial, useMessagePort}) => {
     window.data = initial;
+    window.nextError = null;
     window.actions = [];
+    window.wildcardMessages = [];
     const panel = document.querySelector("iframe");
-    addEventListener("message", event => {
-      const {method, params, id} = event.data;
+    let channel = null;
+    const handleMessage = (msg, reply) => {
+      const {method, params, id} = msg;
       if (method === "ui/notifications/size-changed") panel.height = params.height;
       if (method === "tools/call") actions.push(params);
       if (id == null) return;
-      const result = method === "ui/initialize" ? {} : {structuredContent:window.data};
-      panel.contentWindow.postMessage({jsonrpc:"2.0", id, result}, "*");
+      if (method === "ui/initialize") {
+        if (useMessagePort) {
+          channel = new MessageChannel();
+          channel.port1.onmessage = e => handleMessage(e.data, payload => channel.port1.postMessage(payload));
+          channel.port1.start();
+          panel.contentWindow.postMessage({jsonrpc:"2.0", id, result:{}}, "*", [channel.port2]);
+        } else {
+          reply({jsonrpc:"2.0", id, result:{}});
+        }
+        return;
+      }
+      if (window.nextError) {
+        const error = window.nextError;
+        window.nextError = null;
+        reply({jsonrpc:"2.0", id, error});
+        return;
+      }
+      reply({jsonrpc:"2.0", id, result:{structuredContent:window.data}});
+    };
+    addEventListener("message", event => {
+      window.wildcardMessages.push(event.data);
+      handleMessage(event.data, payload => panel.contentWindow.postMessage(payload, "*"));
     });
     panel.srcdoc = html;
-  }, {html:await fs.readFile(path.join(__dirname, "panel.html"), "utf8"), initial});
+  }, {html, initial, useMessagePort});
   const frame = page.frameLocator("iframe");
   const find = selector => frame.locator(selector);
   const button = name => frame.getByRole("button", {name, exact:true});
@@ -962,5 +988,77 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.ok(await find("#setup").isVisible());
     assert.ok(await find("#family").isHidden());
     assert.ok(await find("#personal").isHidden());
+  });
+
+  test(`${engine} allows join, sync, and leave with panelToken in standard opaque-origin sandbox without MessagePort`, async context => {
+    const token = "b".repeat(64);
+    const off = { local: { state: "off" } };
+    const { page, find, next } = await openPanel(context, engine, off, { useMessagePort: false, panelToken: token });
+    assert.ok(await find("#setup").isVisible());
+    const invite = "https://family.test/#" + "d".repeat(80);
+    await next(sample());
+    await find("#invite").fill(invite);
+    await find("#join").click();
+    await find("#membership").waitFor();
+    await find("#syncNow").click();
+    await find("#syncNow:enabled").waitFor();
+    await find("#refresh").click();
+    await find("#refresh:enabled").waitFor();
+    await find("#leave").click();
+    await next(off);
+    await find("#leaveYes").click();
+    await find("#setup").waitFor();
+    const args = await page.evaluate(() => window.actions.map(a => a.arguments));
+    assert.deepEqual(args, [
+      { op: "status" },
+      { op: "join", invite, panelToken: token },
+      { op: "sync", panelToken: token },
+      { op: "status" },
+      { op: "leave", consent: true, panelToken: token }
+    ]);
+  });
+
+  test(`${engine} locks onto MessagePort when host provides MessageChannel and attaches panelToken to write actions only`, async context => {
+    const token = "a".repeat(64);
+    const off = { local: { state: "off" } };
+    const { page, find, next } = await openPanel(context, engine, off, { useMessagePort: true, panelToken: token });
+    const invite = "https://family.test/#" + "e".repeat(80);
+    await next(sample());
+    await find("#invite").fill(invite);
+    await find("#join").click();
+    await find("#membership").waitFor();
+    await find("#syncNow").click();
+    await find("#syncNow:enabled").waitFor();
+    await find("#refresh").click();
+    await find("#refresh:enabled").waitFor();
+    await find("#leave").click();
+    await next(off);
+    await find("#leaveYes").click();
+    await find("#setup").waitFor();
+    const args = await page.evaluate(() => window.actions.map(a => a.arguments));
+    assert.deepEqual(args, [
+      { op: "status" },
+      { op: "join", invite, panelToken: token },
+      { op: "sync", panelToken: token },
+      { op: "status" },
+      { op: "leave", consent: true, panelToken: token }
+    ]);
+    const sentText = JSON.stringify(await page.evaluate(() => window.wildcardMessages));
+    assert.ok(!sentText.includes("e".repeat(64)), "invite secret must not use wildcard postMessage when MessagePort is locked");
+  });
+
+  test(`${engine} shows clear session-expiry guidance when write action fails with -32001`, async context => {
+    const token = "c".repeat(64);
+    const { page, find } = await openPanel(context, engine, sample(), { useMessagePort: false, panelToken: token });
+    await find("#family").waitFor();
+    await page.evaluate(() => {
+      window.nextError = { code: -32001, message: "Unauthorized panel action" };
+    });
+    await find("#syncNow").click();
+    await find("#syncNow:enabled").waitFor();
+    const stateText = await find("#state").innerText();
+    assert.match(stateText, /会话令牌已失效/);
+    assert.match(stateText, /重新打开|刷新面板/);
+    assert.ok(await find("#family").isVisible(), "existing report should remain visible on -32001");
   });
 }

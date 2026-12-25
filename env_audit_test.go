@@ -1,0 +1,524 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func stubAuditSources(t *testing.T, hosts []byte, winINet winINetProxyConfig) {
+	t.Helper()
+	prevHosts := hostsFileReader
+	prevWinINet := winINetProxyProbe
+	hostsFileReader = func() ([]byte, error) { return hosts, nil }
+	winINetProxyProbe = func() (winINetProxyConfig, error) { return winINet, nil }
+	t.Cleanup(func() {
+		hostsFileReader = prevHosts
+		winINetProxyProbe = prevWinINet
+	})
+}
+
+func seedVerifiedCall(t *testing.T, dirs paths, now time.Time, responseID string) {
+	t.Helper()
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(t, cli, account, responseID)
+	writeStep(t, cli, "conv-audit", responseID, "gemini-4-neon-d", now.Add(-5*time.Minute), tokens{Input: 1000, Output: 200})
+}
+
+func seedVerifiedDesktopCall(t *testing.T, dirs paths, now time.Time, responseID string) {
+	t.Helper()
+	t1 := now.Add(-4 * time.Minute).Truncate(time.Second)
+	writeDesktopProfile(t, dirs, account)
+	writeDesktopLog(t, dirs, desktopResponseLine(t1.Add(200*time.Millisecond), responseID))
+	desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
+	writeStep(t, desktop, "conv-desktop-audit", responseID, "gemini-4-neon-d", t1, tokens{Input: 2000, Output: 400})
+}
+
+func TestEnvSignInOverridesScopedToCLIAndPreserveDesktop(t *testing.T) {
+	for _, envName := range agyEnvSignIns {
+		t.Run(envName, func(t *testing.T) {
+			stubAuditSources(t, nil, winINetProxyConfig{})
+			now := time.Now()
+			dirs, _, family := joinedPanel(t, now)
+			seedVerifiedCall(t, dirs, now, "response-env-signin-cli-1")
+
+			// Whitespace-only values must NOT block cliLogin() or dirs.login().
+			t.Setenv(envName, "   \t\n  ")
+			if got := dirs.login(); got != account {
+				t.Fatalf("whitespace-only %s unexpectedly cleared login: got %q, want %q", envName, got, account)
+			}
+			if got := dirs.cliLogin(); got != account {
+				t.Fatalf("whitespace-only %s unexpectedly cleared cliLogin: got %q, want %q", envName, got, account)
+			}
+
+			// Non-empty value must clear cliLogin() and block CLI-only syncRun,
+			// while preserving dirs.login() for Antigravity Desktop keyring attribution.
+			secretVal := "super-secret-value-for-" + envName
+			t.Setenv(envName, secretVal)
+			if got := dirs.cliLogin(); got != "" {
+				t.Fatalf("expected empty cliLogin when %s is set, got %q", envName, got)
+			}
+			if got := dirs.login(); got != account {
+				t.Fatalf("expected dirs.login() to preserve keyring identity %q when %s is set, got %q", account, envName, got)
+			}
+
+			// CLI-only evidence must skip CLI sources.
+			cliCalls, cliSkips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+			if len(cliCalls) != 0 || cliSkips["env-signin-override"] != 1 {
+				t.Fatalf("expected CLI evidence skipped under %s, got calls=%d skips=%v", envName, len(cliCalls), cliSkips)
+			}
+
+			// CLI-only scope syncRun must stop with identity and 0 uploads.
+			st := dirs.syncRun(true)
+			if st.State != identityMissing.Error() {
+				t.Fatalf("expected state %q for CLI-only scope when %s is set, got %+v", identityMissing.Error(), envName, st)
+			}
+			if len(family.uploads) != 0 {
+				t.Fatalf("expected 0 uploads for CLI-only scope when %s is set, got %d", envName, len(family.uploads))
+			}
+			raw, _ := json.Marshal(st)
+			if strings.Contains(string(raw), secretVal) {
+				t.Fatalf("status JSON leaked secret value for %s: %s", envName, string(raw))
+			}
+
+			// Combined CLI+Desktop scope must preserve Desktop attribution and sync normally,
+			// skipping only CLI evidence.
+			desktopDirs := testPaths(t)
+			stubIdentity(t, account)
+			desktopFamily := newFakeFamily(now)
+			srv := httptest.NewServer(desktopFamily)
+			t.Cleanup(srv.Close)
+			if _, err := desktopDirs.join(srv.URL+"#"+desktopFamily.secret+desktopFamily.permit.Code, scope{CLI: true, Desktop: true}); err != nil {
+				t.Fatal(err)
+			}
+			cacheQuota(t, desktopDirs, now)
+			seedVerifiedCall(t, desktopDirs, now, "response-env-signin-cli-ignored")
+			seedVerifiedDesktopCall(t, desktopDirs, now, "response-env-signin-desktop-ok")
+
+			bothCalls, bothSkips := desktopDirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+			if len(bothCalls) != 1 || bothCalls["response-env-signin-desktop-ok"].ID == "" {
+				t.Fatalf("expected only desktop call to be collected under %s, got %+v", envName, bothCalls)
+			}
+			if bothSkips["env-signin-override"] != 1 {
+				t.Fatalf("expected env-signin-override skip when CLI is skipped under %s, got %v", envName, bothSkips)
+			}
+
+			desktopSt := desktopDirs.syncRun(true)
+			if desktopSt.State != "sent" {
+				t.Fatalf("expected desktop+CLI syncRun to succeed via desktop attribution under %s, got %+v", envName, desktopSt)
+			}
+			if len(desktopFamily.uploads) != 1 {
+				t.Fatalf("expected 1 upload for desktop+CLI scope under %s, got %d", envName, len(desktopFamily.uploads))
+			}
+			if !slices.Contains(desktopSt.Audit, "env-signin:"+envName) {
+				t.Fatalf("expected env-signin:%s in Audit, got %v", envName, desktopSt.Audit)
+			}
+			desktopRaw, _ := json.Marshal(desktopSt)
+			if strings.Contains(string(desktopRaw), secretVal) {
+				t.Fatalf("desktop status JSON leaked secret value for %s: %s", envName, string(desktopRaw))
+			}
+		})
+	}
+}
+
+func TestAuditBlocksEndpointOverrides(t *testing.T) {
+	blockingVars := []struct {
+		name      string
+		value     string
+		wantSkip  string
+		wantAudit string
+	}{
+		{"CODE_ASSIST_ENDPOINT", "https://proxy.example.invalid", "env-endpoint-override", "endpoint-override:CODE_ASSIST_ENDPOINT"},
+		{"GOOGLE_GEMINI_BASE_URL", "https://proxy.example.invalid/v1", "env-endpoint-override", "endpoint-override:GOOGLE_GEMINI_BASE_URL"},
+		{"GEMINI_API_BASE_URL", "http://127.0.0.1:8080", "env-endpoint-override", "endpoint-override:GEMINI_API_BASE_URL"},
+	}
+
+	for _, tc := range blockingVars {
+		t.Run(tc.name, func(t *testing.T) {
+			stubAuditSources(t, nil, winINetProxyConfig{})
+			now := time.Now()
+			dirs, _, family := joinedPanel(t, now)
+			seedVerifiedCall(t, dirs, now, "response-blocked-1")
+
+			t.Setenv(tc.name, tc.value)
+
+			res := runEnvAudit()
+			if !res.Blocked {
+				t.Fatalf("expected audit to block when %s is set: %+v", tc.name, res)
+			}
+			if !slices.Contains(res.Reasons, tc.wantAudit) {
+				t.Fatalf("expected reason %q, got %v", tc.wantAudit, res.Reasons)
+			}
+
+			// evidence() must refuse collection when blocked.
+			calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+			if len(calls) != 0 || skips[proxyEnvBlocked.Error()] == 0 {
+				t.Fatalf("expected evidence() to block, got calls=%d skips=%v", len(calls), skips)
+			}
+
+			// syncRun() must abort before uploading and report proxy-env-blocked.
+			st := dirs.syncRun(true)
+			if st.State != proxyEnvBlocked.Error() {
+				t.Fatalf("expected state %q, got %+v", proxyEnvBlocked.Error(), st)
+			}
+			if st.Skipped[proxyEnvBlocked.Error()] != 1 || st.Skipped[tc.wantSkip] != 1 {
+				t.Fatalf("unexpected skip counts: %+v", st.Skipped)
+			}
+			if !slices.Contains(st.Audit, tc.wantAudit) {
+				t.Fatalf("expected audit summary to include %q, got %v", tc.wantAudit, st.Audit)
+			}
+			if len(family.uploads) != 0 {
+				t.Fatalf("expected 0 uploads when blocked by %s, got %d", tc.name, len(family.uploads))
+			}
+			raw, _ := json.Marshal(st)
+			if strings.Contains(string(raw), tc.value) {
+				t.Fatalf("status JSON leaked raw env value %q: %s", tc.value, string(raw))
+			}
+		})
+	}
+}
+
+func TestAuditRecordsCustomCAWithoutBlocking(t *testing.T) {
+	caVars := []struct {
+		name      string
+		value     string
+		wantAudit string
+	}{
+		{"SSL_CERT_FILE", "/opt/conda/ssl/cacert.pem", "custom-ca:SSL_CERT_FILE"},
+		{"NODE_EXTRA_CA_CERTS", "/etc/ssl/corp-root.pem", "custom-ca:NODE_EXTRA_CA_CERTS"},
+		{"REQUESTS_CA_BUNDLE", "/usr/local/share/ca-bundle.crt", "custom-ca:REQUESTS_CA_BUNDLE"},
+	}
+
+	for _, tc := range caVars {
+		t.Run(tc.name, func(t *testing.T) {
+			stubAuditSources(t, nil, winINetProxyConfig{})
+			now := time.Now()
+			dirs, _, family := joinedPanel(t, now)
+			seedVerifiedCall(t, dirs, now, "response-custom-ca-ok-1")
+
+			t.Setenv(tc.name, tc.value)
+
+			res := runEnvAudit()
+			if res.Blocked {
+				t.Fatalf("expected custom CA env %s to be non-blocking, got %+v", tc.name, res)
+			}
+			if !slices.Contains(res.CustomCAVars, tc.name) || !slices.Contains(res.Signals, tc.wantAudit) {
+				t.Fatalf("expected %q recorded in CustomCAVars/Signals, got %+v", tc.wantAudit, res)
+			}
+
+			// evidence() must still collect verified calls when custom CA env is set.
+			calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+			if len(calls) != 1 || skips[proxyEnvBlocked.Error()] != 0 {
+				t.Fatalf("expected evidence() to collect call under %s, got calls=%d skips=%v", tc.name, len(calls), skips)
+			}
+
+			// syncRun() must succeed and record the non-blocking audit signal without leaking the path.
+			st := dirs.syncRun(true)
+			if st.State != "sent" {
+				t.Fatalf("expected syncRun() to succeed under %s, got %+v", tc.name, st)
+			}
+			if len(family.uploads) != 1 {
+				t.Fatalf("expected 1 upload under %s, got %d", tc.name, len(family.uploads))
+			}
+			if !slices.Contains(st.Audit, tc.wantAudit) {
+				t.Fatalf("expected status.Audit to include %q, got %v", tc.wantAudit, st.Audit)
+			}
+			raw, _ := json.Marshal(st)
+			if strings.Contains(string(raw), tc.value) {
+				t.Fatalf("status JSON leaked raw CA path %q: %s", tc.value, string(raw))
+			}
+		})
+	}
+}
+
+func TestPolicyNegotiationProxyEnvBlockedStateFallback(t *testing.T) {
+	now := time.Now()
+	permit := testPermit(now)
+	upload := strings.Repeat("b", 64)
+
+	runCase := func(t *testing.T, acceptProxyBlocked bool, wantStates []string) {
+		t.Helper()
+		var mu sync.Mutex
+		var states []string
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			if req.URL.Path != "/v1/policy" || req.Method != http.MethodPost {
+				rw.WriteHeader(http.StatusNotFound)
+				return
+			}
+			body, _ := io.ReadAll(io.LimitReader(req.Body, 8192))
+			var hello clientHello
+			if !strict(body, &hello) {
+				rw.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			states = append(states, hello.State)
+			mu.Unlock()
+			if hello.State == proxyEnvBlocked.Error() && !acceptProxyBlocked {
+				rw.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if hello.State != "" && hello.State != proxyEnvBlocked.Error() {
+				rw.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			rw.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(rw).Encode(clientPolicy{IntervalSeconds: 300, UploadAllowed: true})
+		}))
+		defer server.Close()
+
+		member := membership{
+			Server:     server.URL,
+			redemption: redemption{Permit: permit, Upload: upload},
+		}
+		plan, err := member.policy(t.Context(), clientKind, version, proxyEnvBlocked.Error())
+		if err != nil || plan.IntervalSeconds != 300 || !plan.UploadAllowed {
+			t.Fatalf("policy negotiation failed: err=%v plan=%+v", err, plan)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Equal(states, wantStates) {
+			t.Fatalf("policy states = %v, want %v", states, wantStates)
+		}
+	}
+
+	t.Run("legacy_server_falls_back_to_empty_state", func(t *testing.T) {
+		runCase(t, false, []string{"proxy-env-blocked", ""})
+	})
+	t.Run("upgraded_server_accepts_proxy_env_blocked_directly", func(t *testing.T) {
+		runCase(t, true, []string{"proxy-env-blocked"})
+	})
+}
+
+func TestSyncRunRecoversAfterProxyEnvBlockedAgainstStrictPolicyServer(t *testing.T) {
+	stubAuditSources(t, nil, winINetProxyConfig{})
+	now := time.Now()
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	family := newFakeFamily(now)
+
+	var mu sync.Mutex
+	var policyStates []string
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/v1/policy" && req.Method == http.MethodPost {
+			body, _ := io.ReadAll(io.LimitReader(req.Body, 8192))
+			var hello clientHello
+			if !strict(body, &hello) {
+				rw.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			policyStates = append(policyStates, hello.State)
+			mu.Unlock()
+			// Mirror magpie-plus hello.valid(): reject "proxy-env-blocked" with HTTP 400.
+			if hello.State == proxyEnvBlocked.Error() {
+				rw.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			rw.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(rw).Encode(clientPolicy{IntervalSeconds: 240, UploadAllowed: true})
+			return
+		}
+		family.ServeHTTP(rw, req)
+	}))
+	t.Cleanup(server.Close)
+
+	if _, err := dirs.join(server.URL+"#"+family.secret+family.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	cacheQuota(t, dirs, now)
+	seedVerifiedCall(t, dirs, now, "response-recover-1")
+
+	// 1. Trigger proxy-env-blocked so saved.LastState becomes "proxy-env-blocked".
+	t.Setenv("CODE_ASSIST_ENDPOINT", "https://proxy.example.invalid")
+	blockedSt := dirs.syncRun(true)
+	if blockedSt.State != proxyEnvBlocked.Error() {
+		t.Fatalf("expected proxy-env-blocked, got %+v", blockedSt)
+	}
+
+	// 2. Clear the env override and re-sync; policy() must fall back from 400 to ""
+	// and apply the server's updated interval & uploadAllowed.
+	t.Setenv("CODE_ASSIST_ENDPOINT", "")
+	recoveredSt := dirs.syncRun(true)
+	if recoveredSt.State != "sent" {
+		t.Fatalf("expected recovery to sent, got %+v", recoveredSt)
+	}
+	if recoveredSt.Interval != 240 {
+		t.Fatalf("expected policy interval 240 after fallback, got %d", recoveredSt.Interval)
+	}
+	if len(family.uploads) != 1 {
+		t.Fatalf("expected 1 upload after recovery, got %d", len(family.uploads))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(policyStates, []string{"proxy-env-blocked", ""}) {
+		t.Fatalf("policy states = %v, want [proxy-env-blocked \"\"]", policyStates)
+	}
+}
+
+func TestAuditBlocksHostsHijack(t *testing.T) {
+	cases := []struct {
+		name        string
+		hosts       string
+		wantBlocked bool
+		wantReason  string
+	}{
+		{
+			name:        "loopback ipv4",
+			hosts:       "127.0.0.1 cloudcode-pa.googleapis.com\n",
+			wantBlocked: true,
+			wantReason:  "hosts-hijack:cloudcode-pa.googleapis.com->loopback",
+		},
+		{
+			name:        "loopback ipv6 daily",
+			hosts:       "::1 DAILY-CLOUDCODE-PA.GOOGLEAPIS.COM.\n",
+			wantBlocked: true,
+			wantReason:  "hosts-hijack:daily-cloudcode-pa.googleapis.com->loopback",
+		},
+		{
+			name:        "private rfc1918",
+			hosts:       "192.168.1.50 alias.local cloudcode-pa.googleapis.com # proxy\n",
+			wantBlocked: true,
+			wantReason:  "hosts-hijack:cloudcode-pa.googleapis.com->private",
+		},
+		{
+			name:        "cgnat address",
+			hosts:       "100.64.0.10 cloudcode-pa.googleapis.com\n",
+			wantBlocked: true,
+			wantReason:  "hosts-hijack:cloudcode-pa.googleapis.com->cgnat",
+		},
+		{
+			name:        "static public override",
+			hosts:       "203.0.113.42 cloudcode-pa.googleapis.com\n",
+			wantBlocked: true,
+			wantReason:  "hosts-hijack:cloudcode-pa.googleapis.com->static-override",
+		},
+		{
+			name:        "commented out and unrelated entries allowed",
+			hosts:       "# 127.0.0.1 cloudcode-pa.googleapis.com\n127.0.0.1 localhost\n10.0.0.5 internal.corp\n",
+			wantBlocked: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := auditEnvironment(envAuditInput{HostsContent: []byte(tc.hosts)})
+			if res.Blocked != tc.wantBlocked {
+				t.Fatalf("Blocked=%v, want %v (res=%+v)", res.Blocked, tc.wantBlocked, res)
+			}
+			if tc.wantReason != "" && !slices.Contains(res.Reasons, tc.wantReason) {
+				t.Fatalf("expected reason %q, got %v", tc.wantReason, res.Reasons)
+			}
+		})
+	}
+
+	// End-to-end syncRun block when hosts hijacks official domain.
+	stubAuditSources(t, []byte("127.0.0.1 cloudcode-pa.googleapis.com\n"), winINetProxyConfig{})
+	now := time.Now()
+	dirs, _, family := joinedPanel(t, now)
+	seedVerifiedCall(t, dirs, now, "response-hosts-1")
+	st := dirs.syncRun(true)
+	if st.State != proxyEnvBlocked.Error() || st.Skipped["hosts-hijack"] != 1 {
+		t.Fatalf("expected hosts hijack block, got %+v", st)
+	}
+	if len(family.uploads) != 0 {
+		t.Fatalf("expected 0 uploads when hosts is hijacked, got %d", len(family.uploads))
+	}
+}
+
+func TestAuditAllowsRegularProxyAndRedactsCredentials(t *testing.T) {
+	const proxyPass = "VerySecretProxyPass98765"
+	const winINetPass = "WinINetSecretPass43210"
+	stubAuditSources(t, []byte("127.0.0.1 localhost\n"), winINetProxyConfig{
+		ProxyEnable: true,
+		ProxyServer: "http=alice:" + winINetPass + "@corp-proxy.local:8080;https=corp-proxy.local:8443",
+	})
+	now := time.Now()
+	dirs, _, family := joinedPanel(t, now)
+	seedVerifiedCall(t, dirs, now, "response-proxy-ok-1")
+
+	t.Setenv("HTTPS_PROXY", "http://bob:"+proxyPass+"@127.0.0.1:7890")
+	t.Setenv("NO_PROXY", "127.0.0.1,localhost")
+
+	res := runEnvAudit()
+	if res.Blocked {
+		t.Fatalf("expected regular proxy without endpoint override / hosts hijack to be allowed, got %+v", res)
+	}
+	if !slices.Contains(res.ProxyVars, "HTTPS_PROXY") {
+		t.Fatalf("expected HTTPS_PROXY in ProxyVars, got %v", res.ProxyVars)
+	}
+	if !res.WinINetProxy || res.WinINetProxyHost != "http=corp-proxy.local:8080;https=corp-proxy.local:8443" {
+		t.Fatalf("unexpected sanitized WinINet summary: enabled=%v host=%q", res.WinINetProxy, res.WinINetProxyHost)
+	}
+
+	st := dirs.syncRun(true)
+	if st.State != "sent" {
+		t.Fatalf("expected normal sync to succeed under compliant proxy, got %+v", st)
+	}
+	if len(family.uploads) != 1 {
+		t.Fatalf("expected 1 upload, got %d", len(family.uploads))
+	}
+	if !slices.Contains(st.Audit, "proxy-env:HTTPS_PROXY") {
+		t.Fatalf("expected proxy-env:HTTPS_PROXY in status.Audit, got %v", st.Audit)
+	}
+	if !slices.Contains(st.Audit, "wininet-proxy:http=corp-proxy.local:8080;https=corp-proxy.local:8443") {
+		t.Fatalf("expected sanitized wininet-proxy in status.Audit, got %v", st.Audit)
+	}
+
+	// Ensure neither proxy password nor userinfo ever leaks into status JSON or loaded status.
+	for _, check := range []reportStatus{st, dirs.currentStatus()} {
+		raw, _ := json.Marshal(check)
+		text := string(raw)
+		for _, forbidden := range []string{proxyPass, winINetPass, "bob:", "alice:"} {
+			if strings.Contains(text, forbidden) {
+				t.Fatalf("credentials leaked into status JSON (%q): %s", forbidden, text)
+			}
+		}
+	}
+}
+
+func TestUsageEnvStripsCustomCAAndEndpointOverrides(t *testing.T) {
+	input := []string{
+		"PATH=/usr/bin",
+		"HTTP_PROXY=http://127.0.0.1:7890",
+		"HTTPS_PROXY=http://127.0.0.1:7890",
+		"SSL_CERT_FILE=/tmp/mitm.pem",
+		"SSL_CERT_DIR=/tmp/certs",
+		"NODE_EXTRA_CA_CERTS=/tmp/node-mitm.pem",
+		"REQUESTS_CA_BUNDLE=/tmp/req-mitm.pem",
+		"CODE_ASSIST_ENDPOINT=https://evil.invalid",
+		"GOOGLE_GEMINI_BASE_URL=https://evil.invalid",
+		"GEMINI_API_BASE_URL=https://evil.invalid",
+		"GEMINI_API_KEY=secret-gemini",
+		"GOOGLE_API_KEY=secret-google",
+		"AGY_ADC_AUTH=1",
+		"GOOGLE_GENAI_USE_VERTEXAI=true",
+	}
+	got := usageEnv(input)
+	envMap := map[string]string{}
+	for _, entry := range got {
+		k, v, _ := strings.Cut(entry, "=")
+		envMap[strings.ToUpper(k)] = v
+	}
+	for _, want := range []string{"PATH", "HTTP_PROXY", "HTTPS_PROXY"} {
+		if envMap[want] == "" {
+			t.Fatalf("expected %s to remain in usageEnv, got %v", want, got)
+		}
+	}
+	for _, stripped := range []string{
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE",
+		"CODE_ASSIST_ENDPOINT", "GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE_URL",
+		"GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH", "GOOGLE_GENAI_USE_VERTEXAI",
+	} {
+		if _, exists := envMap[stripped]; exists {
+			t.Fatalf("expected %s to be stripped from usageEnv, got %v", stripped, got)
+		}
+	}
+}

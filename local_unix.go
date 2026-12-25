@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -68,28 +67,18 @@ func layout() (paths, error) {
 	return paths{home: home, roaming: roaming, local: local, data: data, defaultData: defaultData, cache: cache, config: config}, nil
 }
 
-// save persists state files with owner-only permissions (0600 inside a 0700
-// directory) to avoid repeated macOS Keychain prompts during background syncs.
-func (dirs paths) save(name string, value any) error {
-	if os.MkdirAll(dirs.data, 0700) != nil {
-		return invalidStorage
+// platformSeal keeps state files unencrypted on Unix with owner-only permissions
+// (0600 inside a 0700 directory) to avoid repeated macOS Keychain prompts during
+// background syncs. Tests may override storageSealer to exercise sealing.
+func platformSeal(data []byte, encrypt bool) ([]byte, error) {
+	if len(data) == 0 {
+		return nil, invalidStorage
 	}
-	data, err := json.Marshal(value)
-	if err != nil {
-		return invalidStorage
-	}
-	return writeAtomicMode(filepath.Join(dirs.data, name), data, 0600)
+	return data, nil
 }
 
-func (dirs paths) load(name string, value any) error {
-	plain, err := readFile(filepath.Join(dirs.data, name), 16<<20)
-	if errors.Is(err, os.ErrNotExist) {
-		return os.ErrNotExist
-	}
-	if err != nil || !strict(plain, value) {
-		return invalidStorage
-	}
-	return nil
+func platformDataDirACL(dir string) error {
+	return os.Chmod(dir, 0700)
 }
 
 func closeLock(handle lockHandle) {
@@ -101,7 +90,7 @@ func closeLock(handle lockHandle) {
 }
 
 func (dirs paths) openLockHandle(file string) (*os.File, error) {
-	if os.MkdirAll(dirs.data, 0700) != nil {
+	if ensureDataDir(dirs.data) != nil {
 		return nil, invalidStorage
 	}
 	return os.OpenFile(filepath.Join(dirs.data, file), os.O_CREATE|os.O_RDWR, 0600)

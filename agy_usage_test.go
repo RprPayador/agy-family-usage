@@ -160,7 +160,7 @@ func cacheQuotaDocument(t *testing.T, dirs paths, now time.Time, document []byte
 		t.Fatal(err)
 	}
 	cached := quotaCache{At: now.UnixMilli(), Raw: string(document), Binding: member.localBinding(account)}
-	if err := writeJSON(filepath.Join(dirs.data, quotaCacheFile), cached); err != nil {
+	if err := dirs.save(quotaCacheFile, cached); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -2146,13 +2146,14 @@ func TestStrictLocalAndMCPBoundariesRejectUnknownFields(t *testing.T) {
 	}
 
 	// 2. MCP family_panel_action must still reject unknown arguments via strict().
+	session := newPanelSession(dirs)
 	badReq := rpcRequest{
 		JSONRPC: "2.0",
 		ID:      json.RawMessage("1"),
 		Method:  "tools/call",
 		Params:  json.RawMessage(`{"name":"family_panel_action","arguments":{"op":"status","unknownArg":true}}`),
 	}
-	if res, rpcErr := dirs.handlePanelRPC(badReq); rpcErr == nil || rpcErr.Code != -32602 {
+	if res, rpcErr := session.handlePanelRPC(badReq); rpcErr == nil || rpcErr.Code != -32602 {
 		t.Fatalf("expected -32602 for unknown MCP argument, got res=%+v err=%+v", res, rpcErr)
 	}
 
@@ -2163,7 +2164,7 @@ func TestStrictLocalAndMCPBoundariesRejectUnknownFields(t *testing.T) {
 		Method:  "tools/call",
 		Params:  json.RawMessage(`{"name":"family_panel_action","arguments":{"op":"status"}}`),
 	}
-	if _, rpcErr := dirs.handlePanelRPC(goodReq); rpcErr != nil {
+	if _, rpcErr := session.handlePanelRPC(goodReq); rpcErr != nil {
 		t.Fatalf("valid MCP family_panel_action rejected: %+v", rpcErr)
 	}
 }

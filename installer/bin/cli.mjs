@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createHash } from 'node:crypto';
+import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
 import { createWriteStream, realpathSync } from 'node:fs';
 import {
   access,
@@ -8,6 +8,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
   realpath,
@@ -19,7 +20,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -29,6 +30,16 @@ const DEFAULT_MIRROR_URL = (process.env.AGY_USAGE_MIRROR_URL || '').trim();
 const GITHUB_RELEASE_BASE =
   'https://github.com/RprPayador/agy-family-usage/releases/download';
 
+// Official 32-byte Ed25519 public key (hex) matching build.ps1 UpdatePublicKey.
+const OFFICIAL_PUBLIC_KEY =
+  '3878f705a8b1f3c95e4b1436de7f3092c5d61b46d2a039bf8011835ef786da2e';
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const MANIFEST_SCHEMA = 'agy-family-usage/manifest/v1';
+const MANIFEST_CLIENT = 'agy';
+const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB (aligned with internal/update/release.go Limit)
+const MAX_METADATA_BYTES = 1 * 1024 * 1024; // 1 MiB
+const MAX_MANIFEST_BYTES = 32 * 1024; // 32 KiB (aligned with internal/update/manifest.go)
+const MAX_REDIRECTS = 5;
 const MAX_ZIP_ENTRIES = 64;
 const MAX_ZIP_ENTRY_BYTES = 50 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES = 100 * 1024 * 1024;
@@ -211,7 +222,7 @@ Windows x64 / macOS (Apple Silicon & Intel) 一键安装 Antigravity 家庭组�
   --platform <目标平台>   仅用于 --dry-run 模拟测试：windows-amd64 | darwin-arm64 | darwin-amd64
   --no-history            加入时不回填最近 7 天历史记录（默认开启 7 天历史回填）
   --no-join               仅安装插件，不执行 join（也不交互询问邀请串）
-  --dry-run               仅实测下载、SHA-256 校验与环境检测，不改动本机插件与授权
+  --dry-run               仅实测下载、SHA-256 与 Ed25519 签名校验及环境检测，不改动本机插件与授权
   -h, --help              显示此帮助信息
   -v, --cli-version       显示安装器版本
 
@@ -219,6 +230,32 @@ Windows x64 / macOS (Apple Silicon & Intel) 一键安装 Antigravity 家庭组�
   npx agy-usage-installer
   npx agy-usage-installer --invite "https://server/#<邀请码>"
   npx agy-usage-installer --dry-run`);
+}
+
+function validateHttpsUrl(rawUrl, label = 'URL') {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw new Error(`${label} 不能为空`);
+  }
+  const trimmed = rawUrl.trim();
+  if (/[\r\n\t\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error(`${label} 包含非法控制字符`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`${label} 格式无效: ${trimmed}`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`禁止非 HTTPS 协议（${label} 必须使用 https://）: ${parsed.protocol}`);
+  }
+  if (!parsed.hostname) {
+    throw new Error(`${label} 缺少有效主机名`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${label} 禁止包含明文凭据`);
+  }
+  return parsed;
 }
 
 function parseArgs(argv) {
@@ -315,6 +352,9 @@ function parseArgs(argv) {
     throw new Error(`无效的版本号格式: ${opts.version}（应为如 0.4.20）`);
   }
   opts.mirror = opts.mirror.trim().replace(/\/+$/, '');
+  if (opts.mirror) {
+    validateHttpsUrl(opts.mirror, '--mirror');
+  }
   if (opts.source === 'mirror' && !opts.mirror) {
     throw new Error('使用 --source mirror 时必须同时指定 --mirror <URL> 或环境变量 AGY_USAGE_MIRROR_URL');
   }
@@ -345,14 +385,12 @@ function buildCandidates(version, source, mirrorBase, target) {
     id: 'github',
     label: 'GitHub Release',
     zipUrl: `${GITHUB_RELEASE_BASE}/v${version}/${filename}`,
-    sumsUrl: `${GITHUB_RELEASE_BASE}/v${version}/SHA256SUMS.txt`,
   };
   const mirrorItem = mirrorBase
     ? {
         id: 'mirror',
         label: '自定义镜像源',
         zipUrl: `${mirrorBase}/${filename}`,
-        sumsUrl: `${mirrorBase}/SHA256SUMS.txt`,
       }
     : null;
 
@@ -361,42 +399,14 @@ function buildCandidates(version, source, mirrorBase, target) {
   return mirrorItem ? [mirrorItem, githubItem] : [githubItem];
 }
 
-async function fetchText(url, timeoutMs = 15000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: { 'User-Agent': `agy-usage-installer/${INSTALLER_VERSION}` },
-    });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} ${res.statusText}`);
-    }
-    return await res.text();
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function parseChecksumText(content, filename) {
-  const lines = content.split(/\r?\n/);
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const match = trimmed.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
-    if (match && path.posix.basename(match[2].trim().replace(/\\/g, '/')) === filename) {
-      return match[1].toLowerCase();
-    }
-  }
-  return '';
-}
-
 function lookupPinnedRelease(version, target) {
   const entry = KNOWN_RELEASES[version];
   if (!entry) return null;
   if (entry[target.id] && /^[a-fA-F0-9]{64}$/.test(entry[target.id].sha256)) {
-    return entry[target.id];
+    return {
+      sha256: entry[target.id].sha256.toLowerCase(),
+      size: entry[target.id].size || null,
+    };
   }
   if (target.id === 'windows-amd64' && /^[a-fA-F0-9]{64}$/.test(entry.sha256 || '')) {
     return { sha256: entry.sha256.toLowerCase(), size: entry.size || null };
@@ -404,40 +414,69 @@ function lookupPinnedRelease(version, target) {
   return null;
 }
 
-async function resolveExpectedSha256(version, filename, candidate, target) {
-  const pinned = lookupPinnedRelease(version, target);
-  if (pinned) {
-    return { sha256: pinned.sha256, size: pinned.size || null, from: 'built-in' };
-  }
-  try {
-    const text = await fetchText(candidate.sumsUrl, 15000);
-    const parsed = parseChecksumText(text, filename);
-    if (parsed) {
-      return { sha256: parsed, size: null, from: candidate.sumsUrl };
+async function fetchHttpsWithManualRedirects(url, signal, maxRedirects = MAX_REDIRECTS) {
+  let currentUrl = validateHttpsUrl(url, '下载地址').toString();
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const res = await fetch(currentUrl, {
+      redirect: 'manual',
+      signal,
+      headers: { 'User-Agent': `agy-usage-installer/${INSTALLER_VERSION}` },
+    });
+    if ([301, 302, 303, 307, 308].includes(res.status)) {
+      const location = res.headers.get('location');
+      if (res.body) {
+        await res.body.cancel().catch(() => {});
+      }
+      if (!location) {
+        throw new Error(`HTTP ${res.status} 重定向缺少 Location 响应头`);
+      }
+      if (hop >= maxRedirects) {
+        throw new Error(`重定向次数超过上限 (${maxRedirects})`);
+      }
+      let nextUrl;
+      try {
+        nextUrl = new URL(location, currentUrl).toString();
+      } catch {
+        throw new Error(`重定向目标 URL 格式无效: ${location}`);
+      }
+      currentUrl = validateHttpsUrl(nextUrl, '重定向目标').toString();
+      continue;
     }
-  } catch {
-    // Fall through to strict refusal below.
+    return { res, finalUrl: currentUrl };
   }
-  throw new Error(
-    `未找到版本 ${version} (${target.id}) 的受信任 SHA-256 校验值（已拒绝安装未校验包）`
-  );
+  throw new Error(`重定向次数超过上限 (${maxRedirects})`);
 }
 
-async function downloadFileWithSha256(url, destPath, connectTimeoutMs = 20000, totalTimeoutMs = 180000) {
+async function downloadFileWithSha256(
+  url,
+  destPath,
+  maxBytes = MAX_DOWNLOAD_BYTES,
+  connectTimeoutMs = 20000,
+  totalTimeoutMs = 180000
+) {
   const controller = new AbortController();
   let timer = setTimeout(() => controller.abort(), connectTimeoutMs);
   const start = Date.now();
+  let sizeExceeded = false;
   try {
-    const res = await fetch(url, {
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: { 'User-Agent': `agy-usage-installer/${INSTALLER_VERSION}` },
-    });
+    const { res } = await fetchHttpsWithManualRedirects(url, controller.signal);
     if (!res.ok) {
+      if (res.body) {
+        await res.body.cancel().catch(() => {});
+      }
       throw new Error(`HTTP ${res.status} ${res.statusText}`);
     }
     if (!res.body) {
       throw new Error('响应体为空');
+    }
+
+    const contentLengthHeader = res.headers.get('content-length');
+    if (contentLengthHeader) {
+      const declared = Number(contentLengthHeader);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        await res.body.cancel().catch(() => {});
+        throw new Error(`下载体积超限: Content-Length=${declared} 超过上限 ${maxBytes} 字节`);
+      }
     }
 
     clearTimeout(timer);
@@ -446,18 +485,33 @@ async function downloadFileWithSha256(url, destPath, connectTimeoutMs = 20000, t
     const hash = createHash('sha256');
     let bytes = 0;
     const nodeStream = Readable.fromWeb(res.body);
-    nodeStream.on('data', (chunk) => {
-      bytes += chunk.length;
-      hash.update(chunk);
+    const limiter = new Transform({
+      transform(chunk, _encoding, callback) {
+        bytes += chunk.length;
+        if (bytes > maxBytes) {
+          sizeExceeded = true;
+          controller.abort();
+          callback(new Error(`下载体积超过硬上限 (${maxBytes} 字节)，已强制中止`));
+          return;
+        }
+        hash.update(chunk);
+        callback(null, chunk);
+      },
     });
 
-    await pipeline(nodeStream, createWriteStream(destPath));
+    await pipeline(nodeStream, limiter, createWriteStream(destPath));
     const elapsedSec = ((Date.now() - start) / 1000).toFixed(2);
     return {
       sha256: hash.digest('hex').toLowerCase(),
       bytes,
       elapsedSec,
     };
+  } catch (err) {
+    await rm(destPath, { force: true }).catch(() => {});
+    if (sizeExceeded) {
+      throw new Error(`下载体积超过硬上限 (${maxBytes} 字节)，已强制中止`);
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -586,6 +640,19 @@ function clearMacQuarantine(dirPath) {
   spawnSync('xattr', ['-dr', 'com.apple.quarantine', dirPath], {
     encoding: 'utf8',
   });
+}
+
+function isSafeArchiveEntryPath(entryName) {
+  if (typeof entryName !== 'string' || !entryName || entryName.includes('\0')) return false;
+  const normalized = entryName.replace(/\\/g, '/');
+  if (normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized)) {
+    return false;
+  }
+  const parts = normalized.split('/');
+  for (const part of parts) {
+    if (part === '..') return false;
+  }
+  return true;
 }
 
 function validateZipEntryPath(entryName) {
@@ -897,13 +964,9 @@ async function validateTargetDirForReplacement(targetDir, target, options = {}) 
   return resolved;
 }
 
-async function extractZipToDir(zipPath, targetDir, target) {
-  await validateTargetDirForReplacement(targetDir, target);
-
-  const stagingRoot = await mkdtemp(path.join(os.tmpdir(), 'agy-usage-stage-'));
-  try {
-    if (process.platform === 'win32') {
-      const psScript = `
+async function extractZipSafelyToStaging(zipPath, stagingRoot) {
+  if (process.platform === 'win32') {
+    const psScript = `
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $maxEntries = ${MAX_ZIP_ENTRIES}
@@ -958,41 +1021,49 @@ try {
 }
 `.trim();
 
-      const res = spawnSync(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', psScript],
-        {
-          encoding: 'utf8',
-          windowsHide: true,
-          env: {
-            ...process.env,
-            AGY_ZIP_SRC: zipPath,
-            AGY_ZIP_DST: stagingRoot,
-          },
-        }
-      );
-      if (res.status !== 0) {
-        const detail = (res.stderr || res.stdout || '').trim();
-        throw new Error(`解压 zip 失败: ${detail || `exit ${res.status}`}`);
+    const res = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          AGY_ZIP_SRC: zipPath,
+          AGY_ZIP_DST: stagingRoot,
+        },
       }
-    } else {
-      const zipBuf = await readFile(zipPath);
-      inspectZipBuffer(zipBuf);
+    );
+    if (res.status !== 0) {
+      const detail = (res.stderr || res.stdout || '').trim();
+      throw new Error(`解压 zip 失败: ${detail || `exit ${res.status}`}`);
+    }
+  } else {
+    const zipBuf = await readFile(zipPath);
+    inspectZipBuffer(zipBuf);
 
-      let res = spawnSync('unzip', ['-q', '-o', zipPath, '-d', stagingRoot], {
+    let res = spawnSync('unzip', ['-q', '-o', zipPath, '-d', stagingRoot], {
+      encoding: 'utf8',
+    });
+    if (res.error || res.status !== 0) {
+      res = spawnSync('ditto', ['-x', '-k', zipPath, stagingRoot], {
         encoding: 'utf8',
       });
-      if (res.error || res.status !== 0) {
-        res = spawnSync('ditto', ['-x', '-k', zipPath, stagingRoot], {
-          encoding: 'utf8',
-        });
-      }
-      if (res.status !== 0) {
-        const detail = (res.stderr || res.stdout || res.error?.message || '').trim();
-        throw new Error(`解压 zip 失败: ${detail || `exit ${res.status}`}`);
-      }
-      await verifyExtractedTree(stagingRoot);
     }
+    if (res.status !== 0) {
+      const detail = (res.stderr || res.stdout || res.error?.message || '').trim();
+      throw new Error(`解压 zip 失败: ${detail || `exit ${res.status}`}`);
+    }
+    await verifyExtractedTree(stagingRoot);
+  }
+}
+
+async function extractZipToDir(zipPath, targetDir, target) {
+  await validateTargetDirForReplacement(targetDir, target);
+
+  const stagingRoot = await mkdtemp(path.join(os.tmpdir(), 'agy-usage-stage-'));
+  try {
+    await extractZipSafelyToStaging(zipPath, stagingRoot);
 
     let payloadDir = stagingRoot;
     const hasRootManifest = await fileExists(path.join(stagingRoot, 'plugin.json'));
@@ -1026,7 +1097,212 @@ try {
       clearMacQuarantine(targetDir);
     }
   } finally {
-    await rm(stagingRoot, { recursive: true, force: true });
+    await rm(stagingRoot, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function isValidVersionParts(version) {
+  if (typeof version !== 'string') return false;
+  const parts = version.split('.');
+  if (parts.length !== 3) return false;
+  for (const part of parts) {
+    if (!part || part.length > 6 || !/^\d+$/.test(part)) return false;
+    const num = Number.parseInt(part, 10);
+    if (!Number.isSafeInteger(num) || num < 0 || String(num) !== part) return false;
+  }
+  return true;
+}
+
+async function computeRegularFileDigest(filePath) {
+  const st = await lstat(filePath);
+  if (!st.isFile() || st.isSymbolicLink()) {
+    throw new Error('非普通文件或符号链接');
+  }
+  if (st.size <= 0 || st.size > MAX_DOWNLOAD_BYTES) {
+    throw new Error(`文件大小异常: ${st.size}`);
+  }
+  const hash = createHash('sha256');
+  const fh = await open(filePath, 'r');
+  let total = 0;
+  try {
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const { bytesRead } = await fh.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > MAX_DOWNLOAD_BYTES) {
+        throw new Error('文件大小超过 64 MiB 上限');
+      }
+      hash.update(chunk.subarray(0, bytesRead));
+    }
+  } finally {
+    await fh.close();
+  }
+  return { sha256: hash.digest('hex').toLowerCase(), size: total };
+}
+
+async function verifyStagedManifest(payloadDir, expectedVersion, target, publicKeyHex = OFFICIAL_PUBLIC_KEY) {
+  const pubHex = String(publicKeyHex || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(pubHex)) {
+    throw new Error('内嵌 Ed25519 公钥格式无效');
+  }
+
+  const manifestPath = path.join(payloadDir, 'manifest.json');
+  let manifestStat;
+  try {
+    manifestStat = await lstat(manifestPath);
+  } catch {
+    throw new Error('压缩包缺少 manifest.json（已拒绝安装未签名包）');
+  }
+  if (!manifestStat.isFile() || manifestStat.isSymbolicLink()) {
+    throw new Error('manifest.json 不是普通文件');
+  }
+  if (manifestStat.size <= 0 || manifestStat.size > MAX_MANIFEST_BYTES) {
+    throw new Error(`manifest.json 大小超出限制 (${manifestStat.size} 字节)`);
+  }
+
+  let manifest;
+  try {
+    manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  } catch {
+    throw new Error('manifest.json JSON 解析失败');
+  }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new Error('manifest.json 格式无效');
+  }
+  if (manifest.schema !== MANIFEST_SCHEMA) {
+    throw new Error(`manifest.json schema 不匹配: ${manifest.schema}`);
+  }
+  if (manifest.client !== MANIFEST_CLIENT) {
+    throw new Error(`manifest.json client 不匹配: ${manifest.client}`);
+  }
+  if (!isValidVersionParts(manifest.version) || manifest.version !== expectedVersion) {
+    throw new Error(`manifest.json 版本不匹配: 期望 ${expectedVersion}，实际 ${manifest.version}`);
+  }
+  if (manifest.platform !== target.id) {
+    throw new Error(`manifest.json 平台不匹配: 期望 ${target.id}，实际 ${manifest.platform}`);
+  }
+  if (typeof manifest.manifestHash !== 'string' || !/^[a-fA-F0-9]{64}$/.test(manifest.manifestHash)) {
+    throw new Error('manifest.json manifestHash 格式无效');
+  }
+  if (typeof manifest.signature !== 'string' || !/^[a-fA-F0-9]{128}$/.test(manifest.signature.trim())) {
+    throw new Error('manifest.json Ed25519 signature 格式无效');
+  }
+  if (!manifest.files || typeof manifest.files !== 'object' || Array.isArray(manifest.files)) {
+    throw new Error('manifest.json files 清单缺失');
+  }
+
+  const requiredFiles = [target.binaryName, 'hooks.json', 'mcp_config.json', 'plugin.json'];
+  for (const reqName of requiredFiles) {
+    if (!Object.prototype.hasOwnProperty.call(manifest.files, reqName)) {
+      throw new Error(`manifest.json 缺少必选文件条目: ${reqName}`);
+    }
+  }
+
+  // Canonical byte/ASCII lexicographical sort matching Go slices.Sort.
+  const names = Object.keys(manifest.files).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  if (names.length === 0) {
+    throw new Error('manifest.json files 清单为空');
+  }
+
+  const resolvedBase = path.resolve(payloadDir);
+  const manifestHasher = createHash('sha256');
+  const actualFiles = new Map();
+
+  for (const name of names) {
+    if (!isSafeArchiveEntryPath(name) || name.includes('/')) {
+      throw new Error(`manifest.json 包含非法文件名: ${name}`);
+    }
+    const expected = manifest.files[name];
+    if (
+      !expected ||
+      typeof expected !== 'object' ||
+      !Number.isInteger(expected.size) ||
+      expected.size <= 0 ||
+      typeof expected.sha256 !== 'string' ||
+      !/^[a-fA-F0-9]{64}$/.test(expected.sha256)
+    ) {
+      throw new Error(`manifest.json 文件条目无效: ${name}`);
+    }
+    const fullPath = path.resolve(payloadDir, name);
+    if (!fullPath.startsWith(`${resolvedBase}${path.sep}`)) {
+      throw new Error(`manifest.json 文件路径越界: ${name}`);
+    }
+    let digest;
+    try {
+      digest = await computeRegularFileDigest(fullPath);
+    } catch (err) {
+      throw new Error(`文件校验失败 (${name}): ${err.message}`);
+    }
+    if (digest.size !== expected.size) {
+      throw new Error(`文件大小不匹配 (${name}): 期望 ${expected.size}，实际 ${digest.size}`);
+    }
+    if (digest.sha256 !== expected.sha256.toLowerCase()) {
+      throw new Error(`文件 SHA-256 不匹配 (${name})`);
+    }
+    actualFiles.set(name, digest);
+    manifestHasher.update(`${name}:${digest.size}:${digest.sha256}\n`, 'utf8');
+  }
+
+  const computedHash = manifestHasher.digest('hex').toLowerCase();
+  if (computedHash !== manifest.manifestHash.toLowerCase()) {
+    throw new Error('manifest.json manifestHash 校验失败');
+  }
+
+  const exeDigest = actualFiles.get(target.binaryName);
+  const signMessage = Buffer.from(
+    `${MANIFEST_SCHEMA}\n${manifest.client}\n${manifest.version}\n${exeDigest.sha256}\n${computedHash}\n`,
+    'utf8'
+  );
+  const pubKey = createPublicKey({
+    key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(pubHex, 'hex')]),
+    format: 'der',
+    type: 'spki',
+  });
+  const sigBuf = Buffer.from(manifest.signature.trim(), 'hex');
+  if (!cryptoVerify(null, signMessage, pubKey, sigBuf)) {
+    throw new Error('Ed25519 签名验证失败（安装包可能已被篡改或非官方签名构建）');
+  }
+
+  return {
+    version: manifest.version,
+    platform: manifest.platform,
+    manifestHash: computedHash,
+    fileCount: names.length,
+    binarySha256: exeDigest.sha256,
+  };
+}
+
+async function extractAndVerifyArchive(zipPath, stagingRoot, expectedVersion, target) {
+  await extractZipSafelyToStaging(zipPath, stagingRoot);
+
+  let payloadDir = stagingRoot;
+  const hasRootManifest = await fileExists(path.join(stagingRoot, 'plugin.json'));
+  if (!hasRootManifest) {
+    const entries = await readdir(stagingRoot, { withFileTypes: true });
+    const dirs = entries.filter((e) => e.isDirectory());
+    if (dirs.length === 1) {
+      const nested = path.join(stagingRoot, dirs[0].name);
+      if (await fileExists(path.join(nested, 'plugin.json'))) {
+        payloadDir = nested;
+      }
+    }
+  }
+
+  const manifestInfo = await verifyStagedManifest(payloadDir, expectedVersion, target);
+  return { payloadDir, manifestInfo };
+}
+
+async function deployVerifiedPayload(payloadDir, targetDir, target) {
+  await validateTargetDirForReplacement(targetDir, target);
+  await mkdir(path.dirname(targetDir), { recursive: true });
+  await rm(targetDir, { recursive: true, force: true });
+  await mkdir(targetDir, { recursive: true });
+  await cp(payloadDir, targetDir, { recursive: true, force: true });
+
+  if (!target.isWindows) {
+    await chmod(path.join(targetDir, target.binaryName), 0o755);
+    clearMacQuarantine(targetDir);
   }
 }
 
@@ -1248,30 +1524,42 @@ async function main() {
 
     for (let idx = 0; idx < candidates.length; idx += 1) {
       const candidate = candidates[idx];
+      const stageDir = path.join(tempDir, `stage-${idx}`);
       console.log(`\n[${idx + 1}/${candidates.length}] 尝试从${candidate.label}下载: ${candidate.zipUrl}`);
       try {
-        const expected = await resolveExpectedSha256(opts.version, filename, candidate, target);
-        const dl = await downloadFileWithSha256(candidate.zipUrl, zipPath);
+        const pinned = lookupPinnedRelease(opts.version, target);
+        const dl = await downloadFileWithSha256(candidate.zipUrl, zipPath, MAX_DOWNLOAD_BYTES);
         const fileInfo = await stat(zipPath);
 
-        if (expected.size !== null && expected.size > 0 && fileInfo.size !== expected.size) {
-          throw new Error(
-            `文件大小校验失败: 期望 ${expected.size} 字节，实际 ${fileInfo.size} 字节`
-          );
-        }
-        if (dl.sha256 !== expected.sha256) {
-          throw new Error(
-            `SHA-256 校验失败!\n  期望: ${expected.sha256}\n  实际: ${dl.sha256}`
-          );
+        if (pinned) {
+          if (pinned.size !== null && pinned.size > 0 && fileInfo.size !== pinned.size) {
+            throw new Error(
+              `文件大小校验失败: 期望 ${pinned.size} 字节，实际 ${fileInfo.size} 字节`
+            );
+          }
+          if (dl.sha256 !== pinned.sha256) {
+            throw new Error(
+              `SHA-256 校验失败!\n  期望: ${pinned.sha256}\n  实际: ${dl.sha256}`
+            );
+          }
         }
 
-        console.log(
-          `[校验通过] ${dl.bytes} 字节，耗时 ${dl.elapsedSec}s，SHA-256: ${dl.sha256}`
+        await mkdir(stageDir, { recursive: true });
+        const { payloadDir, manifestInfo } = await extractAndVerifyArchive(
+          zipPath,
+          stageDir,
+          opts.version,
+          target
         );
-        verified = { candidate, dl, expected };
+
+        console.log(
+          `[校验通过] ${dl.bytes} 字节，耗时 ${dl.elapsedSec}s，SHA-256: ${dl.sha256}，Ed25519 签名验证通过 (${manifestInfo.fileCount} 个文件)`
+        );
+        verified = { candidate, dl, pinned, payloadDir, manifestInfo };
         break;
       } catch (err) {
-        await rm(zipPath, { force: true });
+        await rm(zipPath, { force: true }).catch(() => {});
+        await rm(stageDir, { recursive: true, force: true }).catch(() => {});
         const reason = err?.name === 'AbortError' ? '连接或下载超时' : err.message;
         errors.push(`${candidate.label}: ${reason}`);
         console.error(`[失败] ${candidate.label}: ${reason}`);
@@ -1282,7 +1570,7 @@ async function main() {
     }
 
     if (!verified) {
-      console.error('\n[中止] 所有下载源均失败或未通过 SHA-256 校验，已拒绝安装。');
+      console.error('\n[中止] 所有下载源均失败或未通过安全校验（HTTPS / 体积 / SHA-256 / Ed25519），已拒绝安装。');
       for (const item of errors) {
         console.error(`  - ${item}`);
       }
@@ -1298,6 +1586,9 @@ async function main() {
       console.log(`  - 二进制文件名: ${target.binaryName}`);
       console.log(`  - 下载源:       ${verified.candidate.label} (${verified.candidate.zipUrl})`);
       console.log(`  - SHA-256 校验: 通过 (${verified.dl.sha256})`);
+      console.log(
+        `  - Ed25519 验签: 通过 (manifestHash=${verified.manifestInfo.manifestHash}, ${verified.manifestInfo.fileCount} 个文件)`
+      );
       console.log(`  - 计划解压到:   ${targetDir}`);
       if (simulatedCrossOs) {
         console.log('  - agy 检测:     跨平台模拟预演（跳过宿主机 agy 探测）');
@@ -1319,13 +1610,13 @@ async function main() {
       } else {
         console.log('  - 加入家庭组:   安装后将交互询问邀请串（直接回车跳过）');
       }
-      console.log('\n[DRY-RUN 完成] 所有前置检查与下载校验均通过。');
+      console.log('\n[DRY-RUN 完成] 所有前置检查、下载、SHA-256 与 Ed25519 签名校验均通过。');
       return;
     }
 
-    console.log(`\n正在解压到 ${targetDir} ...`);
-    await extractZipToDir(zipPath, targetDir, target);
-    console.log('[完成] 插件文件已解压。');
+    console.log(`\n正在部署已验签文件到 ${targetDir} ...`);
+    await deployVerifiedPayload(verified.payloadDir, targetDir, target);
+    console.log('[完成] 插件文件已通过 Ed25519 验签并完成部署。');
 
     if (!agyExe) {
       console.warn(
