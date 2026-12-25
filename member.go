@@ -295,10 +295,10 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	}
 	book := dirs.loadBook(member)
 	usageFrom := time.UnixMilli(member.Permit.usageFrom())
-	calls, skips := dirs.evidence(ctx, member.Scope, login, dirs.loadAnchors(), usageFrom, now)
+	calls, skips, conflictedIDs := dirs.evidence(ctx, member.Scope, login, dirs.loadAnchors(), usageFrom, now)
 	if ctx.Err() == nil {
 		_ = dirs.persistDesktopProofs(login, calls, now)
-		calls = dirs.mergeAndPersistVerifiedCalls(login, calls, usageFrom, now)
+		calls = dirs.mergeAndPersistVerifiedCalls(login, calls, conflictedIDs, usageFrom, now)
 	}
 	st.Skipped = skips
 	saved.Skipped = skips

@@ -1003,7 +1003,7 @@ func appDataDir(raw, home string) string {
 	return app
 }
 
-func (dirs paths) evidence(ctx context.Context, selected scope, login string, book anchorBook, since, now time.Time) (map[string]call, map[string]int) {
+func (dirs paths) evidence(ctx context.Context, selected scope, login string, book anchorBook, since, now time.Time) (map[string]call, map[string]int, map[string]bool) {
 	skips := map[string]int{}
 	owners := map[string]string{}
 	var sources []string
@@ -1015,7 +1015,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 		logs, _ := os.ReadDir(folder)
 		for _, file := range logs {
 			if ctx.Err() != nil {
-				return nil, skips
+				return nil, skips, nil
 			}
 			if !file.Type().IsRegular() || !processName.MatchString(file.Name()) {
 				continue
@@ -1060,6 +1060,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 	}
 	bound := book.Login != "" && book.Login == anchorBinding(login)
 	found := map[string]call{}
+	conflictedIDs := map[string]bool{}
 	for _, dir := range sources {
 		desktopRoot, isDesktop := desktopRoots[dir]
 		dl := desktopLogs[dir]
@@ -1067,7 +1068,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 		files, _ := os.ReadDir(folder)
 		for _, file := range files {
 			if ctx.Err() != nil {
-				return nil, skips
+				return nil, skips, nil
 			}
 			if !file.Type().IsRegular() || !strings.HasSuffix(file.Name(), ".db") {
 				continue
@@ -1106,6 +1107,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 				if prior, ok := found[row.ID]; ok && (prior.Model != row.Model || prior.tokens != row.tokens || !prior.At.Equal(row.At)) {
 					row.Model = ""
 					skips["conflicting-duplicate"]++
+					conflictedIDs[row.ID] = true
 				}
 				found[row.ID] = row
 			}
@@ -1116,7 +1118,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 			delete(found, id)
 		}
 	}
-	return found, skips
+	return found, skips, conflictedIDs
 }
 
 type verifiedCallBook struct {
@@ -1178,7 +1180,7 @@ func sanitizeVerifiedCall(id string, row call) (call, bool) {
 	}, true
 }
 
-func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]call, since, now time.Time) map[string]call {
+func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]call, conflictedIDs map[string]bool, since, now time.Time) map[string]call {
 	login = normalize(login)
 	if login == "" {
 		return live
@@ -1210,6 +1212,11 @@ func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]cal
 
 	merged := make(map[string]call, len(live))
 	for id, row := range book.Calls {
+		if conflictedIDs[id] {
+			delete(book.Calls, id)
+			dirty = true
+			continue
+		}
 		clean, ok := sanitizeVerifiedCall(id, row)
 		if !ok || (row.ID != "" && row.ID != id) {
 			delete(book.Calls, id)
@@ -1221,7 +1228,7 @@ func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]cal
 		}
 	}
 	for id, row := range live {
-		if id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
+		if conflictedIDs[id] || id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
 			continue
 		}
 		if row.ID == "" {
@@ -1238,6 +1245,9 @@ func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]cal
 		}
 	}
 	for id, row := range live {
+		if conflictedIDs[id] {
+			continue
+		}
 		clean, ok := sanitizeVerifiedCall(id, row)
 		if !ok || clean.At.Before(cutoff) {
 			continue
@@ -1262,17 +1272,29 @@ func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]cal
 	return merged
 }
 
-func (dirs paths) mergeVerifiedCallsReadOnly(login string, live map[string]call, since, now time.Time) map[string]call {
+func (dirs paths) mergeVerifiedCallsReadOnly(login string, live map[string]call, conflictedIDs map[string]bool, since, now time.Time) map[string]call {
 	login = normalize(login)
 	if login == "" || dirs.login() != login {
 		return live
 	}
 	book, loaded := dirs.loadVerifiedCalls()
 	if !loaded || book.Login != verifiedCallsBinding(login) || len(book.Calls) == 0 {
-		return live
+		if len(conflictedIDs) == 0 {
+			return live
+		}
+		filtered := make(map[string]call, len(live))
+		for id, row := range live {
+			if !conflictedIDs[id] {
+				filtered[id] = row
+			}
+		}
+		return filtered
 	}
 	merged := make(map[string]call, len(live))
 	for id, row := range book.Calls {
+		if conflictedIDs[id] {
+			continue
+		}
 		clean, ok := sanitizeVerifiedCall(id, row)
 		if !ok || (row.ID != "" && row.ID != id) {
 			continue
@@ -1282,7 +1304,7 @@ func (dirs paths) mergeVerifiedCallsReadOnly(login string, live map[string]call,
 		}
 	}
 	for id, row := range live {
-		if id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
+		if conflictedIDs[id] || id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
 			continue
 		}
 		if row.ID == "" {

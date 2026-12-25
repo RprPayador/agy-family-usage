@@ -193,7 +193,7 @@ func TestResponseEvidenceAndDedupe(t *testing.T) {
 	book := anchorBook{Login: anchorBinding(account), Proofs: map[string]desktopProof{key: {
 		Owner: digest(key + account), From: at.Add(-time.Second).UnixNano(), At: at.Add(200 * time.Millisecond).UnixNano(), Until: at.Add(2 * time.Second).UnixNano(),
 	}}}
-	calls, skips := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, book, now.Add(-time.Hour), now)
+	calls, skips, _ := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, book, now.Add(-time.Hour), now)
 	if len(calls) != 2 {
 		direct := steps(t.Context(), filepath.Join(cli, "conversations", "conv-1.db"), now.Add(-time.Hour), now, func(call) bool { return true })
 		t.Fatalf("expected 2 verified calls, got %d (%+v) skips=%v direct=%d cliDirs=%v", len(calls), calls, skips, len(direct), dirs.cliDirs())
@@ -214,7 +214,7 @@ func TestResponseEvidenceAndDedupe(t *testing.T) {
 		t.Fatal("skip reason not recorded")
 	}
 	// A different signed-in account must not reuse the anchors.
-	other, _ := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, "b@example.invalid", book, now.Add(-time.Hour), now)
+	other, _, _ := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, "b@example.invalid", book, now.Add(-time.Hour), now)
 	if len(other) != 0 {
 		t.Fatalf("anchors leaked across accounts: %+v", other)
 	}
@@ -238,7 +238,7 @@ func TestCollectBuildsServerValidSnapshot(t *testing.T) {
 	if len(pools) != 1 || pools[0].Pool != "Gemini" || math.Abs(pools[0].Used-50) > 1e-6 {
 		t.Fatalf("unexpected pools: %+v", pools)
 	}
-	calls, _ := dirs.evidence(t.Context(), member.Scope, account, dirs.loadAnchors(), time.UnixMilli(grant.From), now)
+	calls, _, _ := dirs.evidence(t.Context(), member.Scope, account, dirs.loadAnchors(), time.UnixMilli(grant.From), now)
 	report, _, err := dirs.collect(member, account, pools, calls, book, now)
 	if err != nil {
 		t.Fatal(err)
@@ -694,7 +694,7 @@ func TestT3CodeCLIDirsDiscoveryAndEvidence(t *testing.T) {
 	writeLog(t, t3Dev, account, "resp-t3-custom-00002")
 	writeStep(t, t3Dev, "conv-t3-2", "resp-t3-custom-00002", "gemini-4-carbon-d", now.Add(-8*time.Minute), tokens{Input: 15000, Output: 4000})
 
-	calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	calls, skips, _ := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(calls) != 2 {
 		t.Fatalf("expected 2 T3 Code calls, got %d (%+v) skips=%v cliDirs=%v", len(calls), calls, skips, dirs.cliDirs())
 	}
