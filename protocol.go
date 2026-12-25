@@ -604,9 +604,7 @@ func (member membership) request(ctx context.Context, path, token string, report
 			return nil
 		}
 	}
-	if response.StatusCode >= 400 && response.StatusCode < 500 &&
-		response.StatusCode != http.StatusRequestTimeout &&
-		response.StatusCode != http.StatusTooManyRequests {
+	if response.StatusCode == http.StatusBadRequest {
 		return rejected
 	}
 	return offline

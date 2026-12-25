@@ -1300,16 +1300,27 @@ func TestUsageRejectedDoesNotEnqueuePending(t *testing.T) {
 		t.Fatalf("unexpected persisted state after 400 rejection: %+v", saved)
 	}
 
-	// Verify other permanent 4xx status codes (413, 422) also map to rejected.
+	// Verify only HTTP 400 maps to rejected, while other non-401/403 4xx
+	// responses (e.g. proxy/CDN/routing errors 404/405/410/413/422) stay offline.
 	member := membership{
 		Server:     server.URL,
 		redemption: redemption{Permit: family.permit, Upload: family.upload},
 	}
-	for _, code := range []int{http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity} {
+	family.usageStatus = http.StatusBadRequest
+	if err := member.post(t.Context(), "/v1/usage", member.Upload, &snapshot{Basis: basis, At: now.UnixMilli()}, nil); !errors.Is(err, rejected) {
+		t.Fatalf("HTTP 400 mapped to %v, want rejected", err)
+	}
+	for _, code := range []int{
+		http.StatusNotFound,
+		http.StatusMethodNotAllowed,
+		http.StatusGone,
+		http.StatusRequestEntityTooLarge,
+		http.StatusUnprocessableEntity,
+	} {
 		family.usageStatus = code
 		err := member.post(t.Context(), "/v1/usage", member.Upload, &snapshot{Basis: basis, At: now.UnixMilli()}, nil)
-		if !errors.Is(err, rejected) {
-			t.Fatalf("HTTP %d mapped to %v, want rejected", code, err)
+		if !errors.Is(err, offline) {
+			t.Fatalf("HTTP %d mapped to %v, want offline", code, err)
 		}
 	}
 }
@@ -1409,6 +1420,8 @@ func TestUsageTransientErrorsKeepOfflineQueueAndBackoff(t *testing.T) {
 		{name: "http_500", status: http.StatusInternalServerError},
 		{name: "http_429", status: http.StatusTooManyRequests},
 		{name: "http_408", status: http.StatusRequestTimeout},
+		{name: "http_404", status: http.StatusNotFound},
+		{name: "http_405", status: http.StatusMethodNotAllowed},
 		{name: "network_disconnect", drop: true},
 	}
 	for _, tc := range cases {
