@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +14,18 @@ import (
 )
 
 type lockHandle = *os.File
+
+// currentUIDFunc returns the effective user ID; overridable in unit tests.
+var currentUIDFunc = os.Getuid
+
+var globalSharedDirs = []string{
+	"/tmp",
+	"/var/tmp",
+	"/private/tmp",
+	"/private/var/tmp",
+	"/dev/shm",
+	"/Users/Shared",
+}
 
 func localPath(path string) bool {
 	return filepath.IsAbs(path)
@@ -24,6 +37,209 @@ func pathEqual(a, b string) bool {
 		return strings.EqualFold(ca, cb)
 	}
 	return ca == cb
+}
+
+func isUnderPath(path, base string) bool {
+	cp := filepath.Clean(path)
+	cb := filepath.Clean(base)
+	if strings.EqualFold(cp, cb) {
+		return true
+	}
+	prefix := strings.ToLower(cb) + "/"
+	return strings.HasPrefix(strings.ToLower(cp), prefix)
+}
+
+func isGlobalSharedPath(path string) bool {
+	for _, base := range globalSharedDirs {
+		if isUnderPath(path, base) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDirectGlobalSharedDir(path string) bool {
+	cp := filepath.Clean(path)
+	for _, base := range globalSharedDirs {
+		if strings.EqualFold(cp, base) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCloudSyncPath(path string) bool {
+	parts := strings.Split(filepath.Clean(path), string(filepath.Separator))
+	for i, part := range parts {
+		lower := strings.ToLower(part)
+		if lower == "" {
+			continue
+		}
+		if lower == "library" && i+1 < len(parts) {
+			next := strings.ToLower(parts[i+1])
+			if next == "mobile documents" || next == "cloudstorage" {
+				return true
+			}
+		}
+		switch lower {
+		case "com~apple~clouddocs",
+			"icloud drive",
+			"dropbox",
+			"google drive",
+			"googledrive",
+			"my drive",
+			"box",
+			"box sync",
+			"nextcloud",
+			"owncloud",
+			"pcloud",
+			"pclouddrive",
+			"mega",
+			"syncthing",
+			"nutstore",
+			"坚果云",
+			"baidunetdisk",
+			"百度网盘":
+			return true
+		}
+		if lower == "onedrive" || strings.HasPrefix(lower, "onedrive ") || strings.HasPrefix(lower, "onedrive-") {
+			return true
+		}
+	}
+	return false
+}
+
+func statUID(info os.FileInfo) (uint32, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return 0, false
+	}
+	return st.Uid, true
+}
+
+func checkSymlinkAncestors(cleaned string) (lastPath string, lastInfo os.FileInfo, err error) {
+	parts := strings.Split(cleaned, string(filepath.Separator))
+	cur := string(filepath.Separator)
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, statErr := os.Lstat(cur)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return lastPath, lastInfo, nil
+		}
+		if statErr != nil {
+			return "", nil, fmt.Errorf("%w: failed to inspect data directory path", invalidStorage)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			// On macOS, /var is a system symlink to private/var (e.g. /var/folders).
+			if runtime.GOOS == "darwin" && cur == "/var" {
+				lastPath, lastInfo = cur, info
+				continue
+			}
+			return "", nil, fmt.Errorf("%w: symlink not allowed in data directory path", invalidStorage)
+		}
+		if cur != cleaned && !info.IsDir() {
+			return "", nil, fmt.Errorf("%w: non-directory component in data directory path", invalidStorage)
+		}
+		lastPath, lastInfo = cur, info
+	}
+	return lastPath, lastInfo, nil
+}
+
+func validateCustomDataDir(raw string) (string, error) {
+	if !localPath(raw) {
+		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA must be an absolute path", invalidStorage)
+	}
+	cleaned := filepath.Clean(raw)
+	if cleaned == string(filepath.Separator) {
+		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot be root directory", invalidStorage)
+	}
+	if isGlobalSharedPath(cleaned) {
+		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot point to a shared directory", invalidStorage)
+	}
+	if isCloudSyncPath(cleaned) {
+		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot point to a cloud-synced directory", invalidStorage)
+	}
+	lastPath, lastInfo, err := checkSymlinkAncestors(cleaned)
+	if err != nil {
+		return "", err
+	}
+	uid := uint32(currentUIDFunc())
+	if lastPath == cleaned && lastInfo != nil {
+		if !lastInfo.IsDir() {
+			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA must be a directory", invalidStorage)
+		}
+		owner, ok := statUID(lastInfo)
+		if !ok || owner != uid {
+			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA must be owned by current user", invalidStorage)
+		}
+		if lastInfo.Mode().Perm()&0077 != 0 {
+			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA permissions are too broad (require 0700)", invalidStorage)
+		}
+	} else if lastInfo != nil {
+		owner, ok := statUID(lastInfo)
+		if !ok || (owner != uid && owner != 0) {
+			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA parent directory is owned by another user", invalidStorage)
+		}
+	}
+	return cleaned, nil
+}
+
+func ensureDataDir(dir string) error {
+	if !localPath(dir) {
+		return invalidStorage
+	}
+	cleaned := filepath.Clean(dir)
+	if cleaned == string(filepath.Separator) || isDirectGlobalSharedDir(cleaned) || isCloudSyncPath(cleaned) {
+		return invalidStorage
+	}
+	if _, _, err := checkSymlinkAncestors(cleaned); err != nil {
+		return err
+	}
+	info, err := os.Lstat(cleaned)
+	if errors.Is(err, os.ErrNotExist) {
+		if os.MkdirAll(cleaned, 0700) != nil {
+			return invalidStorage
+		}
+		info, err = os.Lstat(cleaned)
+	}
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return invalidStorage
+	}
+	owner, ok := statUID(info)
+	if !ok || owner != uint32(currentUIDFunc()) {
+		return invalidStorage
+	}
+	if info.Mode().Perm() != 0700 {
+		if os.Chmod(cleaned, 0700) != nil {
+			return invalidStorage
+		}
+	}
+	return nil
+}
+
+func validateExistingDataDir(dir string) error {
+	if !localPath(dir) {
+		return invalidStorage
+	}
+	cleaned := filepath.Clean(dir)
+	if cleaned == string(filepath.Separator) || isDirectGlobalSharedDir(cleaned) || isCloudSyncPath(cleaned) {
+		return invalidStorage
+	}
+	info, err := os.Lstat(cleaned)
+	if errors.Is(err, os.ErrNotExist) {
+		return os.ErrNotExist
+	}
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return invalidStorage
+	}
+	owner, ok := statUID(info)
+	if !ok || owner != uint32(currentUIDFunc()) {
+		return invalidStorage
+	}
+	return nil
 }
 
 func layout() (paths, error) {
@@ -47,8 +263,12 @@ func layout() (paths, error) {
 		}
 	}
 	data := filepath.Join(local, "agy-family-usage")
-	if custom := os.Getenv("AGY_FAMILY_USAGE_DATA"); localPath(custom) {
-		data = custom
+	if custom := strings.TrimSpace(os.Getenv("AGY_FAMILY_USAGE_DATA")); custom != "" {
+		validated, err := validateCustomDataDir(custom)
+		if err != nil {
+			return paths{}, err
+		}
+		data = validated
 	}
 	cache := filepath.Join(home, ".cache", "magpie")
 	if custom := os.Getenv("XDG_CACHE_HOME"); localPath(custom) {
@@ -61,28 +281,76 @@ func layout() (paths, error) {
 	return paths{home: home, roaming: roaming, local: local, data: data, cache: cache, config: config}, nil
 }
 
-// save persists state files with owner-only permissions (0600 inside a 0700
-// directory) to avoid repeated macOS Keychain prompts during background syncs.
+// save encrypts state files using a versioned AES-256-GCM envelope backed by
+// the platform keystore (macOS Keychain or Linux Secret Service) and writes
+// them atomically with 0600 permissions inside a validated 0700 directory.
 func (dirs paths) save(name string, value any) error {
-	if os.MkdirAll(dirs.data, 0700) != nil {
-		return invalidStorage
+	if err := ensureDataDir(dirs.data); err != nil {
+		return err
 	}
-	data, err := json.Marshal(value)
+	plain, err := json.Marshal(value)
 	if err != nil {
 		return invalidStorage
 	}
-	return writeAtomicMode(filepath.Join(dirs.data, name), data, 0600)
+	defer zeroBytes(plain)
+
+	key, err := getOrCreateMasterKey(dirs.data)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(key)
+
+	sealed, err := sealEnvelope(key, name, plain)
+	if err != nil {
+		return err
+	}
+	return writeAtomicMode(filepath.Join(dirs.data, name), sealed, 0600)
 }
 
+// load decrypts AEAD-protected state files and transparently upgrades legacy
+// v0.4.17 plaintext JSON files in place upon successful strict validation.
 func (dirs paths) load(name string, value any) error {
-	plain, err := readFile(filepath.Join(dirs.data, name), 16<<20)
+	if err := validateExistingDataDir(dirs.data); err != nil {
+		return err
+	}
+	raw, err := readFile(filepath.Join(dirs.data, name), 16<<20)
 	if errors.Is(err, os.ErrNotExist) {
 		return os.ErrNotExist
 	}
-	if err != nil || !strict(plain, value) {
+	if err != nil {
 		return invalidStorage
 	}
+	if hasEnvelopeMagic(raw) {
+		key, err := getMasterKey(dirs.data)
+		if err != nil {
+			return err
+		}
+		defer zeroBytes(key)
+
+		plain, err := openEnvelope(key, name, raw)
+		if err != nil {
+			return invalidStorage
+		}
+		defer zeroBytes(plain)
+
+		if !strict(plain, value) {
+			return invalidStorage
+		}
+		return nil
+	}
+	// Legacy v0.4.17 plaintext JSON: strictly validate, then atomically migrate
+	// to an AEAD envelope on disk.
+	if !strict(raw, value) {
+		return invalidStorage
+	}
+	if err := dirs.save(name, value); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (dirs paths) clearStorageKey() {
+	deleteMasterKey(dirs.data)
 }
 
 // lock takes an exclusive per-user lock so only one sync runs at a time.
@@ -99,8 +367,8 @@ func closeLock(handle lockHandle) {
 }
 
 func (dirs paths) lockNamed(file string) (lockHandle, error) {
-	if os.MkdirAll(dirs.data, 0700) != nil {
-		return nil, invalidStorage
+	if err := ensureDataDir(dirs.data); err != nil {
+		return nil, err
 	}
 	path := filepath.Join(dirs.data, file)
 	handle, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
