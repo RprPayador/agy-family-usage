@@ -27,7 +27,8 @@ func layout() (paths, error) {
 	if err != nil || !localPath(home) || !localPath(roaming) || !localPath(local) {
 		return paths{}, invalidStorage
 	}
-	data := filepath.Join(local, "agy-family-usage")
+	defaultData := filepath.Join(local, "agy-family-usage")
+	data := defaultData
 	cache := filepath.Join(home, ".cache", "magpie")
 	config := filepath.Join(home, ".config", "magpie")
 	if allowLayoutEnvOverrides {
@@ -41,7 +42,7 @@ func layout() (paths, error) {
 			config = filepath.Join(custom, "magpie")
 		}
 	}
-	return paths{home: home, roaming: roaming, local: local, data: data, cache: cache, config: config}, nil
+	return paths{home: home, roaming: roaming, local: local, data: data, defaultData: defaultData, cache: cache, config: config}, nil
 }
 
 func protect(data []byte, encrypt bool) ([]byte, error) {

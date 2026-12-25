@@ -28,6 +28,27 @@ func TestUnixLayoutSaveLoadAndFlock(t *testing.T) {
 			t.Fatalf("darwin roaming/local = (%q, %q), want %q", dirs.roaming, dirs.local, wantSupport)
 		}
 	}
+	if dirs.defaultData == "" || dirs.defaultData != dirs.data || dirs.trustedDataDir() != dirs.defaultData {
+		t.Fatalf("defaultData mismatch: data=%q defaultData=%q trusted=%q", dirs.data, dirs.defaultData, dirs.trustedDataDir())
+	}
+
+	prevAllow := allowLayoutEnvOverrides
+	allowLayoutEnvOverrides = true
+	t.Cleanup(func() { allowLayoutEnvOverrides = prevAllow })
+	customData := t.TempDir()
+	t.Setenv("AGY_FAMILY_USAGE_DATA", customData)
+	customDirs, err := layout()
+	if err != nil {
+		t.Fatalf("layout with AGY_FAMILY_USAGE_DATA failed: %v", err)
+	}
+	if customDirs.data != customData {
+		t.Fatalf("custom data = %q, want %q", customDirs.data, customData)
+	}
+	if customDirs.defaultData != dirs.defaultData || customDirs.trustedDataDir() != dirs.defaultData {
+		t.Fatalf("AGY_FAMILY_USAGE_DATA must not override defaultData/trustedDataDir: got (%q, %q), want %q", customDirs.defaultData, customDirs.trustedDataDir(), dirs.defaultData)
+	}
+	allowLayoutEnvOverrides = prevAllow
+	t.Setenv("AGY_FAMILY_USAGE_DATA", "")
 
 	type payload struct {
 		Value string `json:"value"`
