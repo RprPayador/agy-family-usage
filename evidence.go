@@ -1121,8 +1121,9 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 				foreignAuth = true
 				hadForeign = true
 			} else if overlongBoundary {
+				// Keep any existing foreignAuth=true intact: an overlong line cannot be
+				// fully verified within desktopLogBufBytes, so stay fail-closed.
 				clear(seen)
-				foreignAuth = false
 				hadBoundary = true
 			}
 			if errors.Is(readErr, io.EOF) {

@@ -817,7 +817,49 @@ func TestDesktopLogOwnershipTrailingPartialLineAndOverlongLines(t *testing.T) {
 		})
 	}
 
-	// 5. Total scan byte budget exceeded must fail closed (empty verified, cleanPreLog=false).
+	// 5. Overlong (>128 KiB) [auth-status] or transient valid=false line after foreign applyAuthResult
+	// must NOT reset foreignAuth=false (stay fail-closed for subsequent foreign calls).
+	foreignOverlongCases := []struct {
+		name string
+		line string
+	}{
+		{
+			name: "foreign-kept-across-overlong-auth-status-has-token-true",
+			line: fmt.Sprintf("ERROR: logging before google.Init: I%s 1 auth_status_telemetry.go:59] [auth-status] rpc=has_auth_token has_token=true %s\r\n", desktopStamp(t1.Add(2*time.Minute)), strings.Repeat("h", 160<<10)),
+		},
+		{
+			name: "foreign-kept-across-overlong-transient-valid-false",
+			line: fmt.Sprintf("ERROR: logging before google.Init: I%s 1 auth_status_telemetry.go:82] [auth-status] ms=9517 net_error=timeout reason=transient rpc=get_auth_status valid=false %s\r\n", desktopStamp(t1.Add(2*time.Minute)), strings.Repeat("v", 160<<10)),
+		},
+		{
+			name: "foreign-kept-across-overlong-auth-status-after-128k",
+			line: fmt.Sprintf("ERROR: logging before google.Init: I%s 1 dump.go:1] %s [auth-status] rpc=get_auth_status valid=true\r\n", desktopStamp(t1.Add(2*time.Minute)), strings.Repeat("s", 160<<10)),
+		},
+	}
+	for _, tc := range foreignOverlongCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs, root := rootFor(t)
+			tAfter := t1.Add(3 * time.Minute)
+			logText := strings.Join([]string{
+				fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server_oauth.go:215] applyAuthResult: email=other@example.invalid, authMethod=consumer, quotaProject=\r\n", desktopStamp(t1.Add(time.Minute))),
+				tc.line,
+				desktopResponseLine(tAfter.Add(100*time.Millisecond), "resp-foreign-after-ol"),
+			}, "")
+			writeDesktopLog(t, dirs, logText)
+			res := desktopLogOwnership(root, account, now.Add(-time.Hour), now)
+			if len(res.verified) != 0 || res.cleanPreLog {
+				t.Fatalf("case %s cleared foreignAuth on overlong boundary line: %+v", tc.name, res)
+			}
+			desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
+			writeStep(t, desktop, "conv-foreign-ol", "resp-foreign-after-ol", "gemini-4-neon-d", tAfter, tokens{Input: 10000, Output: 1000})
+			calls, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+			if len(calls) != 0 {
+				t.Fatalf("case %s attributed foreign call after overlong line: %+v", tc.name, calls)
+			}
+		})
+	}
+
+	// 6. Total scan byte budget exceeded must fail closed (empty verified, cleanPreLog=false).
 	t.Run("scan-byte-budget-fail-closed", func(t *testing.T) {
 		origBytes := maxDesktopLogBytes
 		maxDesktopLogBytes = 1024
