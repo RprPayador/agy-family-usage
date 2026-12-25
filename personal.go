@@ -317,7 +317,7 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	since := earliest
 	scanCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	calls, skips, conflictedIDs := dirs.evidence(scanCtx, scope{CLI: true, Desktop: true}, login, dirs.loadAnchors(), time.UnixMilli(since), time.UnixMilli(now))
+	calls, skips, conflictedIDs := dirs.evidenceWithConflicts(scanCtx, scope{CLI: true, Desktop: true}, login, dirs.loadAnchors(), time.UnixMilli(since), time.UnixMilli(now))
 	if scanCtx.Err() != nil || dirs.guard(member, login, time.Now()) != nil {
 		return visible
 	}

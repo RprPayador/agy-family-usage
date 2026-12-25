@@ -82,7 +82,7 @@ func TestDesktopPreInstallHistoryAndEndToEndSync(t *testing.T) {
 	writeStep(t, desktop, "conv-post", "resp-after-login-00001", "gemini-4-neon-d", afterLogin, tokens{Input: 100000, Output: 30000, Read: 1000000})
 
 	// No anchors.json at all (pre-install / before IDE restart).
-	calls, skips, _ := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	calls, skips := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(calls) != 1 {
 		t.Fatalf("expected 1 post-login desktop call, got %d (%+v) skips=%v", len(calls), calls, skips)
 	}
@@ -157,7 +157,7 @@ func TestDesktopLogBoundaryProtection(t *testing.T) {
 			writeStep(t, desktop, "conv-b", "resp-before-boundary1", "gemini-4-neon-d", t1, tokens{Input: 10000, Output: 1000})
 			writeStep(t, desktop, "conv-b", "resp-after-boundary01", "gemini-4-neon-d", t2, tokens{Input: 10000, Output: 1000})
 
-			calls, skips, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+			calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 			if _, leaked := calls["resp-before-boundary1"]; leaked {
 				t.Fatalf("boundary %s failed to reject earlier ResponseID", tc.name)
 			}
@@ -197,7 +197,7 @@ func TestDesktopLogForeignApplyAuthResultBlocksUntilRelogin(t *testing.T) {
 	writeStep(t, desktop, "conv-f", "resp-during-foreign01", "gemini-4-neon-d", t2, tokens{Input: 10000, Output: 1000})
 	writeStep(t, desktop, "conv-f", "resp-after-relogin001", "gemini-4-neon-d", t3, tokens{Input: 10000, Output: 1000})
 
-	calls, _, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	calls, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(calls) != 1 || calls["resp-after-relogin001"].ID != "resp-after-relogin001" {
 		t.Fatalf("expected only post-relogin response, got %+v", calls)
 	}
@@ -215,7 +215,7 @@ func TestDesktopLogMismatchedProfileAndIdentityRejectAll(t *testing.T) {
 		desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
 		writeStep(t, desktop, "conv-m", "resp-mismatch-prof001", "gemini-4-neon-d", t1, tokens{Input: 50000, Output: 5000})
 
-		calls, skips, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+		calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 		if len(calls) != 0 {
 			t.Fatalf("mismatched app_storage.json must reject all desktop responses, got %+v", calls)
 		}
@@ -231,7 +231,7 @@ func TestDesktopLogMismatchedProfileAndIdentityRejectAll(t *testing.T) {
 		desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
 		writeStep(t, desktop, "conv-m", "resp-missing-prof0001", "gemini-4-neon-d", t1, tokens{Input: 50000, Output: 5000})
 
-		calls, _, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+		calls, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 		if len(calls) != 0 {
 			t.Fatalf("missing app_storage.json must reject all desktop responses, got %+v", calls)
 		}
@@ -245,7 +245,7 @@ func TestDesktopLogMismatchedProfileAndIdentityRejectAll(t *testing.T) {
 		desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
 		writeStep(t, desktop, "conv-m", "resp-mismatch-cred001", "gemini-4-neon-d", t1, tokens{Input: 50000, Output: 5000})
 
-		calls, _, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+		calls, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 		if len(calls) != 0 {
 			t.Fatalf("mismatched dirs.login() must reject desktop log responses, got %+v", calls)
 		}
@@ -282,7 +282,7 @@ func TestDesktopLogRoutineAndTransientAuthStatusPreserveHistory(t *testing.T) {
 	writeStep(t, desktop, "conv-s", "resp-single-acct-0002", "gemini-4-neon-d", t2, tokens{Input: 20000, Output: 2000})
 	writeStep(t, desktop, "conv-s", "resp-single-acct-0003", "gemini-4-neon-d", t3, tokens{Input: 30000, Output: 3000})
 
-	calls, skips, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(calls) != 3 {
 		t.Fatalf("expected all 3 single-account desktop calls preserved across routine/transient auth-status, got %d (%+v) skips=%v", len(calls), calls, skips)
 	}
@@ -313,7 +313,7 @@ func TestDesktopLogTimestampSanityAndDuplicateConflict(t *testing.T) {
 	writeStep(t, desktop, "conv-t", "resp-skew-time-000001", "gemini-4-neon-d", tSkewed, tokens{Input: 10000, Output: 1000})
 	writeStep(t, desktop, "conv-t", "resp-dup-conflict0001", "gemini-4-neon-d", tDup, tokens{Input: 10000, Output: 1000})
 
-	calls, _, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	calls, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(calls) != 1 || calls["resp-good-time-000001"].ID != "resp-good-time-000001" {
 		t.Fatalf("expected only timestamp-consistent non-duplicate response, got %+v", calls)
 	}
@@ -530,7 +530,7 @@ func TestDesktopPreLogFailClosedOnAccountSwitchAndPostStartAntiForgery(t *testin
 		writeStep(t, desktop, "conv-pre", "resp-valid-pre-000001", "gemini-4-neon-d", preAt, tokens{Input: 10000, Output: 1000})
 		writeStep(t, desktop, "conv-post", "resp-forged-post-0001", "gemini-4-neon-d", postUnloggedAt, tokens{Input: 50000, Output: 5000})
 
-		calls, skips, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+		calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 		if len(calls) != 1 || calls["resp-valid-pre-000001"].ID != "resp-valid-pre-000001" {
 			t.Fatalf("expected only pre-logStart call, got %+v skips=%v", calls, skips)
 		}
@@ -575,7 +575,7 @@ func TestDesktopPreLogFailClosedOnAccountSwitchAndPostStartAntiForgery(t *testin
 			desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
 			writeStep(t, desktop, "conv-pre", "resp-pre-blocked-0001", "gemini-4-neon-d", preAt, tokens{Input: 10000, Output: 1000})
 
-			calls, _, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+			calls, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 			if len(calls) != 0 {
 				t.Fatalf("case %s leaked pre-log .db call: %+v", tc.name, calls)
 			}
@@ -608,7 +608,7 @@ func TestDesktopNonAuthLogoutTextDoesNotWipeSeenOrCleanPreLog(t *testing.T) {
 	writeStep(t, desktop, "conv-n", "resp-before-text-0001", "gemini-4-neon-d", t1, tokens{Input: 10000, Output: 1000})
 	writeStep(t, desktop, "conv-n", "resp-after-text-00002", "gemini-4-neon-d", t2, tokens{Input: 10000, Output: 1000})
 
-	calls, skips, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(calls) != 3 {
 		t.Fatalf("unrelated logout/signout text wiped desktop calls: got %d (%+v) skips=%v", len(calls), calls, skips)
 	}
@@ -704,7 +704,7 @@ func TestDesktopInsidersDiscoveryAndPreLogRecovery(t *testing.T) {
 	writeStep(t, insidersDir, "conv-ins", "resp-insiders-pre-001", "gemini-4-neon-d", preAt, tokens{Input: 30000, Output: 5000})
 	writeStep(t, insidersDir, "conv-ins", "resp-insiders-post-01", "gemini-4-neon-d", postAt, tokens{Input: 40000, Output: 6000})
 
-	calls, skips, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(calls) != 2 {
 		t.Fatalf("expected 2 Insiders desktop calls, got %d (%+v) skips=%v", len(calls), calls, skips)
 	}

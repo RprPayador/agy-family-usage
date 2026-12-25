@@ -234,7 +234,7 @@ func TestConflictingDuplicatePurgedFromVerifiedCallsLedgerAndReadOnly(t *testing
 	writeStep(t, cli, "cli-conv-a", conflictID, "gemini-4-neon-d", tConflict, tokens{Input: 100000, Output: 10000})
 	writeStep(t, cli, "cli-conv-b", conflictID, "gemini-4-carbon-d", tConflict, tokens{Input: 999999, Output: 99999})
 
-	live, skips, conflictedIDs := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	live, skips, conflictedIDs := dirs.evidenceWithConflicts(t.Context(), scope{CLI: true, Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if skips["conflicting-duplicate"] == 0 {
 		t.Fatalf("expected conflicting-duplicate skip recorded, got skips=%v", skips)
 	}

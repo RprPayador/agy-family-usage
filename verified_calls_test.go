@@ -27,7 +27,7 @@ func TestVerifiedCallsLedgerPersistsCLIAndDesktopZeroPII(t *testing.T) {
 	writeDesktopLog(t, dirs, desktopResponseLine(tDesk.Add(200*time.Millisecond), "resp-desk-persist-001"))
 	writeStep(t, desktop, "desk-conv", "resp-desk-persist-001", "gemini-4-carbon", tDesk, tokens{Input: 380000, Output: 100000, Read: 250000})
 
-	live, _, conflicted := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	live, _, conflicted := dirs.evidenceWithConflicts(t.Context(), scope{CLI: true, Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(live) != 2 {
 		t.Fatalf("expected 2 live verified calls (CLI+Desktop), got %d", len(live))
 	}

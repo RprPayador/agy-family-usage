@@ -1399,7 +1399,12 @@ func appDataDir(raw, home string) string {
 	return app
 }
 
-func (dirs paths) evidence(ctx context.Context, selected scope, login string, book anchorBook, since, now time.Time) (map[string]call, map[string]int, map[string]bool) {
+func (dirs paths) evidence(ctx context.Context, selected scope, login string, book anchorBook, since, now time.Time) (map[string]call, map[string]int) {
+	found, skips, _ := dirs.evidenceWithConflicts(ctx, selected, login, book, since, now)
+	return found, skips
+}
+
+func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, login string, book anchorBook, since, now time.Time) (map[string]call, map[string]int, map[string]bool) {
 	skips := map[string]int{}
 	owners := map[string]string{}
 	var sources []string
@@ -1499,7 +1504,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 			rows, missingMeta, err := steps(ctx, filepath.Join(folder, file.Name()), since, now, accept)
 			if err != nil {
 				if ctx.Err() != nil {
-					return nil, skips
+					return nil, skips, nil
 				}
 				skips["db-read-error"]++
 				continue
