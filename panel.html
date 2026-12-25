@@ -1090,37 +1090,103 @@ const sourceLabels = {
   member: "成员同步"
 };
 
+const rawPanelToken = "__AGY_PANEL_TOKEN__";
+const panelToken = /^[0-9a-f]{64}$/i.test(rawPanelToken) ? rawPanelToken : "";
+
 let busy = false;
 let sequence = 0;
 let parentOrigin = "*";
+let originLocked = false;
+let opaqueHost = false;
+let hostPort = null;
+let initRequestId = null;
+let initialized = false;
 const requests = new Map();
-const send = message => parent.postMessage({ jsonrpc: "2.0", ...message }, parentOrigin);
+function send(message) {
+  const payload = { jsonrpc: "2.0", ...message };
+  if (hostPort) {
+    hostPort.postMessage(payload);
+    return;
+  }
+  parent.postMessage(payload, originLocked ? parentOrigin : "*");
+}
 function theme(value) {
   if (value === "dark" || value === "light") document.documentElement.style.colorScheme = value;
 }
 function request(method, params) {
   const id = ++sequence;
+  if (method === "ui/initialize") initRequestId = id;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       requests.delete(id);
+      if (initRequestId === id) initRequestId = null;
       reject(Error("家庭页面连接超时"));
     }, 130000);
     requests.set(id, { resolve, reject, timer });
-    send({ id, method, params });
+    try {
+      send({ id, method, params });
+    } catch (error) {
+      clearTimeout(timer);
+      requests.delete(id);
+      if (initRequestId === id) initRequestId = null;
+      reject(error);
+    }
   });
 }
-addEventListener("message", event => {
-  if (event.source !== parent || parentOrigin !== "*" && event.origin !== parentOrigin || event.data?.jsonrpc !== "2.0") return;
-  const message = event.data;
+function isUnauthorizedPanelError(error, result) {
+  if (error?.code === -32001) return true;
+  if (typeof error?.message === "string" && (error.message.includes("-32001") || /unauthorized panel action/i.test(error.message))) {
+    return true;
+  }
+  if (result?.isError && Array.isArray(result.content)) {
+    return result.content.some(item => typeof item?.text === "string" && (item.text.includes("-32001") || /unauthorized panel action/i.test(item.text)));
+  }
+  return false;
+}
+function handleHostMessage(message) {
+  if (message?.jsonrpc !== "2.0") return;
   if (message.method === "ui/notifications/host-context-changed") theme(message.params?.theme);
   if (message.method === "ui/resource-teardown" && Object.hasOwn(message, "id")) send({ id: message.id, result: {} });
   const pending = requests.get(message.id);
   if (!pending || !Object.hasOwn(message, "result") && !Object.hasOwn(message, "error")) return;
-  if (event.origin && event.origin !== "null") parentOrigin = event.origin;
   clearTimeout(pending.timer);
   requests.delete(message.id);
-  if (message.error) pending.reject(Error("连接失败"));
-  else pending.resolve(message.result);
+  if (message.error) {
+    const err = Error(message.error.message || "连接失败");
+    err.code = message.error.code;
+    pending.reject(err);
+  } else {
+    pending.resolve(message.result);
+  }
+}
+function attachHostPort(port) {
+  if (!port || hostPort) return;
+  hostPort = port;
+  hostPort.onmessage = event => handleHostMessage(event.data);
+  if (typeof hostPort.start === "function") hostPort.start();
+}
+addEventListener("message", event => {
+  if (event.source !== parent || event.data?.jsonrpc !== "2.0") return;
+  if (originLocked && event.origin !== parentOrigin) return;
+  if (opaqueHost && event.origin !== "null") return;
+  const message = event.data;
+  const isInitResponse = initRequestId !== null && message.id === initRequestId && (Object.hasOwn(message, "result") || Object.hasOwn(message, "error"));
+  if (isInitResponse) {
+    if (!originLocked && event.origin && event.origin !== "null") {
+      parentOrigin = event.origin;
+      originLocked = true;
+    } else if (!originLocked && event.origin === "null") {
+      opaqueHost = true;
+    }
+    if (event.ports && event.ports.length > 0 && event.ports[0]) {
+      attachHostPort(event.ports[0]);
+    }
+    initRequestId = null;
+    if (Object.hasOwn(message, "result")) initialized = true;
+  } else if (!originLocked && !hostPort && !initialized && event.ports && event.ports.length > 0 && event.ports[0]) {
+    attachHostPort(event.ports[0]);
+  }
+  handleHostMessage(message);
 });
 
 function knownAmount(part) {
@@ -2869,18 +2935,33 @@ bars.onkeydown = event => {
   }
 };
 
+const expiredSessionMessage = "当前面板会话令牌已失效（插件可能已重启）。请重新打开或刷新面板以获取新的会话令牌后再重试。";
+
 async function act(op, extra = {}) {
   if (busy) return;
+  const isWrite = op === "join" || op === "leave" || op === "sync";
   busy = true;
   for (const id of ["refresh", "syncNow", "join", "leaveYes"]) node(id).disabled = true;
   node("state").className = "busy";
   node("state").textContent = op === "join" ? "正在加入家庭…" : op === "leave" ? "正在退出家庭…" : op === "sync" ? "正在同步本机用量…" : "正在读取家庭报表…";
   try {
-    const result = await request("tools/call", { name: "family_panel_action", arguments: { op, ...extra } });
+    const args = { op, ...extra };
+    if (isWrite && panelToken) args.panelToken = panelToken;
+    const result = await request("tools/call", { name: "family_panel_action", arguments: args });
+    if (isUnauthorizedPanelError(null, result)) {
+      const authError = Error("Unauthorized panel action");
+      authError.code = -32001;
+      throw authError;
+    }
     const data = result?.structuredContent;
     if (!data?.local) throw Error("没有收到报表");
     draw(data);
-  } catch {
+  } catch (error) {
+    if (isUnauthorizedPanelError(error)) {
+      node("state").className = "";
+      node("state").textContent = expiredSessionMessage;
+      return;
+    }
     hasRenderedReport = false;
     node("family").hidden = node("personal").hidden = true;
     node("state").className = "";
