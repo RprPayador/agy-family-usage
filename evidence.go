@@ -1194,7 +1194,8 @@ func parseDesktopTime(stamp []byte, ref time.Time) (time.Time, bool) {
 
 func isTransientDesktopAuthStatus(trimmed []byte) bool {
 	return bytes.Contains(trimmed, []byte("reason=transient")) ||
-		bytes.Contains(trimmed, []byte("net_error="))
+		bytes.Contains(trimmed, []byte("net_error=")) ||
+		bytes.Contains(trimmed, []byte("reason=other"))
 }
 
 func isDesktopAuthModuleLine(trimmed []byte) bool {
@@ -1361,7 +1362,6 @@ func (book anchorBook) addDesktop(raw []byte, login string, priorState desktopAu
 	if login == "" || priorState == desktopAuthForeignBlocked {
 		return
 	}
-	state := priorState
 	for line := range bytes.Lines(raw) {
 		trimmed := trimDesktopLogLine(line)
 		if len(trimmed) == 0 {
@@ -1370,12 +1370,7 @@ func (book anchorBook) addDesktop(raw []byte, login string, priorState desktopAu
 		if bytes.Contains(trimmed, []byte("applyAuthResult:")) {
 			return
 		}
-		ev := classifyDesktopAuth(trimmed, login)
-		if ev != desktopAuthNone {
-			return
-		}
-		state = advanceDesktopAuthState(state, ev)
-		if state == desktopAuthForeignBlocked {
+		if classifyDesktopAuth(trimmed, login) != desktopAuthNone {
 			return
 		}
 	}
