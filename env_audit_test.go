@@ -2,13 +2,16 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -298,69 +301,101 @@ func TestPolicyNegotiationProxyEnvBlockedStateFallback(t *testing.T) {
 }
 
 func TestSyncRunRecoversAfterProxyEnvBlockedAgainstStrictPolicyServer(t *testing.T) {
-	stubAuditSources(t, nil, winINetProxyConfig{})
-	now := time.Now()
-	dirs := testPaths(t)
-	stubIdentity(t, account)
-	family := newFakeFamily(now)
+	runRecovery := func(t *testing.T, baseEnv []string, wantStates []string, wantAudits [][]string) {
+		t.Helper()
+		stubAuditSources(t, nil, winINetProxyConfig{})
+		var currentEnv []string
+		prevEnv := environSource
+		environSource = func() []string { return slices.Clone(currentEnv) }
+		t.Cleanup(func() { environSource = prevEnv })
 
-	var mu sync.Mutex
-	var policyStates []string
-	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-		if req.URL.Path == "/v1/policy" && req.Method == http.MethodPost {
-			body, _ := io.ReadAll(io.LimitReader(req.Body, 8192))
-			var hello clientHello
-			if !strict(body, &hello) {
-				rw.WriteHeader(http.StatusBadRequest)
+		now := time.Now()
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		family := newFakeFamily(now)
+
+		var mu sync.Mutex
+		var policyStates []string
+		var policyAudits [][]string
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/v1/policy" && req.Method == http.MethodPost {
+				body, _ := io.ReadAll(io.LimitReader(req.Body, 8192))
+				var hello clientHello
+				if !strict(body, &hello) {
+					rw.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				policyStates = append(policyStates, hello.State)
+				policyAudits = append(policyAudits, slices.Clone(hello.Audit))
+				mu.Unlock()
+				// Mirror legacy strict server: reject "proxy-env-blocked" with HTTP 400.
+				if hello.State == proxyEnvBlocked.Error() {
+					rw.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				rw.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(rw).Encode(clientPolicy{IntervalSeconds: 240, UploadAllowed: true})
 				return
 			}
-			mu.Lock()
-			policyStates = append(policyStates, hello.State)
-			mu.Unlock()
-			// Mirror magpie-plus hello.valid(): reject "proxy-env-blocked" with HTTP 400.
-			if hello.State == proxyEnvBlocked.Error() {
-				rw.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			rw.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(rw).Encode(clientPolicy{IntervalSeconds: 240, UploadAllowed: true})
-			return
+			family.ServeHTTP(rw, req)
+		}))
+		t.Cleanup(server.Close)
+
+		if _, err := dirs.join(server.URL+"#"+family.secret+family.permit.Code, scope{CLI: true}); err != nil {
+			t.Fatal(err)
 		}
-		family.ServeHTTP(rw, req)
-	}))
-	t.Cleanup(server.Close)
+		cacheQuota(t, dirs, now)
+		seedVerifiedCall(t, dirs, now, "response-recover-1")
 
-	if _, err := dirs.join(server.URL+"#"+family.secret+family.permit.Code, scope{CLI: true}); err != nil {
-		t.Fatal(err)
-	}
-	cacheQuota(t, dirs, now)
-	seedVerifiedCall(t, dirs, now, "response-recover-1")
+		// 1. Trigger proxy-env-blocked so saved.LastState becomes "proxy-env-blocked".
+		currentEnv = append(slices.Clone(baseEnv), "CODE_ASSIST_ENDPOINT=https://proxy.example.invalid")
+		blockedSt := dirs.syncRun(true)
+		if blockedSt.State != proxyEnvBlocked.Error() {
+			t.Fatalf("expected proxy-env-blocked, got %+v", blockedSt)
+		}
 
-	// 1. Trigger proxy-env-blocked so saved.LastState becomes "proxy-env-blocked".
-	t.Setenv("CODE_ASSIST_ENDPOINT", "https://proxy.example.invalid")
-	blockedSt := dirs.syncRun(true)
-	if blockedSt.State != proxyEnvBlocked.Error() {
-		t.Fatalf("expected proxy-env-blocked, got %+v", blockedSt)
+		// 2. Clear the env override and re-sync; policyWithAudit() must converge to ""
+		// and apply the server's updated interval & uploadAllowed.
+		currentEnv = slices.Clone(baseEnv)
+		recoveredSt := dirs.syncRun(true)
+		if recoveredSt.State != "sent" {
+			t.Fatalf("expected recovery to sent, got %+v", recoveredSt)
+		}
+		if recoveredSt.Interval != 240 {
+			t.Fatalf("expected policy interval 240 after fallback, got %d", recoveredSt.Interval)
+		}
+		if len(family.uploads) != 1 {
+			t.Fatalf("expected 1 upload after recovery, got %d", len(family.uploads))
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Equal(policyStates, wantStates) {
+			t.Fatalf("policy states = %v, want %v", policyStates, wantStates)
+		}
+		if len(policyAudits) != len(wantAudits) {
+			t.Fatalf("policy audits = %v, want %v", policyAudits, wantAudits)
+		}
+		for i := range wantAudits {
+			if !slices.Equal(policyAudits[i], wantAudits[i]) {
+				t.Fatalf("policy audits[%d] = %v, want %v", i, policyAudits[i], wantAudits[i])
+			}
+		}
 	}
 
-	// 2. Clear the env override and re-sync; policy() must fall back from 400 to ""
-	// and apply the server's updated interval & uploadAllowed.
-	t.Setenv("CODE_ASSIST_ENDPOINT", "")
-	recoveredSt := dirs.syncRun(true)
-	if recoveredSt.State != "sent" {
-		t.Fatalf("expected recovery to sent, got %+v", recoveredSt)
-	}
-	if recoveredSt.Interval != 240 {
-		t.Fatalf("expected policy interval 240 after fallback, got %d", recoveredSt.Interval)
-	}
-	if len(family.uploads) != 1 {
-		t.Fatalf("expected 1 upload after recovery, got %d", len(family.uploads))
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if !slices.Equal(policyStates, []string{"proxy-env-blocked", ""}) {
-		t.Fatalf("policy states = %v, want [proxy-env-blocked \"\"]", policyStates)
-	}
+	t.Run("clean_env_two_step_fallback", func(t *testing.T) {
+		runRecovery(t, nil,
+			[]string{"proxy-env-blocked", ""},
+			[][]string{nil, nil},
+		)
+	})
+
+	t.Run("proxy_env_three_step_fallback", func(t *testing.T) {
+		runRecovery(t, []string{"HTTPS_PROXY=http://127.0.0.1:7890"},
+			[]string{"proxy-env-blocked", "proxy-env-blocked", ""},
+			[][]string{{"proxy-env:HTTPS_PROXY"}, nil, nil},
+		)
+	})
 }
 
 func TestAuditBlocksHostsHijack(t *testing.T) {
@@ -623,5 +658,273 @@ func TestPolicyWithAuditNegotiationAndLegacyFallback(t *testing.T) {
 			{state: proxyEnvBlocked.Error(), audit: nil},
 			{state: "", audit: nil},
 		})
+	})
+}
+
+func TestPolicyAuditOutboundSanitizationAndOmission(t *testing.T) {
+	t.Run("wininet_proxy_redacted_and_bounds_enforced", func(t *testing.T) {
+		longProxy := "wininet-proxy:http=secret-corp-proxy.internal:8080;https=10.24.56.78:8443;" + strings.Repeat("x", 300)
+		rawAudit := []string{
+			"proxy-env:HTTPS_PROXY",
+			"wininet-proxy:http=corp-proxy.local:8080;https=203.0.113.9:8443",
+			"wininet-proxy:192.168.1.99:7890\x00\r\n",
+			longProxy,
+			"endpoint-override:CODE_ASSIST_ENDPOINT",
+			"hosts-hijack:cloudcode-pa.googleapis.com->loopback",
+			"custom-ca:SSL_CERT_FILE",
+			"env-signin:GEMINI_API_KEY",
+			// Duplicates and invalid entries that must be dropped or deduplicated:
+			"proxy-env:HTTPS_PROXY",
+			"unknown-prefix:foo",
+			"proxy-env:http://10.0.0.1:8080",
+			"custom-ca:/etc/ssl/private.pem",
+			"endpoint-override:" + strings.Repeat("A", 100),
+			"env-signin:BAD\x00NAME",
+			"env-signin:中文",
+			"endpoint-override:",
+		}
+
+		got := sanitizePolicyAudit(rawAudit)
+		want := []string{
+			"endpoint-override:CODE_ASSIST_ENDPOINT",
+			"hosts-hijack:cloudcode-pa.googleapis.com->loopback",
+			"proxy-env:HTTPS_PROXY",
+			"wininet-proxy",
+			"custom-ca:SSL_CERT_FILE",
+			"env-signin:GEMINI_API_KEY",
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("sanitizePolicyAudit() = %v, want %v", got, want)
+		}
+
+		// Verify cap at maxPolicyAuditEntries (16) while prioritizing blocking tags.
+		var many []string
+		for i := range 20 {
+			many = append(many, fmt.Sprintf("proxy-env:PROXY_%02d", i))
+		}
+		many = append(many, "endpoint-override:CODE_ASSIST_ENDPOINT")
+		capped := sanitizePolicyAudit(many)
+		if len(capped) != maxPolicyAuditEntries {
+			t.Fatalf("len(capped) = %d, want %d", len(capped), maxPolicyAuditEntries)
+		}
+		if capped[0] != "endpoint-override:CODE_ASSIST_ENDPOINT" {
+			t.Fatalf("expected blocking tag prioritized first, got %v", capped)
+		}
+
+		// End-to-end wire check via policyWithAudit().
+		now := time.Now()
+		permit := testPermit(now)
+		upload := strings.Repeat("d", 64)
+		var receivedBody string
+		var receivedHello clientHello
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			body, _ := io.ReadAll(io.LimitReader(req.Body, 4096))
+			receivedBody = string(body)
+			if !strict(body, &receivedHello) {
+				rw.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			rw.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(rw).Encode(clientPolicy{IntervalSeconds: 300, UploadAllowed: true})
+		}))
+		defer server.Close()
+
+		member := membership{
+			Server:     server.URL,
+			redemption: redemption{Permit: permit, Upload: upload},
+		}
+		if _, err := member.policyWithAudit(t.Context(), clientKind, version, "sent", rawAudit); err != nil {
+			t.Fatalf("policyWithAudit failed: %v", err)
+		}
+		if !slices.Equal(receivedHello.Audit, want) {
+			t.Fatalf("wire audit = %v, want %v", receivedHello.Audit, want)
+		}
+		for _, forbidden := range []string{"corp-proxy.local", "203.0.113.9", "192.168.1.99", "10.24.56.78", "secret-corp-proxy", "private.pem", "unknown-prefix"} {
+			if strings.Contains(receivedBody, forbidden) {
+				t.Fatalf("outbound /v1/policy body leaked %q: %s", forbidden, receivedBody)
+			}
+		}
+	})
+
+	t.Run("empty_nil_or_all_invalid_audit_omits_json_field", func(t *testing.T) {
+		now := time.Now()
+		permit := testPermit(now)
+		upload := strings.Repeat("e", 64)
+
+		for _, tc := range []struct {
+			name  string
+			audit []string
+		}{
+			{name: "nil", audit: nil},
+			{name: "empty", audit: []string{}},
+			{name: "all_invalid", audit: []string{"bad:entry", "proxy-env:http://10.0.0.1:8080", "env-signin:\x00"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var rawBody string
+				server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+					body, _ := io.ReadAll(io.LimitReader(req.Body, 4096))
+					rawBody = string(body)
+					rw.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(rw).Encode(clientPolicy{IntervalSeconds: 300, UploadAllowed: true})
+				}))
+				defer server.Close()
+
+				member := membership{
+					Server:     server.URL,
+					redemption: redemption{Permit: permit, Upload: upload},
+				}
+				if _, err := member.policyWithAudit(t.Context(), clientKind, version, "sent", tc.audit); err != nil {
+					t.Fatalf("policyWithAudit failed: %v", err)
+				}
+				if strings.Contains(rawBody, `"audit"`) {
+					t.Fatalf("expected JSON to omit audit field for %s, got %s", tc.name, rawBody)
+				}
+			})
+		}
+	})
+}
+
+func TestPolicyWithAuditChallenge409Retry(t *testing.T) {
+	t.Run("audit_present_409_challenge_resigns_and_succeeds", func(t *testing.T) {
+		clearChallengeCache()
+		t.Cleanup(clearChallengeCache)
+
+		rep := testIntegrityReport()
+		prevIntegrity := integrityOverride
+		integrityOverride = func() integrityReport { return rep }
+		t.Cleanup(func() { integrityOverride = prevIntegrity })
+
+		var calls atomic.Int32
+		var member membership
+		var gotAudit []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/policy" || r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			body, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+			call := calls.Add(1)
+			if call == 1 {
+				w.Header().Set(hdrIntegrityResult, integrityChallengeExpired)
+				w.Header().Set(hdrChallenge, "fresh-nonce-audit-409")
+				w.Header().Set(hdrChallengeExpires, strconv.FormatInt(time.Now().Add(3*time.Minute).Unix(), 10))
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			if !verifyAttestHeadersOnServer(r, body, member, rep, "fresh-nonce-audit-409", "") {
+				w.Header().Set(hdrIntegrityResult, "rejected")
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			var hello clientHello
+			if !strict(body, &hello) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			gotAudit = slices.Clone(hello.Audit)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(clientPolicy{IntervalSeconds: 300, UploadAllowed: true})
+		}))
+		t.Cleanup(srv.Close)
+
+		member = testAttestMember(srv.URL)
+		storeChallenge(member.sessionCacheKey(), "stale-nonce", time.Now().Add(time.Minute), "", time.Now())
+
+		plan, err := member.policyWithAudit(t.Context(), clientKind, version, "sent", []string{
+			"wininet-proxy:192.168.1.50:8080",
+			"proxy-env:HTTPS_PROXY",
+		})
+		if err != nil || plan.IntervalSeconds != 300 || !plan.UploadAllowed {
+			t.Fatalf("expected 409 re-sign with audit to succeed, err=%v plan=%+v", err, plan)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("expected 2 /v1/policy calls (409 + re-signed 200), got %d", got)
+		}
+		wantAudit := []string{"wininet-proxy", "proxy-env:HTTPS_PROXY"}
+		if !slices.Equal(gotAudit, wantAudit) {
+			t.Fatalf("re-signed audit = %v, want %v", gotAudit, wantAudit)
+		}
+	})
+
+	t.Run("400_strips_audit_then_409_challenge_resigns_and_succeeds", func(t *testing.T) {
+		clearChallengeCache()
+		t.Cleanup(clearChallengeCache)
+
+		rep := testIntegrityReport()
+		prevIntegrity := integrityOverride
+		integrityOverride = func() integrityReport { return rep }
+		t.Cleanup(func() { integrityOverride = prevIntegrity })
+
+		type legacyHello struct {
+			Client         string   `json:"client"`
+			Version        string   `json:"version"`
+			State          string   `json:"state,omitempty"`
+			BinaryHash     string   `json:"binaryHash,omitempty"`
+			ManifestOK     *bool    `json:"manifestOk,omitempty"`
+			ManifestIssues []string `json:"manifestIssues,omitempty"`
+		}
+
+		var calls atomic.Int32
+		var member membership
+		var finalBody string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/policy" || r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			body, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+			call := calls.Add(1)
+			switch call {
+			case 1:
+				// Legacy server rejects unknown "audit" field with HTTP 400.
+				var legacy legacyHello
+				if strict(body, &legacy) {
+					t.Errorf("expected first request to include audit field and fail legacy strict decode: %s", string(body))
+				}
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			case 2:
+				// Audit-stripped retry arrives with stale challenge; respond with 409 + fresh challenge.
+				var legacy legacyHello
+				if !strict(body, &legacy) {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set(hdrIntegrityResult, integrityChallengeExpired)
+				w.Header().Set(hdrChallenge, "fresh-nonce-after-400")
+				w.Header().Set(hdrChallengeExpires, strconv.FormatInt(time.Now().Add(3*time.Minute).Unix(), 10))
+				w.WriteHeader(http.StatusConflict)
+				return
+			default:
+				if !verifyAttestHeadersOnServer(r, body, member, rep, "fresh-nonce-after-400", "") {
+					w.Header().Set(hdrIntegrityResult, "rejected")
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				var legacy legacyHello
+				if !strict(body, &legacy) {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				finalBody = string(body)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(clientPolicy{IntervalSeconds: 300, UploadAllowed: true})
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		member = testAttestMember(srv.URL)
+		storeChallenge(member.sessionCacheKey(), "stale-nonce", time.Now().Add(time.Minute), "", time.Now())
+
+		plan, err := member.policyWithAudit(t.Context(), clientKind, version, "sent", []string{"proxy-env:HTTPS_PROXY"})
+		if err != nil || plan.IntervalSeconds != 300 || !plan.UploadAllowed {
+			t.Fatalf("expected 400->strip->409->resign to succeed, err=%v plan=%+v", err, plan)
+		}
+		if got := calls.Load(); got != 3 {
+			t.Fatalf("expected 3 /v1/policy calls (400 + 409 + 200), got %d", got)
+		}
+		if strings.Contains(finalBody, `"audit"`) {
+			t.Fatalf("expected final audit-stripped request to omit audit, got %s", finalBody)
+		}
 	})
 }

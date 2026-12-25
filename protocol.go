@@ -921,6 +921,103 @@ func (member membership) policyWithAudit(ctx context.Context, client, version, s
 	return member.policyOnce(ctx, client, version, state, audit, true)
 }
 
+const (
+	maxPolicyAuditEntries  = 16
+	maxPolicyAuditEntryLen = 96
+)
+
+var allowedPolicyAuditPrefixes = []string{
+	"endpoint-override:",
+	"hosts-hijack:",
+	"custom-ca:",
+	"proxy-env:",
+	"env-signin:",
+}
+
+// sanitizePolicyAudit normalizes, deduplicates, and bounds transport risk audit
+// tags before attaching them to outbound /v1/policy clientHello payloads.
+// Any wininet-proxy:* entry is collapsed to the host-free category code
+// "wininet-proxy" so local proxy hostnames or IPs are never transmitted.
+func sanitizePolicyAudit(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var blocking []string
+	var other []string
+	seen := make(map[string]struct{}, len(raw))
+	for _, item := range raw {
+		entry := normalizePolicyAuditEntry(item)
+		if entry == "" {
+			continue
+		}
+		if _, dup := seen[entry]; dup {
+			continue
+		}
+		seen[entry] = struct{}{}
+		if strings.HasPrefix(entry, "endpoint-override:") || strings.HasPrefix(entry, "hosts-hijack:") {
+			blocking = append(blocking, entry)
+		} else {
+			other = append(other, entry)
+		}
+	}
+	if len(blocking)+len(other) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(blocking)+len(other), maxPolicyAuditEntries))
+	for _, entry := range blocking {
+		if len(out) >= maxPolicyAuditEntries {
+			break
+		}
+		out = append(out, entry)
+	}
+	for _, entry := range other {
+		if len(out) >= maxPolicyAuditEntries {
+			break
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func normalizePolicyAuditEntry(raw string) string {
+	entry := strings.TrimSpace(raw)
+	if entry == "" {
+		return ""
+	}
+	// Collapse any WinINET proxy summary (which may contain hostnames, IPs,
+	// ports, or arbitrary registry text) to a fixed category code.
+	if entry == "wininet-proxy" || strings.HasPrefix(entry, "wininet-proxy:") {
+		return "wininet-proxy"
+	}
+	if len(entry) > maxPolicyAuditEntryLen {
+		return ""
+	}
+	for _, prefix := range allowedPolicyAuditPrefixes {
+		if suffix, ok := strings.CutPrefix(entry, prefix); ok {
+			if isSafePolicyAuditSuffix(suffix) {
+				return entry
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+func isSafePolicyAuditSuffix(suffix string) bool {
+	if suffix == "" {
+		return false
+	}
+	for i := 0; i < len(suffix); i++ {
+		c := suffix[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == '>' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func (member membership) policyOnce(ctx context.Context, client, version, state string, audit []string, allowRetry bool) (clientPolicy, error) {
 	var rep integrityReport
 	if dirs, err := layout(); err == nil {
@@ -929,6 +1026,7 @@ func (member membership) policyOnce(ctx context.Context, client, version, state 
 		rep = currentIntegrity(paths{})
 	}
 	okVal := rep.ManifestOK
+	sanitizedAudit := sanitizePolicyAudit(audit)
 	helloPayload := clientHello{
 		Client:         client,
 		Version:        version,
@@ -936,7 +1034,7 @@ func (member membership) policyOnce(ctx context.Context, client, version, state 
 		BinaryHash:     rep.BinaryHash,
 		ManifestOK:     &okVal,
 		ManifestIssues: rep.ManifestIssues,
-		Audit:          audit,
+		Audit:          sanitizedAudit,
 	}
 	hello, err := json.Marshal(helloPayload)
 	if err != nil {
@@ -948,7 +1046,7 @@ func (member membership) policyOnce(ctx context.Context, client, version, state 
 		return clientPolicy{}, err
 	}
 	defer response.Body.Close()
-	if response.StatusCode == http.StatusBadRequest && len(audit) > 0 {
+	if response.StatusCode == http.StatusBadRequest && len(sanitizedAudit) > 0 {
 		// Older servers with DisallowUnknownFields() reject the new audit field with HTTP 400.
 		// Strip audit first and retry so rolling upgrades stay compatible without dropping state.
 		return member.policyOnce(ctx, client, version, state, nil, allowRetry)
