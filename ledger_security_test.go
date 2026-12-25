@@ -337,6 +337,15 @@ func TestLegacyPlaintextLedgersMigrateAndReencrypt(t *testing.T) {
 func TestLayoutHonorsEnvOverridesWhileIsolatingTrustedDataDir(t *testing.T) {
 	home := t.TempDir()
 	customData := filepath.Join(t.TempDir(), "custom-data")
+	if runtime.GOOS != "windows" {
+		if realHome, err := os.UserHomeDir(); err == nil {
+			if privateBase, err := os.MkdirTemp(realHome, ".agy-usage-layout-test-*"); err == nil {
+				t.Cleanup(func() { _ = os.RemoveAll(privateBase) })
+				_ = os.Chmod(privateBase, 0700)
+				customData = filepath.Join(privateBase, "custom-data")
+			}
+		}
+	}
 	customConfig := filepath.Join(t.TempDir(), "custom-config")
 	customCache := filepath.Join(t.TempDir(), "custom-cache")
 

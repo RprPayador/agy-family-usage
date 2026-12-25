@@ -1,0 +1,408 @@
+//go:build darwin || linux
+
+package main
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+)
+
+const (
+	masterKeySize           = 32
+	envelopeVersion         = byte(1)
+	envelopeNonce           = 12
+	storageKeyService       = "agy-family-usage"
+	storageKeyLegacyAccount = "storage-master-key"
+	storageKeyAccountPrefix = "storage-master-key:"
+	storageKeyLabel         = "agy-family-usage-master-key"
+	storageKeyLockFile      = ".storage-key.lock"
+)
+
+var (
+	envelopeMagic = []byte{'A', 'G', 'Y', 'E', 'N', 'V', 0x00}
+	aadPrefix     = []byte("agy-family-usage-envelope\x00")
+
+	errKeyNotFound = errors.New("master key not found")
+	errKeyExists   = errors.New("master key already exists")
+)
+
+type storageKeyStore interface {
+	loadKey(dataDir string) ([]byte, error)
+	createKey(dataDir string) ([]byte, error)
+	deleteKey(dataDir string) error
+}
+
+var (
+	unixKeyStoreMu     sync.RWMutex
+	storageKeyCreateMu sync.Mutex
+	unixKeyStore       storageKeyStore = newPlatformKeyStore()
+	masterKeyCache                     = map[string][]byte{}
+)
+
+// canonicalDataDir normalizes dataDir by resolving symlinks along the longest
+// existing ancestor prefix so the fingerprint is identical before and after
+// the leaf directory is created.
+func canonicalDataDir(dataDir string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(dataDir))
+	if cleaned == "" || cleaned == "." {
+		return ""
+	}
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	cur := cleaned
+	var suffix []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			cleaned = filepath.Clean(resolved)
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+	if runtime.GOOS == "darwin" {
+		cleaned = strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+func defaultUnixDataDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || !localPath(home) {
+		return ""
+	}
+	if runtime.GOOS == "darwin" {
+		return filepath.Join(home, "Library", "Application Support", "agy-family-usage")
+	}
+	local := filepath.Join(home, ".local", "share")
+	if custom := os.Getenv("XDG_DATA_HOME"); localPath(custom) {
+		local = custom
+	}
+	return filepath.Join(local, "agy-family-usage")
+}
+
+func isDefaultDataDir(dataDir string) bool {
+	def := defaultUnixDataDir()
+	if def == "" {
+		return false
+	}
+	return canonicalDataDir(dataDir) == canonicalDataDir(def)
+}
+
+// storageKeyAccount scopes each keystore entry to the canonicalized dataDir so
+// multiple instances or tests never collide or delete each other's master key.
+func storageKeyAccount(dataDir string) string {
+	canon := canonicalDataDir(dataDir)
+	if canon == "" {
+		return storageKeyLegacyAccount
+	}
+	sum := sha256.Sum256([]byte(canon))
+	return storageKeyAccountPrefix + hex.EncodeToString(sum[:8])
+}
+
+// acquireStorageKeyLock takes both an in-process mutex and a blocking
+// cross-process flock inside dataDir to serialize first-time master key
+// creation and in-place legacy plaintext migration.
+func acquireStorageKeyLock(dataDir string) (func(), error) {
+	storageKeyCreateMu.Lock()
+	if err := ensureDataDir(dataDir); err != nil {
+		storageKeyCreateMu.Unlock()
+		return nil, err
+	}
+	lockPath := filepath.Join(dataDir, storageKeyLockFile)
+	if err := rejectSymlinkFile(lockPath); err != nil {
+		storageKeyCreateMu.Unlock()
+		return nil, err
+	}
+	handle, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		storageKeyCreateMu.Unlock()
+		return nil, invalidStorage
+	}
+	if err := syscall.Flock(int(handle.Fd()), syscall.LOCK_EX); err != nil {
+		_ = handle.Close()
+		storageKeyCreateMu.Unlock()
+		return nil, invalidStorage
+	}
+	return func() {
+		_ = syscall.Flock(int(handle.Fd()), syscall.LOCK_UN)
+		_ = handle.Close()
+		storageKeyCreateMu.Unlock()
+	}, nil
+}
+
+func setUnixKeyStore(store storageKeyStore) func() {
+	unixKeyStoreMu.Lock()
+	prev := unixKeyStore
+	unixKeyStore = store
+	clearMasterKeyCacheLocked()
+	unixKeyStoreMu.Unlock()
+	return func() {
+		unixKeyStoreMu.Lock()
+		unixKeyStore = prev
+		clearMasterKeyCacheLocked()
+		unixKeyStoreMu.Unlock()
+	}
+}
+
+func resetMasterKeyCache() {
+	unixKeyStoreMu.Lock()
+	clearMasterKeyCacheLocked()
+	unixKeyStoreMu.Unlock()
+}
+
+func clearMasterKeyCacheLocked() {
+	for k, v := range masterKeyCache {
+		zeroBytes(v)
+		delete(masterKeyCache, k)
+	}
+}
+
+func zeroBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+func hasEnvelopeMagic(data []byte) bool {
+	return len(data) >= len(envelopeMagic) && bytes.Equal(data[:len(envelopeMagic)], envelopeMagic)
+}
+
+func envelopeAAD(version byte, name string) []byte {
+	base := filepath.Base(name)
+	aad := make([]byte, 0, len(aadPrefix)+2+len(base))
+	aad = append(aad, aadPrefix...)
+	aad = append(aad, version, 0x00)
+	aad = append(aad, base...)
+	return aad
+}
+
+func sealEnvelope(key []byte, name string, plaintext []byte) ([]byte, error) {
+	if len(key) != masterKeySize {
+		return nil, invalidStorage
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, invalidStorage
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, invalidStorage
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, invalidStorage
+	}
+	aad := envelopeAAD(envelopeVersion, name)
+	headerLen := len(envelopeMagic) + 1 + len(nonce)
+	out := make([]byte, headerLen, headerLen+len(plaintext)+gcm.Overhead())
+	copy(out, envelopeMagic)
+	out[len(envelopeMagic)] = envelopeVersion
+	copy(out[len(envelopeMagic)+1:], nonce)
+	out = gcm.Seal(out, nonce, plaintext, aad)
+	return out, nil
+}
+
+func openEnvelope(key []byte, name string, data []byte) ([]byte, error) {
+	if len(key) != masterKeySize || !hasEnvelopeMagic(data) {
+		return nil, invalidStorage
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, invalidStorage
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, invalidStorage
+	}
+	headerLen := len(envelopeMagic) + 1 + gcm.NonceSize()
+	if len(data) < headerLen+gcm.Overhead() {
+		return nil, invalidStorage
+	}
+	ver := data[len(envelopeMagic)]
+	if ver != envelopeVersion {
+		return nil, invalidStorage
+	}
+	nonce := data[len(envelopeMagic)+1 : headerLen]
+	ciphertext := data[headerLen:]
+	aad := envelopeAAD(ver, name)
+	plain, err := gcm.Open(nil, nonce, ciphertext, aad)
+	if err != nil {
+		return nil, invalidStorage
+	}
+	return plain, nil
+}
+
+func generateRandomKey() ([]byte, error) {
+	key := make([]byte, masterKeySize)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		return nil, fmt.Errorf("%w: failed to generate random key", invalidStorage)
+	}
+	return key, nil
+}
+
+func getMasterKey(dataDir string) ([]byte, error) {
+	cacheKey := canonicalDataDir(dataDir)
+	unixKeyStoreMu.RLock()
+	if cached, ok := masterKeyCache[cacheKey]; ok && len(cached) == masterKeySize {
+		keyCopy := bytes.Clone(cached)
+		unixKeyStoreMu.RUnlock()
+		return keyCopy, nil
+	}
+	store := unixKeyStore
+	unixKeyStoreMu.RUnlock()
+
+	if store == nil {
+		return nil, invalidStorage
+	}
+	key, err := store.loadKey(dataDir)
+	if err != nil {
+		if errors.Is(err, errKeyNotFound) {
+			return nil, invalidStorage
+		}
+		if errors.Is(err, invalidStorage) {
+			return nil, err
+		}
+		return nil, invalidStorage
+	}
+	if len(key) != masterKeySize {
+		zeroBytes(key)
+		return nil, invalidStorage
+	}
+
+	unixKeyStoreMu.Lock()
+	if unixKeyStore == store {
+		if old, ok := masterKeyCache[cacheKey]; ok {
+			zeroBytes(old)
+		}
+		masterKeyCache[cacheKey] = bytes.Clone(key)
+	}
+	unixKeyStoreMu.Unlock()
+	return key, nil
+}
+
+func getOrCreateMasterKey(dataDir string) ([]byte, error) {
+	cacheKey := canonicalDataDir(dataDir)
+	unixKeyStoreMu.RLock()
+	if cached, ok := masterKeyCache[cacheKey]; ok && len(cached) == masterKeySize {
+		keyCopy := bytes.Clone(cached)
+		unixKeyStoreMu.RUnlock()
+		return keyCopy, nil
+	}
+	store := unixKeyStore
+	unixKeyStoreMu.RUnlock()
+
+	if store == nil {
+		return nil, invalidStorage
+	}
+	key, err := store.loadKey(dataDir)
+	if err == nil {
+		if len(key) != masterKeySize {
+			zeroBytes(key)
+			return nil, invalidStorage
+		}
+		unixKeyStoreMu.Lock()
+		if unixKeyStore == store {
+			if old, ok := masterKeyCache[cacheKey]; ok {
+				zeroBytes(old)
+			}
+			masterKeyCache[cacheKey] = bytes.Clone(key)
+		}
+		unixKeyStoreMu.Unlock()
+		return key, nil
+	}
+	if !errors.Is(err, errKeyNotFound) {
+		if errors.Is(err, invalidStorage) {
+			return nil, err
+		}
+		return nil, invalidStorage
+	}
+
+	unlock, lockErr := acquireStorageKeyLock(dataDir)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlock()
+	return getOrCreateMasterKeyLocked(dataDir)
+}
+
+// getOrCreateMasterKeyLocked requires the caller to hold acquireStorageKeyLock(dataDir).
+// It double-checks both the in-process cache and backing keystore before
+// creating a new master key so concurrent processes can never overwrite an
+// already-created key.
+func getOrCreateMasterKeyLocked(dataDir string) ([]byte, error) {
+	cacheKey := canonicalDataDir(dataDir)
+	unixKeyStoreMu.RLock()
+	if cached, ok := masterKeyCache[cacheKey]; ok && len(cached) == masterKeySize {
+		keyCopy := bytes.Clone(cached)
+		unixKeyStoreMu.RUnlock()
+		return keyCopy, nil
+	}
+	store := unixKeyStore
+	unixKeyStoreMu.RUnlock()
+
+	if store == nil {
+		return nil, invalidStorage
+	}
+	key, err := store.loadKey(dataDir)
+	if errors.Is(err, errKeyNotFound) {
+		key, err = store.createKey(dataDir)
+		if errors.Is(err, errKeyExists) {
+			key, err = store.loadKey(dataDir)
+		}
+	}
+	if err != nil {
+		if errors.Is(err, invalidStorage) {
+			return nil, err
+		}
+		return nil, invalidStorage
+	}
+	if len(key) != masterKeySize {
+		zeroBytes(key)
+		return nil, invalidStorage
+	}
+
+	unixKeyStoreMu.Lock()
+	if unixKeyStore == store {
+		if old, ok := masterKeyCache[cacheKey]; ok {
+			zeroBytes(old)
+		}
+		masterKeyCache[cacheKey] = bytes.Clone(key)
+	}
+	unixKeyStoreMu.Unlock()
+	return key, nil
+}
+
+func deleteMasterKey(dataDir string) {
+	cacheKey := canonicalDataDir(dataDir)
+	unixKeyStoreMu.Lock()
+	store := unixKeyStore
+	if old, ok := masterKeyCache[cacheKey]; ok {
+		zeroBytes(old)
+		delete(masterKeyCache, cacheKey)
+	}
+	unixKeyStoreMu.Unlock()
+	if store != nil {
+		_ = store.deleteKey(dataDir)
+	}
+}

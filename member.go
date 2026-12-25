@@ -134,6 +134,7 @@ func (dirs paths) stop(reason string) reportStatus {
 	for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile} {
 		_ = os.Remove(filepath.Join(dirs.data, name))
 	}
+	dirs.clearStorageKey()
 	return reportStatus{State: reason}
 }
 

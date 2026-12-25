@@ -49,7 +49,7 @@ func TestVerifiedCallsLedgerPersistsCLIAndDesktopZeroPII(t *testing.T) {
 		}
 	}
 	// Unseal and enforce full character/structure-level zero-PII checks on the plaintext JSON.
-	plain, err := storageSealer(raw, false)
+	plain, err := dirs.unseal(verifiedCallsFile, raw)
 	if err != nil {
 		t.Fatalf("failed to unseal verified-calls.json: %v", err)
 	}
