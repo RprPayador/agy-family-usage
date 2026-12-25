@@ -49,6 +49,7 @@ type call struct {
 
 const (
 	desktopLogBufBytes   = 128 << 10
+	desktopLogOverlap    = 64
 	maxDesktopLogDelta   = 16 << 20
 	maxDesktopLogEntries = 100000
 	desktopLogSkew       = 2 * time.Minute
@@ -56,6 +57,11 @@ const (
 	maxDesktopProofs     = 20000
 	verifiedCallMaxAge   = 14 * 24 * time.Hour
 	maxVerifiedCalls     = 100000
+)
+
+var (
+	maxDesktopLogBytes int64 = 64 << 20
+	maxLogIDEntries          = maxDesktopLogEntries
 )
 
 var (
@@ -169,14 +175,43 @@ func logIDs(path, login string) ([]string, bool) {
 	reader := bufio.NewReaderSize(file, desktopLogBufBytes)
 	var ids []string
 	authenticated, valid := false, true
+	var scanned int64
+	var overlap [desktopLogOverlap]byte
+	var bridge [desktopLogOverlap * 2]byte
 	for {
 		line, err := reader.ReadSlice('\n')
+		scanned += int64(len(line))
+		if scanned > maxDesktopLogBytes {
+			return ids, false
+		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			if bytes.Contains(line, []byte("applyAuthResult:")) {
 				valid = false
 			}
+			overlapLen := min(len(line), desktopLogOverlap)
+			copy(overlap[:overlapLen], line[len(line)-overlapLen:])
 			for errors.Is(err, bufio.ErrBufferFull) {
-				_, err = reader.ReadSlice('\n')
+				var chunk []byte
+				chunk, err = reader.ReadSlice('\n')
+				scanned += int64(len(chunk))
+				if scanned > maxDesktopLogBytes {
+					return ids, false
+				}
+				if len(chunk) > 0 {
+					headLen := min(len(chunk), desktopLogOverlap)
+					n := copy(bridge[:], overlap[:overlapLen])
+					n += copy(bridge[n:], chunk[:headLen])
+					if bytes.Contains(bridge[:n], []byte("applyAuthResult:")) || bytes.Contains(chunk, []byte("applyAuthResult:")) {
+						valid = false
+					}
+					if len(chunk) >= desktopLogOverlap {
+						overlapLen = desktopLogOverlap
+						copy(overlap[:overlapLen], chunk[len(chunk)-desktopLogOverlap:])
+					} else {
+						tailStart := max(0, n-desktopLogOverlap)
+						overlapLen = copy(overlap[:], bridge[tailStart:n])
+					}
+				}
 			}
 			if errors.Is(err, io.EOF) {
 				return ids, valid && authenticated
@@ -200,6 +235,9 @@ func logIDs(path, login string) ([]string, bool) {
 			authenticated = true
 		} else if bytes.Contains(line, []byte(" ResponseID: ")) {
 			if match := direct.FindSubmatch(line); match != nil {
+				if len(ids) >= maxLogIDEntries {
+					return ids, false
+				}
 				valid = valid && authenticated
 				ids = append(ids, string(match[1]))
 			}
@@ -613,9 +651,14 @@ func hashDesktopLogCompletePrefix(path string) (int64, string, error) {
 	buf := make([]byte, desktopLogBufBytes)
 	var pending []byte
 	var completeBytes int64
+	var totalRead int64
 	for {
 		n, readErr := file.Read(buf)
 		if n > 0 {
+			totalRead += int64(n)
+			if totalRead > maxDesktopLogBytes {
+				return 0, "", noEvidence
+			}
 			chunk := buf[:n]
 			if lastNL := bytes.LastIndexByte(chunk, '\n'); lastNL >= 0 {
 				if len(pending) > 0 {
@@ -657,7 +700,7 @@ func readDesktopLogDelta(path string, priorBytes int64, priorPrefix string, maxD
 		return nil, false, err
 	}
 	defer file.Close()
-	if priorBytes <= 0 {
+	if priorBytes <= 0 || priorBytes > maxDesktopLogBytes {
 		return nil, false, nil
 	}
 	hasher := sha256.New()
@@ -1000,31 +1043,87 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 	var logStart time.Time
 	minEvent := since.Add(-desktopLogSkew)
 	maxEvent := now.Add(desktopLogSkew)
+	var scanned int64
+	var overlap [desktopLogOverlap]byte
+	var bridge [desktopLogOverlap * 2]byte
+	checkOverlongChunk := func(data []byte, overlongForeign, overlongBoundary, isAuthModule, hasSignOut *bool) {
+		if bytes.Contains(data, []byte("applyAuthResult:")) {
+			*overlongForeign = true
+		}
+		if bytes.Contains(data, []byte("[auth-login]")) ||
+			bytes.Contains(data, []byte("has_token=false")) ||
+			bytes.Contains(data, []byte("valid=false")) ||
+			bytes.Contains(data, []byte("[auth-status]")) {
+			*overlongBoundary = true
+		}
+		if bytes.Contains(data, []byte("[auth-")) {
+			*isAuthModule = true
+		}
+		if desktopSignOutPattern.Match(data) {
+			*hasSignOut = true
+		}
+	}
 
 	for {
 		line, readErr := reader.ReadSlice('\n')
+		scanned += int64(len(line))
+		if scanned > maxDesktopLogBytes {
+			return desktopLogResult{}
+		}
 		if errors.Is(readErr, bufio.ErrBufferFull) {
+			overlongForeign := false
+			overlongBoundary := false
+			isAuthModule := false
+			hasSignOut := false
 			trimmed := trimDesktopLogLine(line)
 			if len(trimmed) > 0 {
-				if bytes.Contains(trimmed, []byte("applyAuthResult:")) {
-					clear(seen)
-					foreignAuth = true
-					hadForeign = true
-				} else {
-					switch classifyDesktopAuth(trimmed, login) {
-					case desktopAuthBoundary:
-						clear(seen)
-						foreignAuth = false
-						hadBoundary = true
-					case desktopAuthForeign, desktopAuthSame:
-						clear(seen)
-						foreignAuth = true
-						hadForeign = true
+				if stamp := desktopLineTime.FindSubmatch(trimmed); stamp != nil {
+					if ts, ok := parseDesktopTime(stamp[1], now); ok && !ts.After(maxEvent) {
+						if logStart.IsZero() || ts.Before(logStart) {
+							logStart = ts
+						}
+					}
+				}
+				if isDesktopAuthModuleLine(trimmed) {
+					isAuthModule = true
+				}
+				checkOverlongChunk(trimmed, &overlongForeign, &overlongBoundary, &isAuthModule, &hasSignOut)
+			}
+			overlapLen := min(len(line), desktopLogOverlap)
+			copy(overlap[:overlapLen], line[len(line)-overlapLen:])
+			for errors.Is(readErr, bufio.ErrBufferFull) {
+				var chunk []byte
+				chunk, readErr = reader.ReadSlice('\n')
+				scanned += int64(len(chunk))
+				if scanned > maxDesktopLogBytes {
+					return desktopLogResult{}
+				}
+				if len(chunk) > 0 {
+					headLen := min(len(chunk), desktopLogOverlap)
+					n := copy(bridge[:], overlap[:overlapLen])
+					n += copy(bridge[n:], chunk[:headLen])
+					checkOverlongChunk(bridge[:n], &overlongForeign, &overlongBoundary, &isAuthModule, &hasSignOut)
+					checkOverlongChunk(chunk, &overlongForeign, &overlongBoundary, &isAuthModule, &hasSignOut)
+					if len(chunk) >= desktopLogOverlap {
+						overlapLen = desktopLogOverlap
+						copy(overlap[:overlapLen], chunk[len(chunk)-desktopLogOverlap:])
+					} else {
+						tailStart := max(0, n-desktopLogOverlap)
+						overlapLen = copy(overlap[:], bridge[tailStart:n])
 					}
 				}
 			}
-			for errors.Is(readErr, bufio.ErrBufferFull) {
-				_, readErr = reader.ReadSlice('\n')
+			if isAuthModule && hasSignOut {
+				overlongBoundary = true
+			}
+			if overlongForeign {
+				clear(seen)
+				foreignAuth = true
+				hadForeign = true
+			} else if overlongBoundary {
+				clear(seen)
+				foreignAuth = false
+				hadBoundary = true
 			}
 			if errors.Is(readErr, io.EOF) {
 				break
@@ -1491,8 +1590,19 @@ func (dirs paths) mergeVerifiedCallsReadOnlyContext(ctx context.Context, login s
 	return merged
 }
 
-func (dirs paths) pruneForeignVerifiedCalls(login string) {
+func (dirs paths) pruneForeignVerifiedCallsUnlocked(login string) {
 	login = normalize(login)
+	path := filepath.Join(dirs.data, verifiedCallsFile)
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	book, loaded := dirs.loadVerifiedCalls()
+	if login == "" || !loaded || book.Login != verifiedCallsBinding(login) {
+		_ = os.Remove(path)
+	}
+}
+
+func (dirs paths) pruneForeignVerifiedCalls(login string) {
 	path := filepath.Join(dirs.data, verifiedCallsFile)
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		return
@@ -1502,8 +1612,5 @@ func (dirs paths) pruneForeignVerifiedCalls(login string) {
 		return
 	}
 	defer unlock()
-	book, loaded := dirs.loadVerifiedCalls()
-	if login == "" || !loaded || book.Login != verifiedCallsBinding(login) {
-		_ = os.Remove(path)
-	}
+	dirs.pruneForeignVerifiedCallsUnlocked(login)
 }

@@ -771,6 +771,65 @@ func TestDesktopLogOwnershipTrailingPartialLineAndOverlongLines(t *testing.T) {
 			t.Fatalf("overlong auth line must fail closed: %+v", res)
 		}
 	})
+
+	// 4. Overlong (>128 KiB) lines with auth markers AFTER 128 KiB or straddling 128 KiB boundary must fail closed.
+	overlongAfterCases := []struct {
+		name string
+		line string
+	}{
+		{
+			name: "applyAuthResult-after-128k",
+			line: fmt.Sprintf("ERROR: logging before google.Init: I%s 1 dump.go:1] %s applyAuthResult: email=other@example.invalid\r\n", desktopStamp(t1.Add(time.Minute)), strings.Repeat("a", 160<<10)),
+		},
+		{
+			name: "applyAuthResult-straddle-128k",
+			line: func() string {
+				prefix := fmt.Sprintf("ERROR: logging before google.Init: I%s 1 dump.go:1] ", desktopStamp(t1.Add(time.Minute)))
+				pad := desktopLogBufBytes - len(prefix) - 6
+				return prefix + strings.Repeat("b", pad) + "applyAuthResult: email=other@example.invalid" + strings.Repeat("c", 1024) + "\r\n"
+			}(),
+		},
+		{
+			name: "auth-login-after-128k",
+			line: fmt.Sprintf("ERROR: logging before google.Init: I%s 1 dump.go:1] %s [auth-login] step=started\r\n", desktopStamp(t1.Add(time.Minute)), strings.Repeat("d", 160<<10)),
+		},
+		{
+			name: "has-token-false-straddle-128k",
+			line: func() string {
+				prefix := fmt.Sprintf("ERROR: logging before google.Init: I%s 1 dump.go:1] ", desktopStamp(t1.Add(time.Minute)))
+				pad := desktopLogBufBytes - len(prefix) - 7
+				return prefix + strings.Repeat("e", pad) + "has_token=false" + strings.Repeat("f", 1024) + "\r\n"
+			}(),
+		},
+		{
+			name: "auth-module-signout-after-128k",
+			line: fmt.Sprintf("ERROR: logging before google.Init: I%s 1 session_auth.go:42] %s sign_out completed\r\n", desktopStamp(t1.Add(time.Minute)), strings.Repeat("g", 160<<10)),
+		},
+	}
+	for _, tc := range overlongAfterCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs, root := rootFor(t)
+			writeDesktopLog(t, dirs, desktopResponseLine(t1.Add(100*time.Millisecond), "resp-desk-long-late01")+tc.line)
+			res := desktopLogOwnership(root, account, now.Add(-time.Hour), now)
+			if len(res.verified) != 0 || res.cleanPreLog {
+				t.Fatalf("case %s failed open: %+v", tc.name, res)
+			}
+		})
+	}
+
+	// 5. Total scan byte budget exceeded must fail closed (empty verified, cleanPreLog=false).
+	t.Run("scan-byte-budget-fail-closed", func(t *testing.T) {
+		origBytes := maxDesktopLogBytes
+		maxDesktopLogBytes = 1024
+		t.Cleanup(func() { maxDesktopLogBytes = origBytes })
+		dirs, root := rootFor(t)
+		filler := strings.Repeat(fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server.go:1] %s\r\n", desktopStamp(t1.Add(time.Minute)), strings.Repeat("z", 120)), 16)
+		writeDesktopLog(t, dirs, desktopResponseLine(t1.Add(100*time.Millisecond), "resp-desk-budget-0001")+filler)
+		res := desktopLogOwnership(root, account, now.Add(-time.Hour), now)
+		if len(res.verified) != 0 || res.cleanPreLog {
+			t.Fatalf("desktopLogOwnership exceeding byte budget must fail closed: %+v", res)
+		}
+	})
 }
 
 func TestRecordDesktopAtTrailingPartialLineRotationAndConcurrency(t *testing.T) {

@@ -113,6 +113,24 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 	if dirs.login() != login {
 		return reportStatus{State: "identity"}, identityMissing
 	}
+	// Acquire remaining locks in global order (sync.lock -> verified-calls.lock -> personal-view.lock)
+	// before mutating or removing any state files; never fall back to lockless deletion.
+	unlockVerified, err := dirs.lockExclusive(ctx, verifiedCallsLockFile, stateLockTimeout)
+	if err != nil {
+		if errors.Is(err, errLockTimeout) || errors.Is(err, context.DeadlineExceeded) {
+			return reportStatus{State: "busy"}, err
+		}
+		return reportStatus{State: "storage"}, err
+	}
+	defer unlockVerified()
+	unlockView, err := dirs.lockExclusive(ctx, personalViewLockFile, stateLockTimeout)
+	if err != nil {
+		if errors.Is(err, errLockTimeout) || errors.Is(err, context.DeadlineExceeded) {
+			return reportStatus{State: "busy"}, err
+		}
+		return reportStatus{State: "storage"}, err
+	}
+	defer unlockView()
 	if os.MkdirAll(dirs.data, 0700) != nil || dirs.save(authorizationFile, member) != nil {
 		return reportStatus{State: "storage"}, invalidStorage
 	}
@@ -120,13 +138,8 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 	// kept only when they already belong to the same signed-in account.
 	_ = os.Remove(filepath.Join(dirs.data, stateFile))
 	_ = os.Remove(filepath.Join(dirs.data, personalFile))
-	dirs.pruneForeignVerifiedCalls(login)
-	if unlockView, lockErr := dirs.lockExclusive(ctx, personalViewLockFile, stateLockTimeout); lockErr == nil {
-		_ = os.Remove(filepath.Join(dirs.data, personalViewFile))
-		unlockView()
-	} else {
-		_ = os.Remove(filepath.Join(dirs.data, personalViewFile))
-	}
+	dirs.pruneForeignVerifiedCallsUnlocked(login)
+	_ = os.Remove(filepath.Join(dirs.data, personalViewFile))
 	return dirs.currentStatus(), nil
 }
 
@@ -135,10 +148,16 @@ func (dirs paths) stop(reason string) reportStatus {
 	defer cancel()
 	// Caller already holds sync.lock; acquire remaining locks in global order
 	// and release in reverse order without removing lock files themselves.
+	// Never degrade to lockless deletion if any required lock cannot be acquired.
 	for _, lockName := range []string{desktopEvidenceLockFile, verifiedCallsLockFile, quotaLockFile, personalViewLockFile} {
-		if unlock, err := dirs.lockExclusive(ctx, lockName, stateLockTimeout); err == nil {
-			defer unlock()
+		unlock, err := dirs.lockExclusive(ctx, lockName, stateLockTimeout)
+		if err != nil {
+			if errors.Is(err, errLockTimeout) || errors.Is(err, context.DeadlineExceeded) {
+				return reportStatus{State: "busy"}
+			}
+			return reportStatus{State: invalidStorage.Error()}
 		}
+		defer unlock()
 	}
 	// Remove authorizationFile first so any concurrent writer fails dirs.guard().
 	for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile} {
@@ -406,8 +425,9 @@ func (dirs paths) fail(saved *stateData, st reportStatus, err error, now time.Ti
 	saved.LastState = st.State
 	st.Next, st.Retry, st.Sent, st.Interval, st.Update = saved.Next, saved.Retry, saved.Sent, saved.Interval, saved.Update
 	if dirs.save(stateFile, saved) != nil {
-		st.State = invalidStorage.Error()
-		st.Pending = false
+		if !errors.Is(err, offline) {
+			st.State = invalidStorage.Error()
+		}
 	}
 	return st
 }

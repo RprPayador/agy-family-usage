@@ -22,7 +22,6 @@ const (
 	staleTempAge = 10 * time.Minute
 
 	desktopLockTimeout = 3 * time.Second
-	stateLockTimeout   = 10 * time.Second
 	lockPollInterval   = 5 * time.Millisecond
 
 	// Global lock order: sync.lock -> desktop-evidence.lock -> verified-calls.lock -> quota.lock -> personal-view.lock.
@@ -35,7 +34,8 @@ const (
 )
 
 var (
-	errLockTimeout = errors.New("busy")
+	stateLockTimeout = 10 * time.Second
+	errLockTimeout   = errors.New("busy")
 
 	renameFile = os.Rename
 	lstatFile  = os.Lstat
@@ -126,6 +126,7 @@ func writeAtomicMode(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	temp, err := os.CreateTemp(dir, ".agy-usage-*")
 	if err != nil {
+		removeStaleTemps(dir, ".agy-usage-", staleTempAge)
 		return invalidStorage
 	}
 	tempPath := temp.Name()
@@ -134,6 +135,7 @@ func writeAtomicMode(path string, data []byte, mode os.FileMode) error {
 		if !renamed {
 			_ = os.Remove(tempPath)
 		}
+		removeStaleTemps(dir, ".agy-usage-", staleTempAge)
 	}()
 	_, err = temp.Write(data)
 	if err == nil {
@@ -152,7 +154,6 @@ func writeAtomicMode(path string, data []byte, mode os.FileMode) error {
 		return invalidStorage
 	}
 	renamed = true
-	removeStaleTemps(dir, ".agy-usage-", staleTempAge)
 	return nil
 }
 

@@ -261,6 +261,166 @@ func TestStopWithConsentPreventsPostStopWriteBack(t *testing.T) {
 	}
 }
 
+func TestStopAndJoinHistoryRefuseLocklessDeletionWhenLocked(t *testing.T) {
+	origTimeout := stateLockTimeout
+	stateLockTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { stateLockTimeout = origTimeout })
+
+	stateFiles := []string{
+		authorizationFile,
+		stateFile,
+		anchorFile,
+		verifiedCallsFile,
+		historyFile,
+		quotaCacheFile,
+		personalFile,
+		personalViewFile,
+	}
+
+	// 1. stopWithConsent must refuse deletion and return busy when any layered lock is held.
+	for _, lockName := range []string{desktopEvidenceLockFile, verifiedCallsLockFile, quotaLockFile, personalViewLockFile} {
+		t.Run("stop-blocked-by-"+lockName, func(t *testing.T) {
+			dirs := testPaths(t)
+			if err := os.MkdirAll(dirs.data, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range stateFiles {
+				if err := os.WriteFile(filepath.Join(dirs.data, name), []byte("keep"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			unlockHeld, err := dirs.lockExclusive(context.Background(), lockName, time.Second)
+			if err != nil {
+				t.Fatalf("failed to hold %s: %v", lockName, err)
+			}
+			defer unlockHeld()
+
+			st := dirs.stopWithConsent(true)
+			if st.State != "busy" {
+				t.Fatalf("expected busy when %s is held, got %+v", lockName, st)
+			}
+			for _, name := range stateFiles {
+				if _, statErr := os.Stat(filepath.Join(dirs.data, name)); statErr != nil {
+					t.Fatalf("file %s was deleted despite %s lock failure: %v", name, lockName, statErr)
+				}
+			}
+			// Verify earlier locks (e.g. sync.lock) were released on failure.
+			uSync, syncErr := dirs.lockExclusive(context.Background(), syncLockFile, 100*time.Millisecond)
+			if syncErr != nil {
+				t.Fatalf("sync.lock leaked after failed stop: %v", syncErr)
+			}
+			uSync()
+		})
+	}
+
+	// 2. joinHistory must refuse deletion and return busy when personal-view.lock or verified-calls.lock is held.
+	for _, lockName := range []string{verifiedCallsLockFile, personalViewLockFile} {
+		t.Run("joinHistory-blocked-by-"+lockName, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			dirs := testPaths(t)
+			stubIdentity(t, account)
+			if err := os.MkdirAll(dirs.data, 0700); err != nil {
+				t.Fatal(err)
+			}
+			preserved := []string{stateFile, personalFile, verifiedCallsFile, personalViewFile}
+			for _, name := range preserved {
+				if err := os.WriteFile(filepath.Join(dirs.data, name), []byte("keep"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			family := newFakeFamily(now)
+			server := httptest.NewServer(family)
+			t.Cleanup(server.Close)
+			invite := server.URL + "#" + family.secret + family.permit.Code
+
+			unlockHeld, err := dirs.lockExclusive(context.Background(), lockName, time.Second)
+			if err != nil {
+				t.Fatalf("failed to hold %s: %v", lockName, err)
+			}
+			defer unlockHeld()
+
+			st, joinErr := dirs.joinHistory(invite, scope{CLI: true, Desktop: true}, true)
+			if joinErr == nil || !errors.Is(joinErr, errLockTimeout) || st.State != "busy" {
+				t.Fatalf("expected busy/errLockTimeout when %s is held, got st=%+v err=%v", lockName, st, joinErr)
+			}
+			for _, name := range preserved {
+				if _, statErr := os.Stat(filepath.Join(dirs.data, name)); statErr != nil {
+					t.Fatalf("file %s was deleted despite %s lock failure in joinHistory: %v", name, lockName, statErr)
+				}
+			}
+			// Verify sync.lock was released on failure.
+			uSync, syncErr := dirs.lockExclusive(context.Background(), syncLockFile, 100*time.Millisecond)
+			if syncErr != nil {
+				t.Fatalf("sync.lock leaked after failed joinHistory: %v", syncErr)
+			}
+			uSync()
+		})
+	}
+}
+
+func TestFailPreservesPendingOnStateWriteFailureAndCleansStaleTemps(t *testing.T) {
+	origRename := renameFile
+	origSleep := sleepRetry
+	origNow := ioNow
+	t.Cleanup(func() {
+		renameFile = origRename
+		sleepRetry = origSleep
+		ioNow = origNow
+	})
+	sleepRetry = func(time.Duration) {}
+	now := time.Now().Truncate(time.Second)
+	ioNow = func() time.Time { return now }
+
+	dirs := testPaths(t)
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pendingSnap := &snapshot{Basis: basis, At: now.UnixMilli()}
+	initial := stateData{LastState: "offline", Pending: pendingSnap}
+	if err := dirs.save(stateFile, initial); err != nil {
+		t.Fatalf("initial save failed: %v", err)
+	}
+
+	// Plant a stale temp file and a fresh temp file to verify failure path cleans only stale temps.
+	stale := filepath.Join(dirs.data, ".agy-usage-stale-fail")
+	fresh := filepath.Join(dirs.data, ".agy-usage-fresh-fail")
+	for _, p := range []string{stale, fresh} {
+		if err := os.WriteFile(p, []byte("tmp"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.Chtimes(stale, now.Add(-15*time.Minute), now.Add(-15*time.Minute))
+	_ = os.Chtimes(fresh, now.Add(-1*time.Minute), now.Add(-1*time.Minute))
+
+	// Inject persistent rename failure.
+	renameFile = func(oldpath, newpath string) error { return os.ErrPermission }
+
+	saved := initial
+	st := dirs.fail(&saved, reportStatus{State: "waiting", Pending: true}, offline, now)
+	if st.State != "offline" {
+		t.Fatalf("transient save failure escalated offline to %q", st.State)
+	}
+	if !st.Pending || saved.Pending == nil {
+		t.Fatalf("transient save failure dropped Pending snapshot: st=%+v saved.Pending=%v", st, saved.Pending)
+	}
+
+	// Existing on-disk state.dat with Pending must remain intact.
+	renameFile = origRename
+	var onDisk stateData
+	if err := dirs.load(stateFile, &onDisk); err != nil || onDisk.Pending == nil {
+		t.Fatalf("on-disk Pending lost after failed save: err=%v onDisk=%+v", err, onDisk)
+	}
+
+	// Stale temp file must have been cleaned on the failure exit path, while fresh temp stays.
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale temp file was not cleaned on failure exit path: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("fresh temp file should remain after failure exit path: %v", err)
+	}
+}
+
 func TestPluginRootDirFallbackFromPluginUpdates(t *testing.T) {
 	home := t.TempDir()
 	defaultRoot := filepath.Join(home, ".gemini", "config", "plugins", "agy-usage")

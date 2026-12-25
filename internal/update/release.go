@@ -184,6 +184,7 @@ func writeBeside(folder, name string, data []byte) error {
 func writeBesideMode(folder, name string, data []byte, mode os.FileMode) error {
 	file, err := os.CreateTemp(folder, ".plugin-release-*")
 	if err != nil {
+		removeStaleReleaseTemps(folder)
 		return err
 	}
 	tempPath := file.Name()
@@ -192,6 +193,7 @@ func writeBesideMode(folder, name string, data []byte, mode os.FileMode) error {
 		if !renamed {
 			_ = os.Remove(tempPath)
 		}
+		removeStaleReleaseTemps(folder)
 	}()
 	_, err = file.Write(data)
 	if err == nil {
@@ -207,6 +209,5 @@ func writeBesideMode(folder, name string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	renamed = true
-	removeStaleReleaseTemps(folder)
 	return nil
 }

@@ -150,4 +150,28 @@ func TestWriteBesideWindowsRetryAndStaleTempCleanup(t *testing.T) {
 			t.Fatalf("unrelated file should be preserved: %v", err)
 		}
 	})
+
+	t.Run("removes stale .plugin-release-* temps even when rename fails", func(t *testing.T) {
+		dir := t.TempDir()
+		stale := filepath.Join(dir, ".plugin-release-stale-fail")
+		fresh := filepath.Join(dir, ".plugin-release-fresh-fail")
+		for _, p := range []string{stale, fresh} {
+			if err := os.WriteFile(p, []byte("tmp"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = os.Chtimes(stale, now.Add(-15*time.Minute), now.Add(-15*time.Minute))
+		_ = os.Chtimes(fresh, now.Add(-2*time.Minute), now.Add(-2*time.Minute))
+
+		renameReleaseFile = func(oldpath, newpath string) error { return errWinSharingViolation }
+		if err := writeBeside(dir, "agy.json", []byte("fail")); !errors.Is(err, errWinSharingViolation) {
+			t.Fatalf("expected sharing violation, got %v", err)
+		}
+		if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stale temp file was not removed on failure path: %v", err)
+		}
+		if _, err := os.Stat(fresh); err != nil {
+			t.Fatalf("fresh temp file should be preserved on failure path: %v", err)
+		}
+	})
 }
