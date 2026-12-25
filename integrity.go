@@ -30,20 +30,46 @@ type integrityReport struct {
 }
 
 var integrityOverride func() integrityReport
+var executablePath = os.Executable
+
+func canonicalPath(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	dir := filepath.Dir(cleaned)
+	if dir != cleaned {
+		if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Clean(filepath.Join(resolvedDir, filepath.Base(cleaned)))
+		}
+	}
+	return cleaned
+}
+
+func defaultPluginRoot(home string) string {
+	if strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return canonicalPath(filepath.Join(home, ".gemini", "config", "plugins", "agy-usage"))
+}
 
 func currentIntegrity(dirs paths) integrityReport {
 	if integrityOverride != nil {
 		return integrityOverride()
 	}
-	exePath, err := os.Executable()
+	exePath, err := executablePath()
 	if err != nil {
 		return integrityReport{Version: version, Platform: familyupdate.PlatformID(), ManifestOK: false, ManifestIssues: []string{"executable"}}
 	}
+	exePath = canonicalPath(exePath)
 	home := dirs.home
 	if home == "" {
 		home, _ = os.UserHomeDir()
 	}
-	return assessIntegrityAt(exePath, pluginRootDirWithHome(exePath, home), dirs.data, version, releasePublicKey)
+	return assessIntegrityAt(exePath, pluginRootDirWithHome(exePath, home), dirs.trustedDataDir(), version, releasePublicKey)
 }
 
 func pluginRootDir(exePath string) string {
@@ -52,15 +78,10 @@ func pluginRootDir(exePath string) string {
 }
 
 func pluginRootDirWithHome(exePath, home string) string {
-	if root := strings.TrimSpace(os.Getenv("AGY_USAGE_PLUGIN_ROOT")); root != "" {
-		return root
-	}
-	dir := filepath.Clean(filepath.Dir(exePath))
-	if strings.EqualFold(filepath.Base(dir), "plugin-updates") && home != "" {
-		candidate := filepath.Join(home, ".gemini", "config", "plugins", "agy-usage")
-		if info, err := os.Stat(filepath.Join(candidate, "plugin.json")); err == nil && info.Mode().IsRegular() {
-			return candidate
-		}
+	canonicalExe := canonicalPath(exePath)
+	dir := canonicalPath(filepath.Dir(canonicalExe))
+	if strings.EqualFold(filepath.Base(dir), "plugin-updates") && strings.TrimSpace(home) != "" {
+		return defaultPluginRoot(home)
 	}
 	return dir
 }
@@ -72,7 +93,9 @@ func assessIntegrityAt(exePath, pluginRoot, dataDir, ver, pubKey string) integri
 func assessIntegrityAtFor(exePath, pluginRoot, dataDir, ver, pubKey, platform string) integrityReport {
 	exeName := familyupdate.BinaryNameForPlatform(platform)
 	rep := integrityReport{Version: ver, Platform: platform}
-	selfHash, selfSize, err := familyupdate.FileDigest(exePath)
+	canonicalExe := canonicalPath(exePath)
+	exeDir := canonicalPath(filepath.Dir(canonicalExe))
+	selfHash, selfSize, err := familyupdate.FileDigest(canonicalExe)
 	if err != nil {
 		rep.ManifestOK = false
 		rep.ManifestIssues = []string{exeName}
@@ -87,24 +110,28 @@ func assessIntegrityAtFor(exePath, pluginRoot, dataDir, ver, pubKey, platform st
 		return rep
 	}
 
-	// Case 1: Auto-updated staged binary running from <dataDir>/plugin-updates/.
-	// Supports both legacy 0.4.3-0.4.5 -> 0.4.6 seamless auto-upgrades (where the old
-	// launcher did not pass AGY_USAGE_PLUGIN_ROOT and had no manifest.json) and
-	// 0.4.6+ -> newer upgrades (where AGY_USAGE_PLUGIN_ROOT is set and its manifest
-	// is still verified).
+	// Case 1: Auto-updated staged binary running from <trustedDataDir>/plugin-updates/.
+	// Always verify the real plugin directory manifest so tampered hooks.json/mcp_config.json/plugin.json
+	// cannot be bypassed by launching the staged binary directly.
 	if dataDir != "" {
-		updatesDir := filepath.Clean(filepath.Join(dataDir, "plugin-updates"))
-		exeDir := filepath.Clean(filepath.Dir(exePath))
+		updatesDir := canonicalPath(filepath.Join(dataDir, "plugin-updates"))
 		if pathEqual(exeDir, updatesDir) {
-			if rel, ok := readMatchingStagedRelease(updatesDir, exePath, platform, ver, selfHash, selfSize, pubKey); ok {
-				// If pluginRoot was explicitly provided (0.4.6+ launcher), also verify
-				// the root manifest so tampered hooks.json/plugin.json are still caught.
-				if !pathEqual(filepath.Clean(pluginRoot), updatesDir) {
-					if _, rootIssues := familyupdate.VerifyManifestFor(pluginRoot, clientKind, platform, pubKey); len(rootIssues) > 0 {
-						rep.ManifestOK = false
-						rep.ManifestIssues = rootIssues
-						return rep
+			if rel, ok := readMatchingStagedRelease(updatesDir, canonicalExe, platform, ver, selfHash, selfSize, pubKey); ok {
+				root := canonicalPath(pluginRoot)
+				if root == "" || pathEqual(root, updatesDir) {
+					if home, err := os.UserHomeDir(); err == nil && home != "" {
+						root = defaultPluginRoot(home)
 					}
+				}
+				if root == "" || pathEqual(root, updatesDir) {
+					rep.ManifestOK = false
+					rep.ManifestIssues = []string{"manifest.json"}
+					return rep
+				}
+				if _, rootIssues := familyupdate.VerifyManifestFor(root, clientKind, platform, pubKey); len(rootIssues) > 0 {
+					rep.ManifestOK = false
+					rep.ManifestIssues = rootIssues
+					return rep
 				}
 				rep.ManifestHash = fmt.Sprintf("release:%d", rel.Size)
 				rep.ManifestSig = rel.Signature
@@ -115,18 +142,21 @@ func assessIntegrityAtFor(exePath, pluginRoot, dataDir, ver, pubKey, platform st
 	}
 
 	// Case 2: Standard install where the running exe IS pluginRoot/<exeName>.
-	manifest, issues := familyupdate.VerifyManifestFor(pluginRoot, clientKind, platform, pubKey)
+	root := canonicalPath(pluginRoot)
+	manifest, issues := familyupdate.VerifyManifestFor(root, clientKind, platform, pubKey)
 	if len(issues) > 0 {
 		rep.ManifestOK = false
 		rep.ManifestIssues = issues
 		return rep
 	}
-	if exeEntry, ok := manifest.Files[exeName]; ok &&
-		strings.EqualFold(exeEntry.SHA256, selfHash) && exeEntry.Size == selfSize && manifest.Version == ver {
-		rep.ManifestHash = manifest.ManifestHash
-		rep.ManifestSig = manifest.Signature
-		rep.ManifestOK = true
-		return rep
+	if pathEqual(exeDir, root) {
+		if exeEntry, ok := manifest.Files[exeName]; ok &&
+			strings.EqualFold(exeEntry.SHA256, selfHash) && exeEntry.Size == selfSize && manifest.Version == ver {
+			rep.ManifestHash = manifest.ManifestHash
+			rep.ManifestSig = manifest.Signature
+			rep.ManifestOK = true
+			return rep
+		}
 	}
 
 	rep.ManifestOK = false

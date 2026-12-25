@@ -109,6 +109,15 @@ func TestAssessIntegrityAtForMacOS(t *testing.T) {
 		if tampered.ManifestOK || !slices.Contains(tampered.ManifestIssues, "hooks.json") {
 			t.Fatalf("%s expected hooks.json tamper failure, got %+v", platform, tampered)
 		}
+
+		// Direct execution from plugin-updates/ (pluginRoot == updatesDir) must also enforce real plugin manifest.
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		directMissing := assessIntegrityAtFor(stagedPath, updDir, dataDir, "0.4.17", pubHex, platform)
+		if directMissing.ManifestOK || !slices.Contains(directMissing.ManifestIssues, "manifest.json") {
+			t.Fatalf("%s direct staged execution without real manifest must fail, got %+v", platform, directMissing)
+		}
 	}
 }
 
