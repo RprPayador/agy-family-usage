@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"maps"
 	"math"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -479,20 +477,70 @@ type bookFile struct {
 	Pools   map[string][]bookWindow `json:"pools"`
 }
 
+const (
+	maxCachedAmountUSD = 1e6
+	maxCachedUnpriced  = 1e7
+	maxCachedTokens    = 1 << 50
+)
+
+func validAmountFloat(value float64) bool {
+	return !math.IsNaN(value) && !math.IsInf(value, 0) && value >= 0 && value <= maxCachedAmountUSD
+}
+
+func validAmount(bill amount) bool {
+	if !validAmountFloat(bill.Input) || !validAmountFloat(bill.Output) || !validAmountFloat(bill.Cache) {
+		return false
+	}
+	if !validAmountFloat(bill.total()) {
+		return false
+	}
+	if bill.Unpriced < 0 || bill.Unpriced > maxCachedUnpriced {
+		return false
+	}
+	if bill.InputTokens < 0 || bill.OutputTokens < 0 || bill.CacheTokens < 0 ||
+		bill.InputTokens > maxCachedTokens || bill.OutputTokens > maxCachedTokens || bill.CacheTokens > maxCachedTokens ||
+		bill.totalTokens() < 0 {
+		return false
+	}
+	for _, item := range bill.Models {
+		if item.Model == "" || len(item.Models) != 0 || !validAmount(item.amount) {
+			return false
+		}
+	}
+	return true
+}
+
+func validBookFile(book *bookFile) bool {
+	if book == nil || book.Pools == nil || len(book.Pools) > 32 {
+		return false
+	}
+	for pool, windows := range book.Pools {
+		if pool == "" || len(windows) > 32 {
+			return false
+		}
+		for _, entry := range windows {
+			if entry.Start <= 0 || entry.End <= entry.Start || entry.End-entry.Start > week || !validAmount(entry.amount) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (dirs paths) loadBook(member membership) *bookFile {
 	binding := digest(member.Upload)
 	book := &bookFile{}
-	if !readJSON(filepath.Join(dirs.data, historyFile), 4<<20, book) || book.Binding != binding || book.Pools == nil {
+	if dirs.load(historyFile, book) != nil || book.Binding != binding || !validBookFile(book) {
 		book = &bookFile{Binding: binding, Pools: map[string][]bookWindow{}}
 	}
 	return book
 }
 
 func (dirs paths) saveBook(book *bookFile) {
-	if os.MkdirAll(dirs.data, 0700) != nil {
+	if book == nil || !validBookFile(book) {
 		return
 	}
-	_ = writeJSON(filepath.Join(dirs.data, historyFile), book)
+	_ = dirs.save(historyFile, book)
 }
 
 func (book *bookFile) update(report snapshot) {
@@ -524,6 +572,17 @@ func (book *bookFile) update(report snapshot) {
 }
 
 func observedAmount(current, saved amount) amount {
+	currentValid := validAmount(current)
+	savedValid := validAmount(saved)
+	if !savedValid {
+		if currentValid {
+			return current
+		}
+		return amount{}
+	}
+	if !currentValid {
+		return saved
+	}
 	if saved.total() > current.total() || saved.total() == current.total() && saved.Unpriced > current.Unpriced {
 		return saved
 	}
@@ -531,6 +590,9 @@ func observedAmount(current, saved amount) amount {
 }
 
 func rememberWindow(list []bookWindow, entry bookWindow) []bookWindow {
+	if !validAmount(entry.amount) {
+		return list
+	}
 	for index, saved := range list {
 		if saved.Start == entry.Start && saved.End == entry.End {
 			list[index].amount = observedAmount(entry.amount, saved.amount)

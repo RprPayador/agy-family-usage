@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"math"
 	"net/http/httptest"
 	"os"
@@ -27,11 +26,11 @@ func TestVerifiedCallsLedgerPersistsCLIAndDesktopZeroPII(t *testing.T) {
 	writeDesktopLog(t, dirs, desktopResponseLine(tDesk.Add(200*time.Millisecond), "resp-desk-persist-001"))
 	writeStep(t, desktop, "desk-conv", "resp-desk-persist-001", "gemini-4-carbon", tDesk, tokens{Input: 380000, Output: 100000, Read: 250000})
 
-	live, _ := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	live, _, rejectedIDs := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
 	if len(live) != 2 {
 		t.Fatalf("expected 2 live verified calls (CLI+Desktop), got %d", len(live))
 	}
-	merged := dirs.mergeAndPersistVerifiedCalls(account, live, now.Add(-time.Hour), now)
+	merged := dirs.mergeAndPersistVerifiedCalls(account, live, rejectedIDs, now.Add(-time.Hour), now)
 	if len(merged) != 2 {
 		t.Fatalf("expected 2 merged calls, got %d", len(merged))
 	}
@@ -47,9 +46,9 @@ func TestVerifiedCallsLedgerPersistsCLIAndDesktopZeroPII(t *testing.T) {
 		}
 	}
 
-	var book verifiedCallBook
-	if err := json.Unmarshal(raw, &book); err != nil {
-		t.Fatalf("invalid verified-calls.json: %v", err)
+	book, loaded := dirs.loadVerifiedCalls()
+	if !loaded {
+		t.Fatal("failed to load verified-calls.json via dirs.loadVerifiedCalls")
 	}
 	if book.Login != verifiedCallsBinding(account) {
 		t.Fatalf("unexpected login binding: got %q want %q", book.Login, verifiedCallsBinding(account))
@@ -218,7 +217,7 @@ func TestVerifiedCallsAccountIsolationStopAndJoinHistory(t *testing.T) {
 			tokens: tokens{Input: 300000, Output: 100000, Read: 150000},
 		},
 	}
-	mergedA := dirs.mergeAndPersistVerifiedCalls(account, callA, now.Add(-time.Hour), now)
+	mergedA := dirs.mergeAndPersistVerifiedCalls(account, callA, nil, now.Add(-time.Hour), now)
 	if len(mergedA) != 1 {
 		t.Fatalf("expected 1 call for account A, got %d", len(mergedA))
 	}
@@ -226,11 +225,11 @@ func TestVerifiedCallsAccountIsolationStopAndJoinHistory(t *testing.T) {
 	// Switching login to account B must NEVER leak account A's calls and must reset the ledger.
 	const otherAccount = "b@example.invalid"
 	stubIdentity(t, otherAccount)
-	readOnlyB := dirs.mergeVerifiedCallsReadOnly(otherAccount, nil, now.Add(-time.Hour), now)
+	readOnlyB := dirs.mergeVerifiedCallsReadOnly(otherAccount, nil, nil, now.Add(-time.Hour), now)
 	if len(readOnlyB) != 0 {
 		t.Fatalf("read-only merge leaked account A calls to account B: %+v", readOnlyB)
 	}
-	mergedB := dirs.mergeAndPersistVerifiedCalls(otherAccount, nil, now.Add(-time.Hour), now)
+	mergedB := dirs.mergeAndPersistVerifiedCalls(otherAccount, nil, nil, now.Add(-time.Hour), now)
 	if len(mergedB) != 0 {
 		t.Fatalf("account switch leaked account A calls to account B: %+v", mergedB)
 	}
@@ -241,7 +240,7 @@ func TestVerifiedCallsAccountIsolationStopAndJoinHistory(t *testing.T) {
 
 	// Re-populate for account A and test joinHistory preservation vs foreign pruning.
 	stubIdentity(t, account)
-	dirs.mergeAndPersistVerifiedCalls(account, callA, now.Add(-time.Hour), now)
+	dirs.mergeAndPersistVerifiedCalls(account, callA, nil, now.Add(-time.Hour), now)
 
 	family := newFakeFamily(now)
 	server := httptest.NewServer(family)
@@ -259,7 +258,7 @@ func TestVerifiedCallsAccountIsolationStopAndJoinHistory(t *testing.T) {
 		Login: verifiedCallsBinding(otherAccount),
 		Calls: callA,
 	}
-	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), foreignBook); err != nil {
+	if err := dirs.save(verifiedCallsFile, foreignBook); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := dirs.join(inviteA, scope{CLI: true}); err != nil {
@@ -270,7 +269,7 @@ func TestVerifiedCallsAccountIsolationStopAndJoinHistory(t *testing.T) {
 	}
 
 	// Re-populate and verify stop --consent removes verified-calls.json.
-	dirs.mergeAndPersistVerifiedCalls(account, callA, now.Add(-time.Hour), now)
+	dirs.mergeAndPersistVerifiedCalls(account, callA, nil, now.Add(-time.Hour), now)
 	if _, err := os.Stat(filepath.Join(dirs.data, verifiedCallsFile)); err != nil {
 		t.Fatalf("expected verified-calls.json before stop: %v", err)
 	}
@@ -313,12 +312,12 @@ func TestVerifiedCallsRetention14DaysAndCapEviction(t *testing.T) {
 	if err := os.MkdirAll(dirs.data, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), seed); err != nil {
+	if err := dirs.save(verifiedCallsFile, seed); err != nil {
 		t.Fatal(err)
 	}
 
 	since := now.Add(-7 * 24 * time.Hour)
-	merged := dirs.mergeAndPersistVerifiedCalls(account, nil, since, now)
+	merged := dirs.mergeAndPersistVerifiedCalls(account, nil, nil, since, now)
 	if len(merged) != 1 || merged["resp-current-1h"].Input != 3000 {
 		t.Fatalf("expected only current 7d call in merged output, got %+v", merged)
 	}
@@ -382,7 +381,7 @@ func TestViewOnlyReadOnlyPersonalScanPreservesDeletedSessionFromLedger(t *testin
 			At:     base,
 			tokens: tokens{Input: 300000, Output: 100000, Read: 150000},
 		},
-	}, now.Add(-time.Hour), now)
+	}, nil, now.Add(-time.Hour), now)
 
 	got := dirs.panelStatus()
 	if got.Local.State != "view-only" || len(family.uploads) != 0 {
@@ -450,7 +449,7 @@ func TestUpgrade0413RecalculatesLegacyVerifiedCallsAndSurfacesUnknownModel(t *te
 	if err := os.MkdirAll(dirs.data, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), verifiedCallBook{
+	if err := dirs.save(verifiedCallsFile, verifiedCallBook{
 		Login: verifiedCallsBinding(account),
 		Calls: legacyCalls,
 	}); err != nil {
@@ -466,7 +465,7 @@ func TestUpgrade0413RecalculatesLegacyVerifiedCallsAndSurfacesUnknownModel(t *te
 		Used:           26.2,
 		ServerFallback: true,
 	}}
-	calls := dirs.mergeAndPersistVerifiedCalls(account, nil, time.UnixMilli(grant.usageFrom()), now)
+	calls := dirs.mergeAndPersistVerifiedCalls(account, nil, nil, time.UnixMilli(grant.usageFrom()), now)
 	if len(calls) != 6 {
 		t.Fatalf("expected all 6 legacy verified calls loaded, got %d", len(calls))
 	}
@@ -576,14 +575,14 @@ func TestUpgrade0414RecalculatesLDDGemini4NeonControl182Calls(t *testing.T) {
 	if err := os.MkdirAll(dirs.data, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), verifiedCallBook{
+	if err := dirs.save(verifiedCallsFile, verifiedCallBook{
 		Login: verifiedCallsBinding(account),
 		Calls: lddCalls,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	calls := dirs.mergeAndPersistVerifiedCalls(account, nil, time.UnixMilli(grant.usageFrom()), now)
+	calls := dirs.mergeAndPersistVerifiedCalls(account, nil, nil, time.UnixMilli(grant.usageFrom()), now)
 	if len(calls) != totalCalls {
 		t.Fatalf("expected %d persisted LDD calls loaded, got %d", totalCalls, len(calls))
 	}
@@ -705,14 +704,14 @@ func TestUpgrade0416RecalculatesLegacyVerifiedCallsWithNewCarbonRates(t *testing
 	if err := os.MkdirAll(dirs.data, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), verifiedCallBook{
+	if err := dirs.save(verifiedCallsFile, verifiedCallBook{
 		Login: verifiedCallsBinding(account),
 		Calls: legacyCalls,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	calls := dirs.mergeAndPersistVerifiedCalls(account, nil, time.UnixMilli(grant.usageFrom()), now)
+	calls := dirs.mergeAndPersistVerifiedCalls(account, nil, nil, time.UnixMilli(grant.usageFrom()), now)
 	if len(calls) != 5 {
 		t.Fatalf("expected 5 persisted legacy calls loaded, got %d", len(calls))
 	}

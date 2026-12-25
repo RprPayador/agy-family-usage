@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,6 +14,64 @@ import (
 
 type paths struct {
 	home, roaming, local, data, cache, config string
+}
+
+// allowLayoutEnvOverrides controls whether layout() honors environment variable
+// redirects such as AGY_FAMILY_USAGE_DATA and XDG_*_HOME. Production builds
+// keep this false so state is locked to standard per-user directories; tests
+// may explicitly enable it when exercising custom directory layouts.
+var allowLayoutEnvOverrides = false
+
+// storageSealer and dataDirACL are platform-backed hooks (DPAPI + Windows DACL
+// on Windows; owner-only mode on Unix) that tests can replace to verify
+// encryption, tamper fail-closed behavior, and directory ACL enforcement.
+var (
+	storageSealer = platformSeal
+	dataDirACL    = platformDataDirACL
+)
+
+const maxProtectedFileBytes = 32 << 20
+
+func ensureDataDir(dir string) error {
+	if os.MkdirAll(dir, 0700) != nil {
+		return invalidStorage
+	}
+	if dataDirACL != nil {
+		if dataDirACL(dir) != nil {
+			return invalidStorage
+		}
+	}
+	return nil
+}
+
+func (dirs paths) save(name string, value any) error {
+	if ensureDataDir(dirs.data) != nil {
+		return invalidStorage
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return invalidStorage
+	}
+	sealed, err := storageSealer(data, true)
+	if err != nil {
+		return invalidStorage
+	}
+	return writeAtomic(filepath.Join(dirs.data, name), sealed)
+}
+
+func (dirs paths) load(name string, value any) error {
+	sealed, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return os.ErrNotExist
+	}
+	if err != nil {
+		return invalidStorage
+	}
+	plain, err := storageSealer(sealed, false)
+	if err != nil || !strict(plain, value) {
+		return invalidStorage
+	}
+	return nil
 }
 
 func readFile(path string, limit int64) ([]byte, error) {

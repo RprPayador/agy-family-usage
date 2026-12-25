@@ -3,8 +3,6 @@
 package main
 
 import (
-	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -38,51 +36,45 @@ func layout() (paths, error) {
 		local = appSupport
 	} else {
 		roaming = filepath.Join(home, ".config")
-		if custom := os.Getenv("XDG_CONFIG_HOME"); localPath(custom) {
-			roaming = custom
-		}
 		local = filepath.Join(home, ".local", "share")
-		if custom := os.Getenv("XDG_DATA_HOME"); localPath(custom) {
-			local = custom
+		if allowLayoutEnvOverrides {
+			if custom := os.Getenv("XDG_CONFIG_HOME"); localPath(custom) {
+				roaming = custom
+			}
+			if custom := os.Getenv("XDG_DATA_HOME"); localPath(custom) {
+				local = custom
+			}
 		}
 	}
 	data := filepath.Join(local, "agy-family-usage")
-	if custom := os.Getenv("AGY_FAMILY_USAGE_DATA"); localPath(custom) {
-		data = custom
-	}
 	cache := filepath.Join(home, ".cache", "magpie")
-	if custom := os.Getenv("XDG_CACHE_HOME"); localPath(custom) {
-		cache = filepath.Join(custom, "magpie")
-	}
 	config := filepath.Join(home, ".config", "magpie")
-	if custom := os.Getenv("XDG_CONFIG_HOME"); localPath(custom) {
-		config = filepath.Join(custom, "magpie")
+	if allowLayoutEnvOverrides {
+		if custom := os.Getenv("AGY_FAMILY_USAGE_DATA"); localPath(custom) {
+			data = custom
+		}
+		if custom := os.Getenv("XDG_CACHE_HOME"); localPath(custom) {
+			cache = filepath.Join(custom, "magpie")
+		}
+		if custom := os.Getenv("XDG_CONFIG_HOME"); localPath(custom) {
+			config = filepath.Join(custom, "magpie")
+		}
 	}
 	return paths{home: home, roaming: roaming, local: local, data: data, cache: cache, config: config}, nil
 }
 
-// save persists state files with owner-only permissions (0600 inside a 0700
-// directory) to avoid repeated macOS Keychain prompts during background syncs.
-func (dirs paths) save(name string, value any) error {
-	if os.MkdirAll(dirs.data, 0700) != nil {
-		return invalidStorage
+// platformSeal keeps state files unencrypted on Unix with owner-only permissions
+// (0600 inside a 0700 directory) to avoid repeated macOS Keychain prompts during
+// background syncs. Tests may override storageSealer to exercise sealing.
+func platformSeal(data []byte, encrypt bool) ([]byte, error) {
+	if len(data) == 0 {
+		return nil, invalidStorage
 	}
-	data, err := json.Marshal(value)
-	if err != nil {
-		return invalidStorage
-	}
-	return writeAtomicMode(filepath.Join(dirs.data, name), data, 0600)
+	return data, nil
 }
 
-func (dirs paths) load(name string, value any) error {
-	plain, err := readFile(filepath.Join(dirs.data, name), 16<<20)
-	if errors.Is(err, os.ErrNotExist) {
-		return os.ErrNotExist
-	}
-	if err != nil || !strict(plain, value) {
-		return invalidStorage
-	}
-	return nil
+func platformDataDirACL(dir string) error {
+	return os.Chmod(dir, 0700)
 }
 
 // lock takes an exclusive per-user lock so only one sync runs at a time.
@@ -99,7 +91,7 @@ func closeLock(handle lockHandle) {
 }
 
 func (dirs paths) lockNamed(file string) (lockHandle, error) {
-	if os.MkdirAll(dirs.data, 0700) != nil {
+	if ensureDataDir(dirs.data) != nil {
 		return nil, invalidStorage
 	}
 	path := filepath.Join(dirs.data, file)

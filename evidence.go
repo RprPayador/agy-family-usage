@@ -513,7 +513,7 @@ func (dirs paths) desktopSources() []desktopSource {
 
 func (dirs paths) loadAnchors() anchorBook {
 	var book anchorBook
-	if !readJSON(filepath.Join(dirs.data, "anchors.json"), 16<<20, &book) {
+	if dirs.load(anchorFile, &book) != nil {
 		return anchorBook{}
 	}
 	return book
@@ -599,7 +599,7 @@ func (dirs paths) recordDesktopAt(root, login, conversation string, invocation, 
 			book.addDesktop(log[prior.Bytes:], login, prior.Started, at)
 		}
 	}
-	return writeJSON(filepath.Join(dirs.data, anchorFile), book)
+	return dirs.save(anchorFile, book)
 }
 
 func (dirs paths) persistDesktopProofs(login string, calls map[string]call, at time.Time) error {
@@ -714,10 +714,7 @@ func (dirs paths) persistDesktopProofs(login string, calls map[string]call, at t
 	if dirs.login() != login {
 		return identityMissing
 	}
-	if os.MkdirAll(dirs.data, 0700) != nil {
-		return invalidStorage
-	}
-	return writeJSON(filepath.Join(dirs.data, anchorFile), book)
+	return dirs.save(anchorFile, book)
 }
 
 type desktopAuthEvent int
@@ -1003,8 +1000,9 @@ func appDataDir(raw, home string) string {
 	return app
 }
 
-func (dirs paths) evidence(ctx context.Context, selected scope, login string, book anchorBook, since, now time.Time) (map[string]call, map[string]int) {
+func (dirs paths) evidence(ctx context.Context, selected scope, login string, book anchorBook, since, now time.Time) (map[string]call, map[string]int, map[string]bool) {
 	skips := map[string]int{}
+	rejectedIDs := map[string]bool{}
 	owners := map[string]string{}
 	var sources []string
 	if selected.CLI {
@@ -1015,7 +1013,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 		logs, _ := os.ReadDir(folder)
 		for _, file := range logs {
 			if ctx.Err() != nil {
-				return nil, skips
+				return nil, skips, rejectedIDs
 			}
 			if !file.Type().IsRegular() || !processName.MatchString(file.Name()) {
 				continue
@@ -1028,6 +1026,9 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 			for _, id := range ids {
 				if owner, exists := owners[id]; !valid || exists && owner != dir {
 					owners[id] = ""
+					if id != "" {
+						rejectedIDs[id] = true
+					}
 				} else {
 					owners[id] = dir
 				}
@@ -1067,7 +1068,7 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 		files, _ := os.ReadDir(folder)
 		for _, file := range files {
 			if ctx.Err() != nil {
-				return nil, skips
+				return nil, skips, rejectedIDs
 			}
 			if !file.Type().IsRegular() || !strings.HasSuffix(file.Name(), ".db") {
 				continue
@@ -1078,6 +1079,9 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 						return true
 					}
 					skips["foreign-owner"]++
+					if row.ID != "" {
+						rejectedIDs[row.ID] = true
+					}
 					return false
 				}
 				if isDesktop {
@@ -1106,17 +1110,20 @@ func (dirs paths) evidence(ctx context.Context, selected scope, login string, bo
 				if prior, ok := found[row.ID]; ok && (prior.Model != row.Model || prior.tokens != row.tokens || !prior.At.Equal(row.At)) {
 					row.Model = ""
 					skips["conflicting-duplicate"]++
+					if row.ID != "" {
+						rejectedIDs[row.ID] = true
+					}
 				}
 				found[row.ID] = row
 			}
 		}
 	}
 	for id, row := range found {
-		if row.Model == "" {
+		if row.Model == "" || rejectedIDs[id] {
 			delete(found, id)
 		}
 	}
-	return found, skips
+	return found, skips, rejectedIDs
 }
 
 type verifiedCallBook struct {
@@ -1130,7 +1137,7 @@ func verifiedCallsBinding(login string) string {
 
 func (dirs paths) loadVerifiedCalls() (verifiedCallBook, bool) {
 	var book verifiedCallBook
-	if !readJSON(filepath.Join(dirs.data, verifiedCallsFile), 32<<20, &book) {
+	if dirs.load(verifiedCallsFile, &book) != nil {
 		return verifiedCallBook{}, false
 	}
 	return book, true
@@ -1178,18 +1185,32 @@ func sanitizeVerifiedCall(id string, row call) (call, bool) {
 	}, true
 }
 
-func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]call, since, now time.Time) map[string]call {
+func filterRejectedLiveCalls(live map[string]call, rejectedIDs map[string]bool) map[string]call {
+	if len(rejectedIDs) == 0 || len(live) == 0 {
+		return live
+	}
+	filtered := make(map[string]call, len(live))
+	for id, row := range live {
+		if rejectedIDs[id] {
+			continue
+		}
+		filtered[id] = row
+	}
+	return filtered
+}
+
+func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]call, rejectedIDs map[string]bool, since, now time.Time) map[string]call {
 	login = normalize(login)
 	if login == "" {
-		return live
+		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
 	handle, err := dirs.lockNamed("verified-calls.lock")
 	if err != nil {
-		return live
+		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
 	defer closeLock(handle)
 	if dirs.login() != login {
-		return live
+		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
 	binding := verifiedCallsBinding(login)
 	path := filepath.Join(dirs.data, verifiedCallsFile)
@@ -1210,6 +1231,11 @@ func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]cal
 
 	merged := make(map[string]call, len(live))
 	for id, row := range book.Calls {
+		if rejectedIDs[id] {
+			delete(book.Calls, id)
+			dirty = true
+			continue
+		}
 		clean, ok := sanitizeVerifiedCall(id, row)
 		if !ok || (row.ID != "" && row.ID != id) {
 			delete(book.Calls, id)
@@ -1221,7 +1247,7 @@ func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]cal
 		}
 	}
 	for id, row := range live {
-		if id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
+		if rejectedIDs[id] || id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
 			continue
 		}
 		if row.ID == "" {
@@ -1232,12 +1258,15 @@ func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]cal
 
 	cutoff := now.Add(-verifiedCallMaxAge)
 	for id, row := range book.Calls {
-		if row.At.Before(cutoff) {
+		if rejectedIDs[id] || row.At.Before(cutoff) {
 			delete(book.Calls, id)
 			dirty = true
 		}
 	}
 	for id, row := range live {
+		if rejectedIDs[id] {
+			continue
+		}
 		clean, ok := sanitizeVerifiedCall(id, row)
 		if !ok || clean.At.Before(cutoff) {
 			continue
@@ -1255,24 +1284,25 @@ func (dirs paths) mergeAndPersistVerifiedCalls(login string, live map[string]cal
 		dirty = true
 	}
 	if dirty && dirs.login() == login {
-		if os.MkdirAll(dirs.data, 0700) == nil {
-			_ = writeJSON(path, book)
-		}
+		_ = dirs.save(verifiedCallsFile, book)
 	}
 	return merged
 }
 
-func (dirs paths) mergeVerifiedCallsReadOnly(login string, live map[string]call, since, now time.Time) map[string]call {
+func (dirs paths) mergeVerifiedCallsReadOnly(login string, live map[string]call, rejectedIDs map[string]bool, since, now time.Time) map[string]call {
 	login = normalize(login)
 	if login == "" || dirs.login() != login {
-		return live
+		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
 	book, loaded := dirs.loadVerifiedCalls()
 	if !loaded || book.Login != verifiedCallsBinding(login) || len(book.Calls) == 0 {
-		return live
+		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
 	merged := make(map[string]call, len(live))
 	for id, row := range book.Calls {
+		if rejectedIDs[id] {
+			continue
+		}
 		clean, ok := sanitizeVerifiedCall(id, row)
 		if !ok || (row.ID != "" && row.ID != id) {
 			continue
@@ -1282,7 +1312,7 @@ func (dirs paths) mergeVerifiedCallsReadOnly(login string, live map[string]call,
 		}
 	}
 	for id, row := range live {
-		if id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
+		if rejectedIDs[id] || id == "" || row.Model == "" || row.At.IsZero() || !row.tokens.valid() {
 			continue
 		}
 		if row.ID == "" {
