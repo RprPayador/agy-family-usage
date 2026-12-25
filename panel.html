@@ -1097,28 +1097,23 @@ let busy = false;
 let sequence = 0;
 let parentOrigin = "*";
 let originLocked = false;
+let opaqueHost = false;
 let hostPort = null;
 let initRequestId = null;
 let initialized = false;
 const requests = new Map();
-function hasTrustedChannel() {
-  return hostPort !== null || (originLocked && parentOrigin !== "*" && parentOrigin !== "null");
-}
-function send(message, { sensitive = false } = {}) {
+function send(message) {
   const payload = { jsonrpc: "2.0", ...message };
   if (hostPort) {
     hostPort.postMessage(payload);
     return;
-  }
-  if (sensitive && !hasTrustedChannel()) {
-    throw Error("UNTRUSTED_CHANNEL");
   }
   parent.postMessage(payload, originLocked ? parentOrigin : "*");
 }
 function theme(value) {
   if (value === "dark" || value === "light") document.documentElement.style.colorScheme = value;
 }
-function request(method, params, options) {
+function request(method, params) {
   const id = ++sequence;
   if (method === "ui/initialize") initRequestId = id;
   return new Promise((resolve, reject) => {
@@ -1129,7 +1124,7 @@ function request(method, params, options) {
     }, 130000);
     requests.set(id, { resolve, reject, timer });
     try {
-      send({ id, method, params }, options);
+      send({ id, method, params });
     } catch (error) {
       clearTimeout(timer);
       requests.delete(id);
@@ -1137,6 +1132,16 @@ function request(method, params, options) {
       reject(error);
     }
   });
+}
+function isUnauthorizedPanelError(error, result) {
+  if (error?.code === -32001) return true;
+  if (typeof error?.message === "string" && (error.message.includes("-32001") || /unauthorized panel action/i.test(error.message))) {
+    return true;
+  }
+  if (result?.isError && Array.isArray(result.content)) {
+    return result.content.some(item => typeof item?.text === "string" && (item.text.includes("-32001") || /unauthorized panel action/i.test(item.text)));
+  }
+  return false;
 }
 function handleHostMessage(message) {
   if (message?.jsonrpc !== "2.0") return;
@@ -1146,8 +1151,13 @@ function handleHostMessage(message) {
   if (!pending || !Object.hasOwn(message, "result") && !Object.hasOwn(message, "error")) return;
   clearTimeout(pending.timer);
   requests.delete(message.id);
-  if (message.error) pending.reject(Error("连接失败"));
-  else pending.resolve(message.result);
+  if (message.error) {
+    const err = Error(message.error.message || "连接失败");
+    err.code = message.error.code;
+    pending.reject(err);
+  } else {
+    pending.resolve(message.result);
+  }
 }
 function attachHostPort(port) {
   if (!port || hostPort) return;
@@ -1158,12 +1168,15 @@ function attachHostPort(port) {
 addEventListener("message", event => {
   if (event.source !== parent || event.data?.jsonrpc !== "2.0") return;
   if (originLocked && event.origin !== parentOrigin) return;
+  if (opaqueHost && event.origin !== "null") return;
   const message = event.data;
   const isInitResponse = initRequestId !== null && message.id === initRequestId && (Object.hasOwn(message, "result") || Object.hasOwn(message, "error"));
   if (isInitResponse) {
     if (!originLocked && event.origin && event.origin !== "null") {
       parentOrigin = event.origin;
       originLocked = true;
+    } else if (!originLocked && event.origin === "null") {
+      opaqueHost = true;
     }
     if (event.ports && event.ports.length > 0 && event.ports[0]) {
       attachHostPort(event.ports[0]);
@@ -2922,18 +2935,11 @@ bars.onkeydown = event => {
   }
 };
 
-const untrustedJoinMessage = "当前宿主环境未建立安全通信通道，已阻止通过通配符发送邀请密钥。请改用本地 CLI 命令（agy-usage join）完成加入。";
-const untrustedWriteMessage = "当前宿主环境未建立安全通信通道，已阻止写操作。请改用本地 CLI 命令（agy-usage）操作。";
+const expiredSessionMessage = "当前面板会话令牌已失效（插件可能已重启）。请重新打开或刷新面板以获取新的会话令牌后再重试。";
 
 async function act(op, extra = {}) {
   if (busy) return;
   const isWrite = op === "join" || op === "leave" || op === "sync";
-  const isSensitive = op === "join" || Object.hasOwn(extra, "invite") || (isWrite && !!panelToken);
-  if (isSensitive && !hasTrustedChannel()) {
-    node("state").className = "";
-    node("state").textContent = op === "join" || Object.hasOwn(extra, "invite") ? untrustedJoinMessage : untrustedWriteMessage;
-    return;
-  }
   busy = true;
   for (const id of ["refresh", "syncNow", "join", "leaveYes"]) node(id).disabled = true;
   node("state").className = "busy";
@@ -2941,14 +2947,19 @@ async function act(op, extra = {}) {
   try {
     const args = { op, ...extra };
     if (isWrite && panelToken) args.panelToken = panelToken;
-    const result = await request("tools/call", { name: "family_panel_action", arguments: args }, { sensitive: isSensitive });
+    const result = await request("tools/call", { name: "family_panel_action", arguments: args });
+    if (isUnauthorizedPanelError(null, result)) {
+      const authError = Error("Unauthorized panel action");
+      authError.code = -32001;
+      throw authError;
+    }
     const data = result?.structuredContent;
     if (!data?.local) throw Error("没有收到报表");
     draw(data);
   } catch (error) {
-    if (error?.message === "UNTRUSTED_CHANNEL") {
+    if (isUnauthorizedPanelError(error)) {
       node("state").className = "";
-      node("state").textContent = op === "join" || Object.hasOwn(extra, "invite") ? untrustedJoinMessage : untrustedWriteMessage;
+      node("state").textContent = expiredSessionMessage;
       return;
     }
     hasRenderedReport = false;
@@ -2970,13 +2981,6 @@ function join() {
   if (!invite) {
     node("address").textContent = "请粘贴完整邀请并核对地址。";
     node("invite").focus({ preventScroll: true });
-    return;
-  }
-  if (!hasTrustedChannel()) {
-    node("invite").value = "";
-    node("state").className = "";
-    node("state").textContent = untrustedJoinMessage;
-    node("address").textContent = "请改用本地 CLI（agy-usage join --invite \"<邀请>\"）完成加入。";
     return;
   }
   node("invite").value = "";

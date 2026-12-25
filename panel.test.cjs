@@ -41,7 +41,7 @@ function sample() {
 }
 
 async function openPanel(context, engine, initial, options = {}) {
-  const { useMessagePort = true, panelToken = "" } = options;
+  const { useMessagePort = false, panelToken = "" } = options;
   const browser = await (engine === "webkit" ? webkit : chromium).launch({headless:true});
   context.after(() => browser.close());
   const page = await browser.newPage({viewport:{width:1080, height:920}, colorScheme:"light", timezoneId:"Asia/Shanghai", offline:true});
@@ -55,6 +55,7 @@ async function openPanel(context, engine, initial, options = {}) {
   if (panelToken) html = html.replace("__AGY_PANEL_TOKEN__", panelToken);
   await page.evaluate(({html, initial, useMessagePort}) => {
     window.data = initial;
+    window.nextError = null;
     window.actions = [];
     window.wildcardMessages = [];
     const panel = document.querySelector("iframe");
@@ -73,6 +74,12 @@ async function openPanel(context, engine, initial, options = {}) {
         } else {
           reply({jsonrpc:"2.0", id, result:{}});
         }
+        return;
+      }
+      if (window.nextError) {
+        const error = window.nextError;
+        window.nextError = null;
+        reply({jsonrpc:"2.0", id, error});
         return;
       }
       reply({jsonrpc:"2.0", id, result:{structuredContent:window.data}});
@@ -983,32 +990,20 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.ok(await find("#personal").isHidden());
   });
 
-  test(`${engine} fails closed on join in opaque-origin sandbox without MessagePort while keeping read-only status working`, async context => {
+  test(`${engine} allows join, sync, and leave with panelToken in standard opaque-origin sandbox without MessagePort`, async context => {
+    const token = "b".repeat(64);
     const off = { local: { state: "off" } };
-    const { page, find } = await openPanel(context, engine, off, { useMessagePort: false });
+    const { page, find, next } = await openPanel(context, engine, off, { useMessagePort: false, panelToken: token });
     assert.ok(await find("#setup").isVisible());
     const invite = "https://family.test/#" + "d".repeat(80);
-    await find("#invite").fill(invite);
-    await find("#join").click();
-    assert.equal(await find("#invite").inputValue(), "");
-    assert.match(await find("#state").innerText(), /安全通信通道|agy-usage join/);
-    assert.match(await find("#address").innerText(), /agy-usage join/);
-    const actions = await page.evaluate(() => window.actions);
-    assert.deepEqual(actions.map(a => a.arguments), [{ op: "status" }]);
-    const sentText = JSON.stringify(await page.evaluate(() => window.wildcardMessages));
-    assert.ok(!sentText.includes("d".repeat(64)), "invite secret must never be sent via wildcard postMessage");
-  });
-
-  test(`${engine} attaches injected panelToken to write actions only and never to status`, async context => {
-    const token = "a".repeat(64);
-    const off = { local: { state: "off" } };
-    const { page, find, next } = await openPanel(context, engine, off, { useMessagePort: true, panelToken: token });
-    const invite = "https://family.test/#" + "e".repeat(80);
     await next(sample());
     await find("#invite").fill(invite);
     await find("#join").click();
     await find("#membership").waitFor();
+    await find("#syncNow").click();
+    await find("#syncNow:enabled").waitFor();
     await find("#refresh").click();
+    await find("#refresh:enabled").waitFor();
     await find("#leave").click();
     await next(off);
     await find("#leaveYes").click();
@@ -1017,8 +1012,53 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.deepEqual(args, [
       { op: "status" },
       { op: "join", invite, panelToken: token },
+      { op: "sync", panelToken: token },
       { op: "status" },
       { op: "leave", consent: true, panelToken: token }
     ]);
+  });
+
+  test(`${engine} locks onto MessagePort when host provides MessageChannel and attaches panelToken to write actions only`, async context => {
+    const token = "a".repeat(64);
+    const off = { local: { state: "off" } };
+    const { page, find, next } = await openPanel(context, engine, off, { useMessagePort: true, panelToken: token });
+    const invite = "https://family.test/#" + "e".repeat(80);
+    await next(sample());
+    await find("#invite").fill(invite);
+    await find("#join").click();
+    await find("#membership").waitFor();
+    await find("#syncNow").click();
+    await find("#syncNow:enabled").waitFor();
+    await find("#refresh").click();
+    await find("#refresh:enabled").waitFor();
+    await find("#leave").click();
+    await next(off);
+    await find("#leaveYes").click();
+    await find("#setup").waitFor();
+    const args = await page.evaluate(() => window.actions.map(a => a.arguments));
+    assert.deepEqual(args, [
+      { op: "status" },
+      { op: "join", invite, panelToken: token },
+      { op: "sync", panelToken: token },
+      { op: "status" },
+      { op: "leave", consent: true, panelToken: token }
+    ]);
+    const sentText = JSON.stringify(await page.evaluate(() => window.wildcardMessages));
+    assert.ok(!sentText.includes("e".repeat(64)), "invite secret must not use wildcard postMessage when MessagePort is locked");
+  });
+
+  test(`${engine} shows clear session-expiry guidance when write action fails with -32001`, async context => {
+    const token = "c".repeat(64);
+    const { page, find } = await openPanel(context, engine, sample(), { useMessagePort: false, panelToken: token });
+    await find("#family").waitFor();
+    await page.evaluate(() => {
+      window.nextError = { code: -32001, message: "Unauthorized panel action" };
+    });
+    await find("#syncNow").click();
+    await find("#syncNow:enabled").waitFor();
+    const stateText = await find("#state").innerText();
+    assert.match(stateText, /会话令牌已失效/);
+    assert.match(stateText, /重新打开|刷新面板/);
+    assert.ok(await find("#family").isVisible(), "existing report should remain visible on -32001");
   });
 }
