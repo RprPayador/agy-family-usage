@@ -583,19 +583,21 @@ func (dirs paths) collect(member membership, login string, pools []reading, call
 				usd := 0.0
 				if ok {
 					usd = part.total()
-					sec := row.At.Unix()
-					if sec > 0 {
-						bAt := sec - (sec % bucketSeconds)
-						b := byBucket[bAt]
-						b.At = bAt
+				}
+				sec := row.At.Unix()
+				if sec > 0 {
+					bAt := sec - (sec % bucketSeconds)
+					b := byBucket[bAt]
+					b.At = bAt
+					if ok {
 						b.Input += part.Input
 						b.Output += part.Output
 						b.Cache += part.Cache
-						b.InputTokens += part.InputTokens
-						b.OutputTokens += part.OutputTokens
-						b.CacheTokens += part.CacheTokens
-						byBucket[bAt] = b
 					}
+					b.InputTokens += part.InputTokens
+					b.OutputTokens += part.OutputTokens
+					b.CacheTokens += part.CacheTokens
+					byBucket[bAt] = b
 				}
 				if len(bins) <= remaining {
 					bins.add(row, model, max(start, member.Permit.usageFrom()), usd)
