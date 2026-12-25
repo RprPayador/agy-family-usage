@@ -11,6 +11,10 @@ import (
 )
 
 func TestUnixLayoutSaveLoadAndFlock(t *testing.T) {
+	realHome, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("AGY_FAMILY_USAGE_DATA", "")
@@ -28,6 +32,30 @@ func TestUnixLayoutSaveLoadAndFlock(t *testing.T) {
 			t.Fatalf("darwin roaming/local = (%q, %q), want %q", dirs.roaming, dirs.local, wantSupport)
 		}
 	}
+	if dirs.defaultData == "" || dirs.defaultData != dirs.data || dirs.trustedDataDir() != dirs.defaultData {
+		t.Fatalf("defaultData mismatch: data=%q defaultData=%q trusted=%q", dirs.data, dirs.defaultData, dirs.trustedDataDir())
+	}
+
+	customData, err := os.MkdirTemp(realHome, ".agy-usage-custom-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(customData) })
+	if err := os.Chmod(customData, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGY_FAMILY_USAGE_DATA", customData)
+	customDirs, err := layout()
+	if err != nil {
+		t.Fatalf("layout with AGY_FAMILY_USAGE_DATA failed: %v", err)
+	}
+	if customDirs.data != customData {
+		t.Fatalf("custom data = %q, want %q", customDirs.data, customData)
+	}
+	if customDirs.defaultData != dirs.defaultData || customDirs.trustedDataDir() != dirs.defaultData {
+		t.Fatalf("AGY_FAMILY_USAGE_DATA must not override defaultData/trustedDataDir: got (%q, %q), want %q", customDirs.defaultData, customDirs.trustedDataDir(), dirs.defaultData)
+	}
+	t.Setenv("AGY_FAMILY_USAGE_DATA", "")
 
 	type payload struct {
 		Value string `json:"value"`

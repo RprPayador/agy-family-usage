@@ -21,15 +21,15 @@ import (
 )
 
 const (
-	linuxKeystoreEnv        = "AGY_FAMILY_USAGE_KEYSTORE"
-	linuxKeystoreSecretSvc  = "secret-service"
-	linuxKeystoreMachine    = "machine"
-	linuxStorageKeyService  = "agy-family-usage"
-	linuxStorageKeyAccount  = "storage-master-key"
-	linuxStorageKeyLabel    = "agy-family-usage-master-key"
-	linuxMachineSaltFile    = ".master.salt"
-	linuxMachineSaltLen     = 32
-	linuxMachineKDFDomain   = "agy-family-usage-machine-key-v1"
+	linuxKeystoreEnv       = "AGY_FAMILY_USAGE_KEYSTORE"
+	linuxKeystoreSecretSvc = "secret-service"
+	linuxKeystoreMachine   = "machine"
+	linuxStorageKeyService = "agy-family-usage"
+	linuxStorageKeyAccount = "storage-master-key"
+	linuxStorageKeyLabel   = "agy-family-usage-master-key"
+	linuxMachineSaltFile   = ".master.salt"
+	linuxMachineSaltLen    = 32
+	linuxMachineKDFDomain  = "agy-family-usage-machine-key-v1"
 )
 
 // Overridable in tests.

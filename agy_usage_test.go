@@ -20,20 +20,28 @@ import (
 
 const account = "a@example.invalid"
 
-// TestProtocolParity keeps the copied protocol in lockstep with the original
-// Magpie family plugin: both speak the exact same agy-bound-week-usd-v3 wire
-// contract.
+// TestProtocolParity keeps the copied protocol in lockstep with the downstream
+// Magpie family plugin copy when available. Set MAGPIE_FAMILY_USAGE_DIR to
+// point at magpie-plus/community-plugins/family-usage explicitly.
 func TestProtocolParity(t *testing.T) {
 	ours, err := os.ReadFile("protocol.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	theirs, err := os.ReadFile(filepath.Join("..", "family-usage", "protocol.go"))
+	envDir := strings.TrimSpace(os.Getenv("MAGPIE_FAMILY_USAGE_DIR"))
+	target := filepath.Join("..", "family-usage", "protocol.go")
+	if envDir != "" {
+		target = filepath.Join(envDir, "protocol.go")
+	}
+	theirs, err := os.ReadFile(target)
 	if err != nil {
-		t.Skipf("family-usage protocol unavailable: %v", err)
+		if envDir != "" {
+			t.Fatalf("MAGPIE_FAMILY_USAGE_DIR=%q: failed to read %s: %v", envDir, target, err)
+		}
+		t.Skipf("standalone repo: %s unavailable (%v); set MAGPIE_FAMILY_USAGE_DIR to verify parity against magpie-plus/community-plugins/family-usage", target, err)
 	}
 	if !bytes.Equal(ours, theirs) {
-		t.Fatal("protocol.go drifted from community-plugins/family-usage/protocol.go")
+		t.Fatalf("protocol.go drifted from %s", target)
 	}
 }
 
@@ -195,8 +203,8 @@ func TestResponseEvidenceAndDedupe(t *testing.T) {
 	}}}
 	calls, skips := dirs.evidence(t.Context(), scope{CLI: true, Desktop: true}, account, book, now.Add(-time.Hour), now)
 	if len(calls) != 2 {
-		direct := steps(t.Context(), filepath.Join(cli, "conversations", "conv-1.db"), now.Add(-time.Hour), now, func(call) bool { return true })
-		t.Fatalf("expected 2 verified calls, got %d (%+v) skips=%v direct=%d cliDirs=%v", len(calls), calls, skips, len(direct), dirs.cliDirs())
+		direct, _, directErr := steps(t.Context(), filepath.Join(cli, "conversations", "conv-1.db"), now.Add(-time.Hour), now, func(call) bool { return true })
+		t.Fatalf("expected 2 verified calls, got %d (%+v) skips=%v direct=%d directErr=%v cliDirs=%v", len(calls), calls, skips, len(direct), directErr, dirs.cliDirs())
 	}
 	if _, ok := calls["response-logged"]; !ok {
 		t.Fatal("log-verified call missing")
@@ -669,9 +677,9 @@ func TestStepsCheckpointedZeroByteWALWithFreshShmOrWalModTime(t *testing.T) {
 			if err := os.Chtimes(dbPath+freshSidecar, now, now); err != nil {
 				t.Fatal(err)
 			}
-			got := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
-			if len(got) != 1 || got[0].ID != "resp-wal-fresh-00001" {
-				t.Fatalf("expected steps() to read checkpointed .db with fresh %s, got %+v", freshSidecar, got)
+			got, missingMeta, err := steps(t.Context(), dbPath, since, now, func(call) bool { return true })
+			if err != nil || missingMeta != 0 || len(got) != 1 || got[0].ID != "resp-wal-fresh-00001" {
+				t.Fatalf("expected steps() to read checkpointed .db with fresh %s, got=%+v missingMeta=%d err=%v", freshSidecar, got, missingMeta, err)
 			}
 		})
 	}
@@ -1520,4 +1528,369 @@ func TestPolicyHelloRejectedFallback(t *testing.T) {
 	t.Run("upgraded_server_accepts_rejected_directly", func(t *testing.T) {
 		runCase(t, true, []string{"rejected"})
 	})
+}
+
+func TestDecodeResponseForwardCompatAndRejectsMalformed(t *testing.T) {
+	type samplePayload struct {
+		Name  string `json:"name"`
+		Count int    `json:"count,omitempty"`
+	}
+
+	var got samplePayload
+	if !decodeResponse([]byte(`{"name":"Alice","count":2,"futureField":{"nested":[1,2,3]},"extraFlag":true}`), &got) {
+		t.Fatal("decodeResponse rejected valid JSON with unknown future fields")
+	}
+	if got.Name != "Alice" || got.Count != 2 {
+		t.Fatalf("unexpected decoded payload: %+v", got)
+	}
+
+	var padded samplePayload
+	if !decodeResponse([]byte("  \n{\"name\":\"Bob\",\"extra\":1}\t\n "), &padded) || padded.Name != "Bob" {
+		t.Fatalf("decodeResponse rejected valid JSON with surrounding whitespace: %+v", padded)
+	}
+
+	malformed := []struct {
+		name string
+		raw  string
+	}{
+		{name: "empty", raw: ""},
+		{name: "whitespace_only", raw: "   \n\t "},
+		{name: "truncated_object", raw: `{"name":"Alice"`},
+		{name: "non_object_array", raw: `["Alice",2]`},
+		{name: "non_object_string", raw: `"Alice"`},
+		{name: "non_object_number", raw: `42`},
+		{name: "trailing_garbage", raw: `{"name":"Alice"} garbage`},
+		{name: "concatenated_objects", raw: `{"name":"Alice"}{"name":"Bob"}`},
+	}
+	for _, tc := range malformed {
+		t.Run(tc.name, func(t *testing.T) {
+			var target samplePayload
+			if decodeResponse([]byte(tc.raw), &target) {
+				t.Fatalf("decodeResponse unexpectedly accepted %s payload: %q -> %+v", tc.name, tc.raw, target)
+			}
+		})
+	}
+}
+
+func TestServerResponseForwardCompatibilityContract(t *testing.T) {
+	now := time.Now().Truncate(time.Millisecond)
+	reset := now.Add(3 * 24 * time.Hour).UnixMilli()
+	effectiveSince := now.Add(-48 * time.Hour).UnixMilli()
+	secret := strings.Repeat("a", 64)
+	upload := strings.Repeat("b", 64)
+	grant := testPermit(now)
+
+	type mode string
+	const (
+		modeValidWithUnknown mode = "valid_unknown"
+		modeTrailingGarbage  mode = "trailing_garbage"
+		modeTruncated        mode = "truncated"
+		modeWrongContentType mode = "wrong_ct"
+		modeMissingGroup     mode = "missing_group"
+		modeBadInterval      mode = "bad_interval"
+		modeOversized        mode = "oversized"
+	)
+
+	var mu sync.Mutex
+	currentMode := modeValidWithUnknown
+	setMode := func(m mode) {
+		mu.Lock()
+		currentMode = m
+		mu.Unlock()
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		m := currentMode
+		mu.Unlock()
+
+		switch req.URL.Path {
+		case "/v1/redeem":
+			if m == modeTrailingGarbage {
+				_, _ = rw.Write([]byte(`{"upload":"` + upload + `"} trailing`))
+				return
+			}
+			payload := map[string]any{
+				"upload": upload,
+				"permit": map[string]any{
+					"salt":             grant.Salt,
+					"code":             grant.Code,
+					"from":             grant.From,
+					"until":            grant.Until,
+					"fullLedger":       grant.FullLedger,
+					"futurePermitFlag": true,
+				},
+				"futureRedeemMeta": map[string]any{"schema": "v2"},
+			}
+			_ = json.NewEncoder(rw).Encode(payload)
+
+		case "/v1/check":
+			if req.Header.Get("Accept") == reportMediaType {
+				if m == modeWrongContentType {
+					rw.Header().Set("Content-Type", "application/json")
+					_, _ = rw.Write([]byte(`{"group":"G","now":1,"members":[{"name":"Alice","usage":[]}]}`))
+					return
+				}
+				rw.Header().Set("Content-Type", reportMediaType)
+				switch m {
+				case modeTrailingGarbage:
+					_, _ = rw.Write([]byte(`{"group":"G","now":1,"members":[{"name":"Alice","usage":[]}]} trailing`))
+					return
+				case modeTruncated:
+					_, _ = rw.Write([]byte(`{"group":"G","now":1,"members":[{"name":"Alice"`))
+					return
+				case modeOversized:
+					// Exceeds the 1 MiB response body limit.
+					_, _ = rw.Write([]byte(`{"group":"` + strings.Repeat("x", (1<<20)+64) + `"}`))
+					return
+				case modeMissingGroup:
+					_ = json.NewEncoder(rw).Encode(map[string]any{
+						"group":   "",
+						"now":     now.UnixMilli(),
+						"members": []any{map[string]any{"name": "Alice", "usage": []any{}}},
+					})
+					return
+				}
+				used := 25.5
+				payload := map[string]any{
+					"group":              "ContractGroup",
+					"now":                now.UnixMilli(),
+					"uploadAllowed":      true,
+					"futureReportBanner": "ok",
+					"pools": []any{
+						map[string]any{
+							"name":            "Gemini",
+							"read":            now.Add(-time.Minute).UnixMilli(),
+							"reset":           reset,
+							"used":            used,
+							"futurePoolField": 99,
+						},
+					},
+					"members": []any{
+						map[string]any{
+							"name":                "Alice",
+							"you":                 true,
+							"deviceCount":         3,
+							"effectiveUsageSince": effectiveSince,
+							"futureMemberMeta":    map[string]any{"tier": "pro"},
+							"usage": []any{
+								map[string]any{
+									"pool":           "Gemini",
+									"at":             now.UnixMilli(),
+									"input":          12.5,
+									"output":         7.5,
+									"cache":          1.25,
+									"deviceCount":    2,
+									"futureUsageTag": "v2",
+								},
+							},
+						},
+					},
+					"limits": map[string]any{
+						"Gemini": map[string]any{
+							"reset":            reset,
+							"capacityX":        20,
+							"futureLimitField": true,
+						},
+					},
+				}
+				_ = json.NewEncoder(rw).Encode(payload)
+				return
+			}
+			// Permit mode on /v1/check
+			if m == modeTrailingGarbage {
+				_, _ = rw.Write([]byte(`{"salt":"` + grant.Salt + `"} garbage`))
+				return
+			}
+			payload := map[string]any{
+				"salt":              grant.Salt,
+				"code":              grant.Code,
+				"from":              grant.From,
+				"until":             grant.Until,
+				"fullLedger":        grant.FullLedger,
+				"futureCheckNotice": "hello",
+			}
+			_ = json.NewEncoder(rw).Encode(payload)
+
+		case "/v1/policy":
+			switch m {
+			case modeTrailingGarbage:
+				_, _ = rw.Write([]byte(`{"intervalSeconds":300,"uploadAllowed":true} garbage`))
+				return
+			case modeTruncated:
+				_, _ = rw.Write([]byte(`{"intervalSeconds":300`))
+				return
+			case modeBadInterval:
+				_ = json.NewEncoder(rw).Encode(map[string]any{
+					"intervalSeconds": 10,
+					"uploadAllowed":   true,
+					"futurePolicyKey": "ignored",
+				})
+				return
+			}
+			_ = json.NewEncoder(rw).Encode(map[string]any{
+				"intervalSeconds":   300,
+				"uploadAllowed":     true,
+				"futurePolicyField": map[string]any{"rollout": 100},
+			})
+
+		default:
+			rw.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	// 1. /v1/redeem with unknown fields succeeds.
+	member := membership{Server: server.URL, Scope: scope{CLI: true}}
+	if err := member.redeem(t.Context(), secret+grant.Code, account); err != nil {
+		t.Fatalf("redeem with unknown fields failed: %v", err)
+	}
+	if member.Upload != upload || member.Permit != grant {
+		t.Fatalf("unexpected redeemed membership: %+v", member)
+	}
+
+	// 2. /v1/check (permit) with unknown fields succeeds.
+	if err := member.check(t.Context()); err != nil {
+		t.Fatalf("check permit with unknown fields failed: %v", err)
+	}
+
+	// 3. /v1/check (standard report) with unknown fields + deviceCount + effectiveUsageSince succeeds.
+	rep, err := member.report(t.Context())
+	if err != nil {
+		t.Fatalf("report with unknown fields failed: %v", err)
+	}
+	if rep.Group != "ContractGroup" || len(rep.Members) != 1 || len(rep.Members[0].Usage) != 1 {
+		t.Fatalf("unexpected report shape: %+v", rep)
+	}
+	if rep.Members[0].DeviceCount != 3 || rep.Members[0].EffectiveUsageSince != effectiveSince {
+		t.Fatalf("memberRow fields not decoded: deviceCount=%d effectiveUsageSince=%d", rep.Members[0].DeviceCount, rep.Members[0].EffectiveUsageSince)
+	}
+	if rep.Members[0].Usage[0].DeviceCount != 2 {
+		t.Fatalf("memberUse.DeviceCount not decoded: got %d, want 2", rep.Members[0].Usage[0].DeviceCount)
+	}
+
+	// 4. /v1/check (panel report) with unknown fields + deviceCount + effectiveUsageSince succeeds.
+	panelRep, err := member.panelReport(t.Context())
+	if err != nil {
+		t.Fatalf("panelReport with unknown fields failed: %v", err)
+	}
+	if panelRep.Members[0].DeviceCount != 3 || panelRep.Members[0].EffectiveUsageSince != effectiveSince ||
+		panelRep.Members[0].Usage[0].DeviceCount != 2 || panelRep.Limits["Gemini"].CapacityX != 20 {
+		t.Fatalf("unexpected panelReport decoded fields: %+v", panelRep)
+	}
+
+	// 5. /v1/policy with unknown fields succeeds.
+	pol, err := member.policy(t.Context(), clientKind, version, "")
+	if err != nil || pol.IntervalSeconds != 300 || !pol.UploadAllowed {
+		t.Fatalf("policy with unknown fields failed: err=%v pol=%+v", err, pol)
+	}
+
+	// 6. Zero values for DeviceCount and EffectiveUsageSince are omitted via omitempty.
+	zeroRow := memberRow{Name: "Zero", Usage: []memberUse{{Pool: "Gemini", At: now.UnixMilli()}}}
+	marshaled, err := json.Marshal(zeroRow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(marshaled), "deviceCount") || strings.Contains(string(marshaled), "effectiveUsageSince") {
+		t.Fatalf("zero optional fields should be omitted on marshal: %s", marshaled)
+	}
+
+	// 7. Fail-closed checks: trailing garbage, truncation, wrong media type, oversized body, invalid business fields.
+	setMode(modeTrailingGarbage)
+	if err := member.redeem(t.Context(), secret+grant.Code, account); !errors.Is(err, offline) {
+		t.Fatalf("redeem trailing garbage: got %v, want offline", err)
+	}
+	if err := member.check(t.Context()); !errors.Is(err, offline) {
+		t.Fatalf("check permit trailing garbage: got %v, want offline", err)
+	}
+	if _, err := member.reportOnce(t.Context()); !errors.Is(err, offline) {
+		t.Fatalf("reportOnce trailing garbage: got %v, want offline", err)
+	}
+	if _, err := member.panelReportOnce(t.Context()); !errors.Is(err, reportUnavailable) {
+		t.Fatalf("panelReportOnce trailing garbage: got %v, want reportUnavailable", err)
+	}
+	if _, err := member.policy(t.Context(), clientKind, version, ""); !errors.Is(err, offline) {
+		t.Fatalf("policy trailing garbage: got %v, want offline", err)
+	}
+
+	setMode(modeTruncated)
+	if _, err := member.panelReportOnce(t.Context()); !errors.Is(err, reportUnavailable) {
+		t.Fatalf("panelReportOnce truncated: got %v, want reportUnavailable", err)
+	}
+	if _, err := member.policy(t.Context(), clientKind, version, ""); !errors.Is(err, offline) {
+		t.Fatalf("policy truncated: got %v, want offline", err)
+	}
+
+	setMode(modeWrongContentType)
+	if _, err := member.reportOnce(t.Context()); !errors.Is(err, reportUnavailable) {
+		t.Fatalf("reportOnce wrong media type: got %v, want reportUnavailable", err)
+	}
+	if _, err := member.panelReportOnce(t.Context()); !errors.Is(err, reportUnavailable) {
+		t.Fatalf("panelReportOnce wrong media type: got %v, want reportUnavailable", err)
+	}
+
+	setMode(modeOversized)
+	if _, err := member.panelReportOnce(t.Context()); !errors.Is(err, reportUnavailable) {
+		t.Fatalf("panelReportOnce oversized: got %v, want reportUnavailable", err)
+	}
+
+	setMode(modeMissingGroup)
+	if _, err := member.reportOnce(t.Context()); !errors.Is(err, reportUnavailable) {
+		t.Fatalf("reportOnce missing group: got %v, want reportUnavailable", err)
+	}
+	if _, err := member.panelReportOnce(t.Context()); !errors.Is(err, reportUnavailable) {
+		t.Fatalf("panelReportOnce missing group: got %v, want reportUnavailable", err)
+	}
+
+	setMode(modeBadInterval)
+	if _, err := member.policy(t.Context(), clientKind, version, ""); !errors.Is(err, offline) {
+		t.Fatalf("policy out-of-range interval: got %v, want offline", err)
+	}
+}
+
+func TestStrictLocalAndMCPBoundariesRejectUnknownFields(t *testing.T) {
+	dirs := testPaths(t)
+
+	// 1. Local persistence (local_unix.go / local_windows.go) must reject unknown fields via strict().
+	if err := dirs.save(stateFile, map[string]any{
+		"lastState":          "sent",
+		"unknownFutureField": "should-fail",
+	}); err != nil {
+		t.Fatalf("save tampered state: %v", err)
+	}
+	var loaded stateData
+	if err := dirs.load(stateFile, &loaded); !errors.Is(err, invalidStorage) {
+		t.Fatalf("local load accepted unknown field: err=%v loaded=%+v", err, loaded)
+	}
+
+	// Valid local state still loads cleanly.
+	if err := dirs.save(stateFile, stateData{LastState: "sent", Interval: 300}); err != nil {
+		t.Fatalf("save valid state: %v", err)
+	}
+	loaded = stateData{}
+	if err := dirs.load(stateFile, &loaded); err != nil || loaded.LastState != "sent" || loaded.Interval != 300 {
+		t.Fatalf("valid local state failed to load: err=%v loaded=%+v", err, loaded)
+	}
+
+	// 2. MCP family_panel_action must still reject unknown arguments via strict().
+	badReq := rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"family_panel_action","arguments":{"op":"status","unknownArg":true}}`),
+	}
+	if res, rpcErr := dirs.handlePanelRPC(badReq); rpcErr == nil || rpcErr.Code != -32602 {
+		t.Fatalf("expected -32602 for unknown MCP argument, got res=%+v err=%+v", res, rpcErr)
+	}
+
+	// Valid MCP family_panel_action arguments still succeed.
+	goodReq := rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("2"),
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"family_panel_action","arguments":{"op":"status"}}`),
+	}
+	if _, rpcErr := dirs.handlePanelRPC(goodReq); rpcErr != nil {
+		t.Fatalf("valid MCP family_panel_action rejected: %+v", rpcErr)
+	}
 }

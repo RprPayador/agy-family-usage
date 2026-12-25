@@ -262,7 +262,8 @@ func layout() (paths, error) {
 			local = custom
 		}
 	}
-	data := filepath.Join(local, "agy-family-usage")
+	defaultData := filepath.Join(local, "agy-family-usage")
+	data := defaultData
 	if custom := strings.TrimSpace(os.Getenv("AGY_FAMILY_USAGE_DATA")); custom != "" {
 		validated, err := validateCustomDataDir(custom)
 		if err != nil {
@@ -278,7 +279,7 @@ func layout() (paths, error) {
 	if custom := os.Getenv("XDG_CONFIG_HOME"); localPath(custom) {
 		config = filepath.Join(custom, "magpie")
 	}
-	return paths{home: home, roaming: roaming, local: local, data: data, cache: cache, config: config}, nil
+	return paths{home: home, roaming: roaming, local: local, data: data, defaultData: defaultData, cache: cache, config: config}, nil
 }
 
 // save encrypts state files using a versioned AES-256-GCM envelope backed by
