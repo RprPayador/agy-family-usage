@@ -146,11 +146,11 @@ func familyID(model string) string {
 			s = claudeDot.ReplaceAllString(s, "$1-$2")
 		}
 	}
-	s = deployment.ReplaceAllString(s, "$1")
 	for range 6 {
 		before := s
 		s = effort.ReplaceAllString(s, "")
 		if strings.HasPrefix(s, "gemini-") {
+			s = deployment.ReplaceAllString(s, "$1")
 			s = strings.TrimSuffix(s, "-tiered")
 			s = strings.TrimSuffix(s, "-trial")
 			s = geminiExperiment.ReplaceAllString(s, "$1")
@@ -164,6 +164,11 @@ func familyID(model string) string {
 	}
 	if mapped, ok := agyCanonicalAliases[s]; ok {
 		s = mapped
+	}
+	// Canonicalize claude-mythos-* to claude-fable-* so reported model names
+	// match server-side publicTokenRates.
+	if after, ok := strings.CutPrefix(s, "claude-mythos-"); ok && after != "" {
+		s = "claude-fable-" + after
 	}
 	return s
 }
