@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -12,12 +13,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/mail"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,9 +30,15 @@ import (
 )
 
 const (
-	week          = int64(7 * 24 * time.Hour / time.Millisecond)
-	bucketSeconds = 1800
-	maxBuckets    = 400
+	week              = int64(7 * 24 * time.Hour / time.Millisecond)
+	bucketSeconds     = 1800
+	maxBuckets        = 400
+	maxBillModels     = 128
+	maxModelNameLen   = 200
+	otherModelName    = "other"
+	maxUploadUSD      = 1e8
+	maxUploadTokens   = int64(1e14)
+	maxUploadUnpriced = int(1e8)
 )
 
 var (
@@ -79,9 +88,10 @@ type scope struct {
 
 type membership struct {
 	redemption
-	Server string
-	Cert   string
-	Scope  scope
+	Server      string
+	Cert        string
+	Scope       scope
+	SessionSalt string `json:"sessionSalt,omitempty"`
 }
 
 type amount struct {
@@ -112,6 +122,9 @@ func (bill *amount) addModel(model string, part amount) {
 	if model == "" || part.total() == 0 && part.totalTokens() == 0 && part.Unpriced == 0 {
 		return
 	}
+	if len(model) > maxModelNameLen {
+		model = model[:maxModelNameLen]
+	}
 	for index := range bill.Models {
 		if bill.Models[index].Model == model {
 			bill.Models[index].Input += part.Input
@@ -121,13 +134,144 @@ func (bill *amount) addModel(model string, part amount) {
 			bill.Models[index].OutputTokens += part.OutputTokens
 			bill.Models[index].CacheTokens += part.CacheTokens
 			bill.Models[index].Unpriced += part.Unpriced
-			bill.Models[index].Incomplete = bill.Models[index].Incomplete || part.Incomplete
+			bill.Models[index].Incomplete = bill.Models[index].Incomplete || part.Incomplete || part.Overlap
 			bill.Models[index].Overlap = bill.Models[index].Overlap || part.Overlap
 			return
 		}
 	}
 	part.Models = nil
+	part.Incomplete = part.Incomplete || part.Overlap
 	bill.Models = append(bill.Models, modelAmount{Model: model, amount: part})
+	if len(bill.Models) > maxBillModels {
+		bill.compactModels(maxBillModels)
+	}
+}
+
+// compactModels deterministically caps bill.Models at limit (aligned with the
+// server's 128-model Amount.valid() contract) by keeping the top limit-1 models
+// by USD (then tokens, then unpriced count, then name) and folding the rest
+// into the "other" bucket so total USD and total tokens stay exact.
+func (bill *amount) compactModels(limit int) {
+	if limit < 2 || len(bill.Models) <= limit {
+		return
+	}
+	var other modelAmount
+	other.Model = otherModelName
+	hasOther := false
+	named := make([]modelAmount, 0, len(bill.Models))
+	for _, entry := range bill.Models {
+		entry.Models = nil
+		if entry.Model == otherModelName {
+			other.Input += entry.Input
+			other.Output += entry.Output
+			other.Cache += entry.Cache
+			other.InputTokens += entry.InputTokens
+			other.OutputTokens += entry.OutputTokens
+			other.CacheTokens += entry.CacheTokens
+			other.Unpriced += entry.Unpriced
+			other.Incomplete = other.Incomplete || entry.Incomplete || entry.Overlap
+			other.Overlap = other.Overlap || entry.Overlap
+			hasOther = true
+			continue
+		}
+		named = append(named, entry)
+	}
+	slices.SortFunc(named, func(a, b modelAmount) int {
+		if c := cmp.Compare(b.total(), a.total()); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.totalTokens(), a.totalTokens()); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.Unpriced, a.Unpriced); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Model, b.Model)
+	})
+	keep := limit - 1
+	if len(named) <= keep {
+		if hasOther {
+			named = append(named, other)
+		}
+		bill.Models = named
+		return
+	}
+	for _, extra := range named[keep:] {
+		other.Input += extra.Input
+		other.Output += extra.Output
+		other.Cache += extra.Cache
+		other.InputTokens += extra.InputTokens
+		other.OutputTokens += extra.OutputTokens
+		other.CacheTokens += extra.CacheTokens
+		other.Unpriced += extra.Unpriced
+		other.Incomplete = other.Incomplete || extra.Incomplete || extra.Overlap
+		other.Overlap = other.Overlap || extra.Overlap
+	}
+	other.Incomplete = other.Incomplete || other.Overlap
+	bill.Models = append(named[:keep:keep], other)
+}
+
+func (bill amount) validForUpload() bool {
+	if !validMoney(bill.Input) || !validMoney(bill.Output) || !validMoney(bill.Cache) || !validMoney(bill.total()) {
+		return false
+	}
+	if bill.Unpriced < 0 || bill.Unpriced > maxUploadUnpriced {
+		return false
+	}
+	if bill.InputTokens < 0 || bill.OutputTokens < 0 || bill.CacheTokens < 0 || bill.totalTokens() > maxUploadTokens {
+		return false
+	}
+	if !bill.Incomplete && bill.Overlap {
+		return false
+	}
+	if len(bill.Models) > maxBillModels {
+		return false
+	}
+	seen := make(map[string]bool, len(bill.Models))
+	for _, entry := range bill.Models {
+		if entry.Model == "" || len(entry.Model) > maxModelNameLen || seen[entry.Model] || len(entry.Models) > 0 || !entry.amount.validForUpload() {
+			return false
+		}
+		seen[entry.Model] = true
+	}
+	return true
+}
+
+func sanitizeSnapshotForUpload(report snapshot) (snapshot, bool) {
+	if len(report.Windows) > 0 {
+		windows := make([]window, len(report.Windows))
+		copy(windows, report.Windows)
+		for i := range windows {
+			w := &windows[i]
+			if len(w.Models) > 0 {
+				w.Models = slices.Clone(w.Models)
+				w.compactModels(maxBillModels)
+			}
+			if !w.amount.validForUpload() || !validMoney(w.AtRead) || math.IsNaN(w.Used) || math.IsInf(w.Used, 0) {
+				return snapshot{}, false
+			}
+			for _, b := range w.Buckets {
+				if !validMoney(b.Input) || !validMoney(b.Output) || !validMoney(b.Cache) || !validMoney(b.total()) ||
+					b.InputTokens < 0 || b.OutputTokens < 0 || b.CacheTokens < 0 || b.totalTokens() > maxUploadTokens {
+					return snapshot{}, false
+				}
+			}
+			if len(w.Previous) > 0 {
+				w.Previous = slices.Clone(w.Previous)
+				for j := range w.Previous {
+					if len(w.Previous[j].Models) > 0 {
+						w.Previous[j].Models = slices.Clone(w.Previous[j].Models)
+						w.Previous[j].compactModels(maxBillModels)
+					}
+					if !w.Previous[j].amount.validForUpload() {
+						return snapshot{}, false
+					}
+				}
+			}
+		}
+		report.Windows = windows
+	}
+	return report, true
 }
 
 type closed struct {
@@ -302,9 +446,12 @@ type familyReport struct {
 }
 
 type clientPolicy struct {
-	IntervalSeconds int                   `json:"intervalSeconds"`
-	UploadAllowed   bool                  `json:"uploadAllowed"`
-	Update          *familyupdate.Release `json:"update,omitempty"`
+	IntervalSeconds    int                   `json:"intervalSeconds"`
+	UploadAllowed      bool                  `json:"uploadAllowed"`
+	Update             *familyupdate.Release `json:"update,omitempty"`
+	Challenge          string                `json:"challenge,omitempty"`
+	ChallengeExpiresAt int64                 `json:"challengeExpiresAt,omitempty"`
+	ChallengeKeySalt   string                `json:"challengeKeySalt,omitempty"`
 }
 
 type clientHello struct {
@@ -574,9 +721,13 @@ func (member membership) request(ctx context.Context, path, token string, report
 	var data []byte
 	var err error
 	if report != nil {
-		data, err = json.Marshal(report)
+		sanitized, ok := sanitizeSnapshotForUpload(*report)
+		if !ok {
+			return rejected
+		}
+		data, err = json.Marshal(&sanitized)
 		if err != nil || len(data) > 256<<10 {
-			return noEvidence
+			return rejected
 		}
 	}
 	headers := map[string]string{}
@@ -620,7 +771,48 @@ func (member membership) request(ctx context.Context, path, token string, report
 	return offline
 }
 
+func isAttestedPath(path string) bool {
+	return path == "/v1/policy" || path == "/v1/check" || path == "/v1/usage"
+}
+
+func (member membership) sessionCacheKey() string {
+	if member.Server == "" || member.Upload == "" {
+		return ""
+	}
+	return digest(member.Server + "\x00" + member.Upload + "\x00" + member.Permit.Salt + "\x00" + member.Permit.Code)
+}
+
+func (member membership) effectiveSessionSalt(cachedSalt string) string {
+	if trimmed := strings.TrimSpace(cachedSalt); trimmed != "" {
+		return trimmed
+	}
+	return strings.TrimSpace(member.SessionSalt)
+}
+
+func isChallengeRetryResponse(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	if resp.StatusCode != http.StatusConflict && resp.StatusCode != http.StatusForbidden {
+		return false
+	}
+	integrityHdr := strings.ToLower(strings.TrimSpace(resp.Header.Get(hdrIntegrityResult)))
+	return integrityHdr == integrityChallengeExpired || integrityHdr == integrityChallengeRequired
+}
+
+func (member membership) captureChallengeFromResponse(h http.Header) (nonce string, sessionSalt string) {
+	nonce, expiresAt, sessionSalt := parseChallengeHeaders(h)
+	if key := member.sessionCacheKey(); key != "" && (nonce != "" || sessionSalt != "") {
+		storeChallenge(key, nonce, expiresAt, sessionSalt, attestNow())
+	}
+	return nonce, sessionSalt
+}
+
 func (member membership) raw(ctx context.Context, method, path, token string, data []byte, headers map[string]string) (*http.Response, error) {
+	return member.rawWithIntegrity(ctx, method, path, token, data, headers, nil, true)
+}
+
+func (member membership) rawWithIntegrity(ctx context.Context, method, path, token string, data []byte, headers map[string]string, repOverride *integrityReport, allowRetry bool) (*http.Response, error) {
 	pair, err := member.transportPair()
 	if err != nil || !isHex(token, 64) {
 		return nil, invalidInvite
@@ -630,14 +822,19 @@ func (member membership) raw(ctx context.Context, method, path, token string, da
 		timeout = time.Minute
 	}
 	var integrityHdrs map[string]string
-	if path == "/v1/policy" || path == "/v1/check" || path == "/v1/usage" {
+	if isAttestedPath(path) {
 		var rep integrityReport
-		if dirs, err := layout(); err == nil {
+		if repOverride != nil {
+			rep = *repOverride
+		} else if dirs, err := layout(); err == nil {
 			rep = currentIntegrity(dirs)
 		} else {
 			rep = currentIntegrity(paths{})
 		}
-		integrityHdrs = rep.headers()
+		now := attestNow()
+		nonce, cachedSalt := takeChallenge(member.sessionCacheKey(), now)
+		sessionSalt := member.effectiveSessionSalt(cachedSalt)
+		integrityHdrs = rep.attestHeaders(method, path, data, token, member.Permit, nonce, sessionSalt, now)
 	}
 	buildReq := func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, method, member.Server+path, bytes.NewReader(data))
@@ -685,6 +882,21 @@ func (member membership) raw(ctx context.Context, method, path, token string, da
 	if err != nil {
 		return nil, offline
 	}
+	respNonce, _ := member.captureChallengeFromResponse(response.Header)
+	if isChallengeRetryResponse(response) {
+		response.Body.Close()
+		if !allowRetry || !isAttestedPath(path) {
+			return nil, integrityRejected
+		}
+		if respNonce == "" && path != "/v1/policy" {
+			if _, refreshErr := member.policyOnce(ctx, clientKind, version, "", false); refreshErr != nil {
+				return nil, refreshErr
+			}
+		} else if respNonce == "" && path == "/v1/policy" {
+			return nil, integrityRejected
+		}
+		return member.rawWithIntegrity(ctx, method, path, token, data, headers, repOverride, false)
+	}
 	if response.StatusCode == 403 && response.Header.Get(hdrIntegrityResult) == "rejected" {
 		response.Body.Close()
 		return nil, integrityRejected
@@ -701,6 +913,10 @@ func (member membership) raw(ctx context.Context, method, path, token string, da
 }
 
 func (member membership) policy(ctx context.Context, client, version, state string) (clientPolicy, error) {
+	return member.policyOnce(ctx, client, version, state, true)
+}
+
+func (member membership) policyOnce(ctx context.Context, client, version, state string, allowRetry bool) (clientPolicy, error) {
 	var rep integrityReport
 	if dirs, err := layout(); err == nil {
 		rep = currentIntegrity(dirs)
@@ -720,18 +936,17 @@ func (member membership) policy(ctx context.Context, client, version, state stri
 	if err != nil {
 		return clientPolicy{}, offline
 	}
-	hdrs := rep.headers()
-	hdrs["Content-Type"] = "application/json"
-	response, err := member.raw(ctx, http.MethodPost, "/v1/policy", member.Upload, hello, hdrs)
+	hdrs := map[string]string{"Content-Type": "application/json"}
+	response, err := member.rawWithIntegrity(ctx, http.MethodPost, "/v1/policy", member.Upload, hello, hdrs, &rep, allowRetry)
 	if err != nil {
 		return clientPolicy{}, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusBadRequest && strings.HasPrefix(state, "quota:") {
-		return member.policy(ctx, client, version, noQuota.Error())
+		return member.policyOnce(ctx, client, version, noQuota.Error(), allowRetry)
 	}
-	if response.StatusCode == http.StatusBadRequest && state == rejected.Error() {
-		return member.policy(ctx, client, version, "")
+	if response.StatusCode == http.StatusBadRequest && (state == rejected.Error() || state == proxyEnvBlocked.Error()) {
+		return member.policyOnce(ctx, client, version, "", allowRetry)
 	}
 	if response.StatusCode != http.StatusOK {
 		return clientPolicy{}, offline
@@ -740,6 +955,9 @@ func (member membership) policy(ctx context.Context, client, version, state stri
 	var policy clientPolicy
 	if err != nil || !decodeResponse(body, &policy) || policy.IntervalSeconds < 60 || policy.IntervalSeconds > 3600 {
 		return clientPolicy{}, offline
+	}
+	if key := member.sessionCacheKey(); key != "" && (strings.TrimSpace(policy.Challenge) != "" || strings.TrimSpace(policy.ChallengeKeySalt) != "") {
+		storeChallenge(key, policy.Challenge, normalizeChallengeExpiry(policy.ChallengeExpiresAt), policy.ChallengeKeySalt, attestNow())
 	}
 	return policy, nil
 }
@@ -832,15 +1050,38 @@ func (member *membership) redeemHistory(ctx context.Context, invite, login strin
 	if len(tag) != 64 || !hmac.Equal([]byte(code), []byte(tag[:16])) {
 		return identityMissing
 	}
-	var result redemption
-	if err := member.request(ctx, "/v1/redeem", proof(secret, login), nil, &result, history, false); err != nil {
+	headers := map[string]string{}
+	if history {
+		headers["X-Magpie-Family-History"] = "allow"
+	}
+	response, err := member.raw(ctx, http.MethodPost, "/v1/redeem", proof(secret, login), nil, headers)
+	if err != nil {
 		return err
+	}
+	defer response.Body.Close()
+	var result redemption
+	if response.StatusCode != http.StatusOK {
+		if response.StatusCode == http.StatusBadRequest {
+			return rejected
+		}
+		return offline
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 4097))
+	if err != nil || len(body) > 4096 || !decodeResponse(body, &result) {
+		return offline
 	}
 	if !isHex(result.Upload, 64) || result.Permit.Salt != digest(secret) || result.Permit.Code != code ||
 		!result.Permit.matches(login, time.Now().UnixMilli()) || !history && result.Permit.HistoryFrom > 0 {
 		return denied
 	}
 	member.redemption = result
+	respNonce, respExp, respSalt := parseChallengeHeaders(response.Header)
+	if respSalt != "" {
+		member.SessionSalt = respSalt
+	}
+	if key := member.sessionCacheKey(); key != "" && (respNonce != "" || respSalt != "") {
+		storeChallenge(key, respNonce, respExp, respSalt, attestNow())
+	}
 	return nil
 }
 

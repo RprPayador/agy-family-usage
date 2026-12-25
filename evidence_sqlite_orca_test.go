@@ -704,3 +704,64 @@ func TestStepsTransientGenMetadataMissingRecoversOnRetry(t *testing.T) {
 	})
 }
 
+func TestStepsSkipsCopyingLockedSHMSidecar(t *testing.T) {
+	globalStepDBCache.clear()
+	now := time.Now().Truncate(time.Second)
+	since := now.Add(-time.Hour)
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "conv-shm-skip.db")
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=wal_autocheckpoint(0)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)"); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)"); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	insertStepRow(t, db, "resp-shm-skip-0001", "gemini-4-carbon-d", now.Add(-10*time.Minute), tokens{Input: 3000, Output: 600}, true)
+
+	// Copy .db and -wal to a separate directory and place an unreadable -shm
+	// sidecar alongside them to verify snapshot isolation never opens/copies -shm
+	// (preventing Windows ERROR_LOCK_VIOLATION on SQLite WAL -shm byte-range locks).
+	targetDir := t.TempDir()
+	targetDB := filepath.Join(targetDir, "conv-shm-skip.db")
+	for _, suffix := range []string{"", "-wal"} {
+		data, readErr := os.ReadFile(dbPath + suffix)
+		if readErr != nil {
+			db.Close()
+			t.Fatalf("read %s: %v", dbPath+suffix, readErr)
+		}
+		if writeErr := os.WriteFile(targetDB+suffix, data, 0600); writeErr != nil {
+			db.Close()
+			t.Fatalf("write %s: %v", targetDB+suffix, writeErr)
+		}
+	}
+	db.Close()
+
+	shmPath := targetDB + "-shm"
+	if err := os.WriteFile(shmPath, []byte("locked-shm-placeholder"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shmPath, 0000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(shmPath, 0600) })
+
+	got, missingMeta, err := steps(t.Context(), targetDB, since, now, func(call) bool { return true })
+	if err != nil {
+		t.Fatalf("steps() should skip copying -shm and succeed via .db + -wal, got err=%v", err)
+	}
+	if missingMeta != 0 {
+		t.Fatalf("expected missingMeta=0, got %d", missingMeta)
+	}
+	if len(got) != 1 || got[0].ID != "resp-shm-skip-0001" || got[0].Model != "gemini-4-carbon" {
+		t.Fatalf("unexpected calls recovered with unreadable -shm: %+v", got)
+	}
+}
+
+

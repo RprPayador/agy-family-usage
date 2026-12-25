@@ -25,6 +25,8 @@ type credential struct {
 
 // readIdentity returns the signed-in AGY account email from Windows Credential
 // Manager. Only the email is read; tokens and writer IDs are never inspected.
+// CLI-only environment overrides (agyEnvSignIns) are enforced on CLI paths via
+// cliLogin() so Antigravity Desktop keyring attribution is not cleared.
 func readIdentity() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {

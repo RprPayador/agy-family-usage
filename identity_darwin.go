@@ -22,6 +22,8 @@ const (
 // readIdentity returns the signed-in AGY account email from the macOS login
 // Keychain via `security find-generic-password`. Only the email is extracted;
 // tokens and writer IDs are never logged or returned.
+// CLI-only environment overrides (agyEnvSignIns) are enforced on CLI paths via
+// cliLogin() so Antigravity Desktop keyring attribution is not cleared.
 func readIdentity() string {
 	targets := []string{agyKeychainUnified, agyKeychainLegacy}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {

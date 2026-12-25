@@ -2,7 +2,8 @@ param(
     [string]$Output = (Join-Path $PSScriptRoot 'dist'),
     [ValidatePattern('^$|^[a-f0-9]{64}$')][string]$UpdatePublicKey = '',
     [string]$SigningKey = '',
-    [string[]]$Platforms = @('windows-amd64', 'darwin-arm64', 'darwin-amd64')
+    [string[]]$Platforms = @('windows-amd64', 'darwin-arm64', 'darwin-amd64'),
+    [switch]$AllowUnsigned
 )
 $ErrorActionPreference = 'Stop'
 $destination = [IO.Path]::GetFullPath($Output)
@@ -100,11 +101,39 @@ try {
     $manifest = Get-Content -LiteralPath 'plugin.json' -Raw -Encoding UTF8 | ConvertFrom-Json
     $ver = $manifest.version
 
+    if (-not $SigningKey -and -not $AllowUnsigned) {
+        throw 'Release builds require -SigningKey to generate signed manifest.json artifacts (pass -AllowUnsigned only for local development builds).'
+    }
+
     if ($SigningKey -and -not $UpdatePublicKey) {
         $UpdatePublicKey = (go run ./cmd/agy-release public $SigningKey).Trim()
         if ($LASTEXITCODE -or -not ($UpdatePublicKey -match '^[a-f0-9]{64}$')) {
             throw 'Failed to derive Ed25519 public key from SigningKey'
         }
+    }
+
+    if ($UpdatePublicKey) {
+        $installerChecks = @(
+            @{ Path = 'installer/install.ps1'; Pattern = '\$OfficialPublicKey\s*=\s*''([a-f0-9]{64})''' },
+            @{ Path = 'installer/install.sh';  Pattern = 'OFFICIAL_PUBLIC_KEY="([a-f0-9]{64})"' },
+            @{ Path = 'installer/bin/cli.mjs'; Pattern = 'OFFICIAL_PUBLIC_KEY\s*=\s*[\r\n\s]*''([a-f0-9]{64})''' }
+        )
+        foreach ($check in $installerChecks) {
+            $fullPath = Join-Path $PSScriptRoot $check.Path
+            if (-not (Test-Path -LiteralPath $fullPath)) {
+                throw "Missing installer file for public key verification: $($check.Path)"
+            }
+            $content = [IO.File]::ReadAllText($fullPath, [Text.Encoding]::UTF8)
+            $m = [regex]::Match($content, $check.Pattern)
+            if (-not $m.Success) {
+                throw "Embedded Ed25519 public key not found in $($check.Path)"
+            }
+            $embeddedKey = $m.Groups[1].Value.ToLowerInvariant()
+            if ($embeddedKey -ne $UpdatePublicKey.ToLowerInvariant()) {
+                throw "Public key mismatch in $($check.Path): embedded=$embeddedKey, expected=$UpdatePublicKey"
+            }
+        }
+        Write-Output "Verified embedded Ed25519 public key ($UpdatePublicKey) across all 3 installers."
     }
 
     $flags = "-s -w -X main.version=$ver"

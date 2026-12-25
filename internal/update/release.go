@@ -10,13 +10,33 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
 
-const Limit = 64 << 20
+const (
+	Limit = 64 << 20
 
-var errRelease = errors.New("invalid family plugin release")
+	renameRetryTries = 50
+	renameRetryPause = 10 * time.Millisecond
+	staleTempAge     = 10 * time.Minute
+
+	errWinAccessDenied     = syscall.Errno(5)
+	errWinSharingViolation = syscall.Errno(32)
+	errWinLockViolation    = syscall.Errno(33)
+)
+
+var (
+	errRelease = errors.New("invalid family plugin release")
+
+	isWindowsPlatform = runtime.GOOS == "windows"
+	renameReleaseFile = os.Rename
+	sleepReleaseRetry = time.Sleep
+	releaseNow        = time.Now
+)
 
 type Release struct {
 	Client    string `json:"client"`
@@ -121,6 +141,42 @@ func DescribeFor(platform, client, version string, binary io.Reader, key ed25519
 	return release, nil
 }
 
+func isWindowsSharingConflict(err error) bool {
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	return errors.Is(err, errWinAccessDenied) ||
+		errors.Is(err, errWinSharingViolation) ||
+		errors.Is(err, errWinLockViolation) ||
+		errors.Is(err, os.ErrPermission)
+}
+
+func renameWithRetry(oldpath, newpath string) error {
+	err := renameReleaseFile(oldpath, newpath)
+	for i := 0; err != nil && isWindowsPlatform && isWindowsSharingConflict(err) && i < renameRetryTries; i++ {
+		sleepReleaseRetry(renameRetryPause)
+		err = renameReleaseFile(oldpath, newpath)
+	}
+	return err
+}
+
+func removeStaleReleaseTemps(folder string) {
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return
+	}
+	now := releaseNow()
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), ".plugin-release-") {
+			continue
+		}
+		info, err := entry.Info()
+		if err == nil && info.Mode().IsRegular() && now.Sub(info.ModTime()) > staleTempAge {
+			_ = os.Remove(filepath.Join(folder, entry.Name()))
+		}
+	}
+}
+
 func writeBeside(folder, name string, data []byte) error {
 	return writeBesideMode(folder, name, data, 0600)
 }
@@ -128,9 +184,17 @@ func writeBeside(folder, name string, data []byte) error {
 func writeBesideMode(folder, name string, data []byte, mode os.FileMode) error {
 	file, err := os.CreateTemp(folder, ".plugin-release-*")
 	if err != nil {
+		removeStaleReleaseTemps(folder)
 		return err
 	}
-	defer os.Remove(file.Name())
+	tempPath := file.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tempPath)
+		}
+		removeStaleReleaseTemps(folder)
+	}()
 	_, err = file.Write(data)
 	if err == nil {
 		err = file.Chmod(mode)
@@ -141,5 +205,9 @@ func writeBesideMode(folder, name string, data []byte, mode os.FileMode) error {
 	if closeErr := file.Close(); err != nil || closeErr != nil {
 		return errors.Join(err, closeErr)
 	}
-	return os.Rename(file.Name(), filepath.Join(folder, name))
+	if err := renameWithRetry(tempPath, filepath.Join(folder, name)); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
