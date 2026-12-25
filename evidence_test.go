@@ -163,9 +163,11 @@ func TestStepsSQLiteResourceBudgets(t *testing.T) {
 	})
 
 	t.Run("per_db_timeout_reports_skip", func(t *testing.T) {
-		orig := maxConversationDBTimeout
-		maxConversationDBTimeout = time.Nanosecond
-		t.Cleanup(func() { maxConversationDBTimeout = orig })
+		origCtx := newConversationDBContext
+		newConversationDBContext = func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return context.WithDeadline(ctx, time.Now().Add(-time.Second))
+		}
+		t.Cleanup(func() { newConversationDBContext = origCtx })
 
 		dirs := testPaths(t)
 		cliDir := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
@@ -178,6 +180,16 @@ func TestStepsSQLiteResourceBudgets(t *testing.T) {
 		}
 		if skips["db-timeout"] != 1 {
 			t.Fatalf("expected skips[db-timeout]=1, got %+v", skips)
+		}
+
+		// Restoring the normal timeout must recover the call (timed-out scan must not poison cache).
+		newConversationDBContext = origCtx
+		recovered, recoveredSkips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+		if len(recovered) != 1 {
+			t.Fatalf("expected subsequent scan after timeout to recover 1 call, got %+v (skips=%+v)", recovered, recoveredSkips)
+		}
+		if recoveredSkips["db-timeout"] != 0 {
+			t.Fatalf("expected skips[db-timeout]=0 after recovery, got %+v", recoveredSkips)
 		}
 	})
 

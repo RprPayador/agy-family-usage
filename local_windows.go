@@ -2,8 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,34 +62,47 @@ func protect(data []byte, encrypt bool) ([]byte, error) {
 	return bytes.Clone(unsafe.Slice(output.Data, output.Size)), nil
 }
 
-func (dirs paths) save(name string, value any) error {
-	if os.MkdirAll(dirs.data, 0700) != nil {
-		return invalidStorage
-	}
-	data, err := json.Marshal(value)
-	if err != nil {
-		return invalidStorage
-	}
-	sealed, err := protect(data, true)
+func platformSeal(data []byte, encrypt bool) ([]byte, error) {
+	return protect(data, encrypt)
+}
+
+// platformDataDirACL restricts dirs.data with a protected DACL granting full
+// access only to the current Windows user SID.
+func platformDataDirACL(dir string) error {
+	token, err := windows.OpenCurrentProcessToken()
 	if err != nil {
 		return err
 	}
-	return writeAtomic(filepath.Join(dirs.data, name), sealed)
-}
-
-func (dirs paths) load(name string, value any) error {
-	sealed, err := readFile(filepath.Join(dirs.data, name), 16<<20)
-	if errors.Is(err, os.ErrNotExist) {
-		return os.ErrNotExist
-	}
+	defer token.Close()
+	user, err := token.GetTokenUser()
 	if err != nil {
-		return invalidStorage
+		return err
 	}
-	plain, err := protect(sealed, false)
-	if err != nil || !strict(plain, value) {
-		return invalidStorage
+	entries := []windows.EXPLICIT_ACCESS{
+		{
+			AccessPermissions: windows.GENERIC_ALL,
+			AccessMode:        windows.SET_ACCESS,
+			Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_USER,
+				TrusteeValue: windows.TrusteeValueFromSID(user.User.Sid),
+			},
+		},
 	}
-	return nil
+	dacl, err := windows.ACLFromEntries(entries, nil)
+	if err != nil {
+		return err
+	}
+	return windows.SetNamedSecurityInfo(
+		dir,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	)
 }
 
 // lock takes an exclusive per-user lock so only one sync runs at a time.
@@ -104,7 +115,7 @@ func closeLock(handle lockHandle) {
 }
 
 func (dirs paths) lockNamed(file string) (lockHandle, error) {
-	if os.MkdirAll(dirs.data, 0700) != nil {
+	if ensureDataDir(dirs.data) != nil {
 		return 0, invalidStorage
 	}
 	name, err := windows.UTF16PtrFromString(filepath.Join(dirs.data, file))

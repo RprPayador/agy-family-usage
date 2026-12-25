@@ -160,7 +160,7 @@ func cacheQuotaDocument(t *testing.T, dirs paths, now time.Time, document []byte
 		t.Fatal(err)
 	}
 	cached := quotaCache{At: now.UnixMilli(), Raw: string(document), Binding: member.localBinding(account)}
-	if err := writeJSON(filepath.Join(dirs.data, quotaCacheFile), cached); err != nil {
+	if err := dirs.save(quotaCacheFile, cached); err != nil {
 		t.Fatal(err)
 	}
 }
