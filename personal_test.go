@@ -147,7 +147,7 @@ func TestPersonalTokenSemanticsAndHistory(test *testing.T) {
 		test.Fatalf("full history missing %v %+v", err, saved)
 	}
 	bucket := saved.Samples[0].Buckets[0]
-	if bucket.At != start || bucket.Requests != 1 || bucket.Input != 8 || bucket.Output != 13 || bucket.Cache != 100 ||
+	if bucket.At != start || bucket.Requests != 1 || bucket.Input != 8 || bucket.Output != 13 || bucket.Cache != 104 ||
 		math.Abs(bucket.USD-.00044) > 1e-12 || math.Abs(bucket.USD-snapshot.Windows[0].total()) > 1e-12 {
 		test.Fatalf("cache reads, writes or reasoning counted incorrectly %+v", bucket)
 	}
@@ -162,6 +162,17 @@ func TestPersonalTokenSemanticsAndHistory(test *testing.T) {
 	}
 	if got := saved.Samples[0].Buckets[0]; got.Input != 40 || got.Output != 12 || got.Cache != 5 || got.Requests != 1 || got.USD != 0 {
 		test.Fatalf("unpriced usage %+v", got)
+	}
+	wantBucketAt := now.Unix() - (now.Unix() % bucketSeconds)
+	if len(snapshot.Windows[0].Buckets) != 1 {
+		test.Fatalf("expected 1 unpriced usage bucket, got %+v", snapshot.Windows[0].Buckets)
+	}
+	if got := snapshot.Windows[0].Buckets[0]; got.At != wantBucketAt || got.InputTokens != 40 || got.OutputTokens != 12 || got.CacheTokens != 5 ||
+		got.Input != 0 || got.Output != 0 || got.Cache != 0 || got.total() != 0 {
+		test.Fatalf("unpriced window bucket %+v", got)
+	}
+	if !snapshotValid(snapshot) {
+		test.Fatalf("unpriced snapshot failed validation: %+v", snapshot)
 	}
 	ambiguous := pool
 	ambiguous.Pool = "Claude & GPT"

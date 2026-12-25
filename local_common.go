@@ -12,7 +12,17 @@ import (
 )
 
 type paths struct {
-	home, roaming, local, data, cache, config string
+	home, roaming, local, data, defaultData, cache, config string
+}
+
+func (dirs paths) trustedDataDir() string {
+	if dirs.defaultData != "" {
+		return dirs.defaultData
+	}
+	if dirs.local != "" {
+		return filepath.Join(dirs.local, "agy-family-usage")
+	}
+	return ""
 }
 
 func readFile(path string, limit int64) ([]byte, error) {

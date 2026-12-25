@@ -71,7 +71,7 @@ func (bins personalBins) add(row call, model string, from int64, usd float64) {
 	bucket.At, bucket.Model = key.at, key.model
 	bucket.Input += row.Input
 	bucket.Output += row.Output
-	bucket.Cache += row.Read
+	bucket.Cache += max(int64(0), row.Read+row.Write)
 	bucket.Requests++
 	bucket.USD += usd
 	bins[key] = bucket
