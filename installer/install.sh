@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-INSTALLER_VERSION="0.4.20"
-DEFAULT_VERSION="0.4.20"
+INSTALLER_VERSION="0.4.21"
+DEFAULT_VERSION="0.4.21"
 GITHUB_RELEASE_BASE="https://github.com/RprPayador/agy-family-usage/releases/download"
 
 # Official 32-byte Ed25519 public key (hex) matching build.ps1 UpdatePublicKey.
@@ -91,6 +91,8 @@ lookup_pinned_release() {
   local ver="$1"
   local plat="$2"
   case "${ver}:${plat}" in
+    0.4.21:darwin-arm64) echo "3c29ad18e78c5e1cb2aff4513c338628ece83e036ee083649202691e79b00feb 4736152" ;;
+    0.4.21:darwin-amd64) echo "d6cc7716a60a3f511a52f332b5c913dbb5776fb47f8e71cc175fa199db467cf1 4992755" ;;
     0.4.20:darwin-arm64) echo "c55f15488bd8eeac39ef6046307de2879d4dcb0052f66c87046e907462fb89c0 4638998" ;;
     0.4.20:darwin-amd64) echo "f5892348b4f1a739e993bf7e43a1460d69395d1016da8c758fe38ff92b25c81c 4884145" ;;
     0.4.19:darwin-arm64) echo "7f8726b08a86c8340a2fde4f1bf4be30444e951ebeeaae202d060b6c6c997857 4627386" ;;
@@ -170,7 +172,7 @@ if [[ "$SOURCE" != "auto" && "$SOURCE" != "github" && "$SOURCE" != "mirror" ]]; 
   exit 2
 fi
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "[参数错误] 无效的版本号格式: $VERSION（应为如 0.4.20）" >&2
+  echo "[参数错误] 无效的版本号格式: $VERSION（应为如 0.4.21）" >&2
   exit 2
 fi
 MIRROR="$(printf '%s' "$MIRROR" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"

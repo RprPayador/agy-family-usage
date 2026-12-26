@@ -209,19 +209,19 @@ func strictServerSnapshotCheck(t *testing.T, raw []byte, grant permit, now time.
 }
 
 type fallbackFamilyServer struct {
-	mu              sync.Mutex
-	secret          string
-	upload          string
-	permit          permit
-	serverPools     []memberPool
-	acceptQuotaSub  bool
-	policyStates    []string
-	rawUploads      [][]byte
-	uploads         []snapshot
-	cycleRead       map[string]int64
-	cycleUsed       map[string]float64
-	cycleConflict   map[string]bool
-	cycleRecovered  map[string]bool
+	mu             sync.Mutex
+	secret         string
+	upload         string
+	permit         permit
+	serverPools    []memberPool
+	acceptQuotaSub bool
+	policyStates   []string
+	rawUploads     [][]byte
+	uploads        []snapshot
+	cycleRead      map[string]int64
+	cycleUsed      map[string]float64
+	cycleConflict  map[string]bool
+	cycleRecovered map[string]bool
 }
 
 func newFallbackFamilyServer(now time.Time) *fallbackFamilyServer {
@@ -365,7 +365,7 @@ func TestServerFallbackUnblocksUsageUploadWhenLocalQuotaFails(t *testing.T) {
 			name:      "local no_exe with newly-joined permit (p.Read < permit.From)",
 			localFail: func(context.Context, paths) ([]byte, error) { return nil, quotaNoExe },
 			poolRead:  now.Add(-2 * time.Hour).UnixMilli(), // older than permit.From (now - 1h)
-			wantRead:  -1,                                   // expects clamp to permit.From
+			wantRead:  -1,                                  // expects clamp to permit.From
 		},
 		{
 			name:      "local timeout with minor positive server clock skew",
@@ -511,13 +511,17 @@ func TestQuotaDiagnosticCodesWhenBothLocalAndServerFail(t *testing.T) {
 			wantState: "quota:exec_err",
 		},
 		{
-			name:      "parse_err_non_json",
-			source:    func(context.Context, paths) ([]byte, error) { return []byte("fatal: proxy connect refused at C:\\Users\\secret"), nil },
+			name: "parse_err_non_json",
+			source: func(context.Context, paths) ([]byte, error) {
+				return []byte("fatal: proxy connect refused at C:\\Users\\secret"), nil
+			},
 			wantState: "quota:parse_err",
 		},
 		{
-			name:      "parse_err_status_error",
-			source:    func(context.Context, paths) ([]byte, error) { return []byte(`{"status":"ERROR","command":{"name":"usage"}}`), nil },
+			name: "parse_err_status_error",
+			source: func(context.Context, paths) ([]byte, error) {
+				return []byte(`{"status":"ERROR","command":{"name":"usage"}}`), nil
+			},
 			wantState: "quota:parse_err",
 		},
 		{

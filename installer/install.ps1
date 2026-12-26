@@ -2,7 +2,7 @@
 param(
     [string]$Invite = $env:AGY_USAGE_INVITE,
     [string]$Source = $(if ($env:AGY_USAGE_SOURCE) { $env:AGY_USAGE_SOURCE } else { 'auto' }),
-    [string]$Version = $(if ($env:AGY_USAGE_VERSION) { $env:AGY_USAGE_VERSION } else { '0.4.20' }),
+    [string]$Version = $(if ($env:AGY_USAGE_VERSION) { $env:AGY_USAGE_VERSION } else { '0.4.21' }),
     [string]$Mirror = $(if ($env:AGY_USAGE_MIRROR_URL) { $env:AGY_USAGE_MIRROR_URL } else { '' }),
     [string]$Dir = $env:AGY_USAGE_DIR,
     [string]$Scope = 'cli,desktop',
@@ -18,7 +18,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$InstallerVersion = '0.4.20'
+$InstallerVersion = '0.4.21'
 $GitHubReleaseBase = 'https://github.com/RprPayador/agy-family-usage/releases/download'
 # Official 32-byte Ed25519 public key (hex) matching build.ps1 UpdatePublicKey.
 $OfficialPublicKey = '3878f705a8b1f3c95e4b1436de7f3092c5d61b46d2a039bf8011835ef786da2e'
@@ -33,6 +33,10 @@ $MaxZipEntries = 64
 $MaxZipEntryBytes = 50L * 1024L * 1024L
 $MaxZipTotalBytes = 100L * 1024L * 1024L
 $KnownReleases = @{
+    '0.4.21' = @{
+        Sha256 = 'bd0b054aff667bdce4bb8da4b6ed0ee80b4905230a3cabb8cf5047268765eb3e'
+        Size   = 5023982L
+    }
     '0.4.20' = @{
         Sha256 = '4372e67783ac1c83df6519c6b88669f35211101a0c09f17fb780b179c7eb7abe'
         Size   = 4933239L
@@ -150,7 +154,7 @@ agy-usage Windows 一键安装脚本 v$InstallerVersion
   -Invite / --invite "<邀请串>"   安装后自动调用 agy-usage.exe join 加入家庭组
   -Source / --source <auto|github|mirror>
                                   下载源策略，默认 auto（默认 GitHub Release；若配置了 -Mirror 则优先镜像并自动回退 GitHub）
-  -Version / --version <版本号>   插件版本，默认 0.4.20
+  -Version / --version <版本号>   插件版本，默认 0.4.21
   -Mirror / --mirror <URL>        可选自定义镜像基地址（必须为 https://，或设置环境变量 AGY_USAGE_MIRROR_URL）
   -Dir / --dir <目标目录>         解压目录，默认 %LOCALAPPDATA%\agy-usage-plugin\agy-usage
   -Scope / --scope <范围>         上报范围，默认 cli,desktop
@@ -213,7 +217,7 @@ if ($Source -notin @('auto', 'github', 'mirror')) {
     exit 2
 }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') {
-    Write-Error "[参数错误] 无效的版本号格式: $Version（应为如 0.4.20）"
+    Write-Error "[参数错误] 无效的版本号格式: $Version（应为如 0.4.21）"
     exit 2
 }
 $Mirror = if ($Mirror) { $Mirror.Trim().TrimEnd('/') } else { '' }

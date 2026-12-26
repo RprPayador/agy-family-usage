@@ -37,12 +37,12 @@ const (
 	hdrChallengeExpires = "X-Magpie-Challenge-Expires"
 	hdrChallengeSalt    = "X-Magpie-Challenge-Salt"
 
-	attestProtocolVersion       = "v1"
-	integrityChallengeExpired   = "challenge-expired"
-	integrityChallengeRequired  = "challenge-required"
-	defaultChallengeTTL         = 5 * time.Minute
-	maxChallengeTTL             = 5 * time.Minute
-	maxCachedChallengeSessions  = 64
+	attestProtocolVersion      = "v1"
+	integrityChallengeExpired  = "challenge-expired"
+	integrityChallengeRequired = "challenge-required"
+	defaultChallengeTTL        = 5 * time.Minute
+	maxChallengeTTL            = 5 * time.Minute
+	maxCachedChallengeSessions = 64
 )
 
 type integrityReport struct {
@@ -437,4 +437,3 @@ func (rep integrityReport) attestHeaders(method, path string, body []byte, uploa
 	out[hdrAttestSig] = sigHex
 	return out
 }
-

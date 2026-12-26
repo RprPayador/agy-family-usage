@@ -604,7 +604,7 @@ describe('Build Consistency & Official Release Smoke Test', () => {
     assert.match(mismatchRes.stderr, /Public key mismatch/);
   });
 
-  test('official v0.4.20 release passes --dry-run Ed25519 verification in cli.mjs and install.sh', () => {
+  test('official v0.4.21 release passes --dry-run Ed25519 verification in cli.mjs and install.sh', () => {
     const cliRes = runCmd('node', [CLI_PATH, '--dry-run', '--platform', 'darwin-arm64']);
     assert.equal(cliRes.status, 0, `cli.mjs official dry-run failed: ${cliRes.stderr}`);
     assert.match(cliRes.stdout, /Ed25519 验签: 通过/);

@@ -763,5 +763,3 @@ func TestStepsSkipsCopyingLockedSHMSidecar(t *testing.T) {
 		t.Fatalf("unexpected calls recovered with unreadable -shm: %+v", got)
 	}
 }
-
-
