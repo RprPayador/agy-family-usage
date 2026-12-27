@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -710,5 +712,380 @@ func TestMultiAccountMidSyncAccountSwitchGuard(t *testing.T) {
 	}
 	if len(famA.uploads) != 0 {
 		t.Fatalf("expected 0 uploads after mid-sync account switch, got %d", len(famA.uploads))
+	}
+}
+
+func TestMultiAccountFailClosedOnCorruptedStoreRead(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice@example.invalid"
+	const acctB = "bob@example.invalid"
+	slotA := loginSlotKey(acctA)
+	slotB := loginSlotKey(acctB)
+
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-corrupt")
+	srvA := httptest.NewServer(famA)
+	t.Cleanup(srvA.Close)
+	famB := newFakeFamilyForAccount(now, acctB, "FamilyB", "fam-b-corrupt")
+	srvB := httptest.NewServer(famB)
+	t.Cleanup(srvB.Close)
+
+	var currentLogin atomic.Value
+	currentLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return currentLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	prevUsage := usageSource
+	usageSource = func(_ context.Context, _ paths) []byte {
+		return quotaDocumentFor(now, acctA, 0.75)
+	}
+	t.Cleanup(func() { usageSource = prevUsage })
+
+	if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	currentLogin.Store(acctB)
+	if _, err := dirs.join(srvB.URL+"#"+famB.secret+famB.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	currentLogin.Store(acctA)
+
+	store, _, err := dirs.loadMemberships()
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberA := store.Slots[slotA].Member
+	memberB := store.Slots[slotB].Member
+
+	// Pre-seed A and B slots in all 5 shared multi-slot files.
+	if err := dirs.saveSlotState(slotA, stateData{LastState: "sent", Interval: 300}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.saveSlotState(slotB, stateData{LastState: "sent", Interval: 600}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.saveBookForSlot(slotA, &bookFile{Binding: digest(memberA.Upload), Pools: map[string][]bookWindow{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.saveBookForSlot(slotB, &bookFile{Binding: digest(memberB.Upload), Pools: map[string][]bookWindow{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.savePersonalSlot(personalFile, slotA, personalCache{At: now.UnixMilli(), Binding: memberA.localBinding(acctA)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.savePersonalSlot(personalFile, slotB, personalCache{At: now.UnixMilli(), Binding: memberB.localBinding(acctB)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.savePersonalSlot(personalViewFile, slotA, personalCache{Schema: personalViewSchema, At: now.UnixMilli(), Binding: memberA.localBinding(acctA)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.savePersonalSlot(personalViewFile, slotB, personalCache{Schema: personalViewSchema, At: now.UnixMilli(), Binding: memberB.localBinding(acctB)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.saveQuotaStore(quotaStore{
+		Schema: multiSlotVersion,
+		Slots: map[string]quotaCache{
+			slotA: {At: now.UnixMilli(), Raw: string(quotaDocumentFor(now, acctA, 0.80)), Binding: memberA.localBinding(acctA)},
+			slotB: {At: now.UnixMilli(), Raw: string(quotaDocumentFor(now, acctB, 0.50)), Binding: memberB.localBinding(acctB)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject non-os.ErrNotExist read errors (corrupted/unsealable bytes) into all 5 files.
+	corrupted := []byte("CORRUPTED-UNSEALABLE-PAYLOAD-DO-NOT-OVERWRITE")
+	for _, name := range []string{stateFile, historyFile, personalFile, personalViewFile, quotaCacheFile} {
+		if err := os.WriteFile(filepath.Join(dirs.data, name), corrupted, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	assertUnchanged := func(name string) {
+		t.Helper()
+		got, err := os.ReadFile(filepath.Join(dirs.data, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		if !bytes.Equal(got, corrupted) {
+			t.Fatalf("%s was overwritten on non-ErrNotExist read error", name)
+		}
+	}
+
+	if err := dirs.saveSlotState(slotA, stateData{LastState: "sent", Interval: 120}, false); err == nil {
+		t.Fatalf("expected saveSlotState to fail-closed on corrupted %s", stateFile)
+	}
+	assertUnchanged(stateFile)
+
+	if err := dirs.saveBookForSlot(slotA, &bookFile{Binding: digest(memberA.Upload), Pools: map[string][]bookWindow{}}); err == nil {
+		t.Fatalf("expected saveBookForSlot to fail-closed on corrupted %s", historyFile)
+	}
+	assertUnchanged(historyFile)
+
+	if err := dirs.savePersonalSlot(personalFile, slotA, personalCache{At: now.UnixMilli(), Binding: memberA.localBinding(acctA)}); err == nil {
+		t.Fatalf("expected savePersonalSlot(%s) to fail-closed on corrupted file", personalFile)
+	}
+	assertUnchanged(personalFile)
+
+	if err := dirs.savePersonalSlot(personalViewFile, slotA, personalCache{Schema: personalViewSchema, At: now.UnixMilli(), Binding: memberA.localBinding(acctA)}); err == nil {
+		t.Fatalf("expected savePersonalSlot(%s) to fail-closed on corrupted file", personalViewFile)
+	}
+	assertUnchanged(personalViewFile)
+
+	gotQuota, err := dirs.quotaWithTimeoutErr(context.Background(), memberA, acctA, 2*time.Second)
+	if err != nil || gotQuota.Raw == "" {
+		t.Fatalf("expected quotaWithTimeoutErr to return fresh quota while skipping write, got err=%v quota=%+v", err, gotQuota)
+	}
+	assertUnchanged(quotaCacheFile)
+}
+
+func TestMultiAccountLegacyV1FilesNotDeletedByForeignJoinOrStopSlot(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice@example.invalid"
+	const acctB = "bob@example.invalid"
+
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-v1guard")
+	srvA := httptest.NewServer(famA)
+	t.Cleanup(srvA.Close)
+	famB := newFakeFamilyForAccount(now, acctB, "FamilyB", "fam-b-v1guard")
+	srvB := httptest.NewServer(famB)
+	t.Cleanup(srvB.Close)
+
+	var currentLogin atomic.Value
+	currentLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return currentLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	store, _, err := dirs.loadMemberships()
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberA := store.Slots[loginSlotKey(acctA)].Member
+	bindingA := memberA.localBinding(acctA)
+
+	// Seed legacy v1 quota.json, personal.dat, and personal-view.dat belonging to Account A.
+	legacyQuota := quotaCache{At: now.UnixMilli(), Raw: string(quotaDocumentFor(now, acctA, 0.65)), Binding: bindingA}
+	if err := dirs.save(quotaCacheFile, legacyQuota); err != nil {
+		t.Fatal(err)
+	}
+	legacyPersonal := personalCache{At: now.UnixMilli(), Binding: bindingA}
+	if err := dirs.save(personalFile, legacyPersonal); err != nil {
+		t.Fatal(err)
+	}
+	legacyView := personalCache{Schema: personalViewSchema, At: now.UnixMilli(), Binding: bindingA}
+	if err := dirs.save(personalViewFile, legacyView); err != nil {
+		t.Fatal(err)
+	}
+
+	assertLegacyAIntact := func(step string) {
+		t.Helper()
+		_, lq, _, err := dirs.loadQuotaStore()
+		if err != nil || lq == nil || lq.Binding != bindingA {
+			t.Fatalf("%s: expected A's legacy v1 quota.json intact, got lq=%+v err=%v", step, lq, err)
+		}
+		_, lp, err := dirs.loadPersonalStore(personalFile)
+		if err != nil || lp == nil || lp.Binding != bindingA {
+			t.Fatalf("%s: expected A's legacy v1 personal.dat intact, got lp=%+v err=%v", step, lp, err)
+		}
+		_, lv, err := dirs.loadPersonalStore(personalViewFile)
+		if err != nil || lv == nil || lv.Binding != bindingA {
+			t.Fatalf("%s: expected A's legacy v1 personal-view.dat intact, got lv=%+v err=%v", step, lv, err)
+		}
+	}
+
+	// (a) New account B joins: A's legacy v1 files must NOT be wildcard-deleted.
+	currentLogin.Store(acctB)
+	if _, err := dirs.join(srvB.URL+"#"+famB.secret+famB.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	assertLegacyAIntact("after foreign account B join")
+
+	// (b) While logged in as A (so stopSlot for B has localBinding == ""), stop B by slot hash.
+	currentLogin.Store(acctA)
+	st := dirs.stopTargetWithConsent(true, loginSlotKey(acctB), false)
+	if st.State != "off" {
+		t.Fatalf("expected stopTargetWithConsent for B to succeed, got %+v", st)
+	}
+	assertLegacyAIntact("after stopping slot B while logged in as A")
+
+	// Also verify stopping B while logged out (login == "") leaves A's legacy v1 files intact.
+	currentLogin.Store(acctB)
+	if _, err := dirs.join(srvB.URL+"#"+famB.secret+famB.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	currentLogin.Store("")
+	st = dirs.stopTargetWithConsent(true, loginSlotKey(acctB), false)
+	if st.State != "off" {
+		t.Fatalf("expected stopTargetWithConsent for B while logged out to succeed, got %+v", st)
+	}
+	assertLegacyAIntact("after stopping slot B while logged out")
+}
+
+func TestMultiAccountPersistSessionSaltConcurrentWithJoinAndStop(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice@example.invalid"
+	const acctB = "bob@example.invalid"
+
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-salt-race")
+	srvA := httptest.NewServer(famA)
+	t.Cleanup(srvA.Close)
+	famB := newFakeFamilyForAccount(now, acctB, "FamilyB", "fam-b-salt-race")
+	srvB := httptest.NewServer(famB)
+	t.Cleanup(srvB.Close)
+
+	var currentLogin atomic.Value
+	currentLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return currentLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	prevLayout := sessionSaltLayout
+	sessionSaltLayout = func() (paths, error) { return dirs, nil }
+	t.Cleanup(func() { sessionSaltLayout = prevLayout })
+
+	if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	store, _, err := dirs.loadMemberships()
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberA := store.Slots[loginSlotKey(acctA)].Member
+
+	// Part 1: persistSessionSalt(A) concurrent with joinHistory(B) must never drop slot B.
+	for iter := 0; iter < 5; iter++ {
+		currentLogin.Store(acctB)
+		var wg sync.WaitGroup
+		stopSalt := make(chan struct{})
+		wg.Add(1)
+		go func(round int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stopSalt:
+					return
+				default:
+					memberA.persistSessionSalt(fmt.Sprintf("salt-join-%d-%d", round, i))
+				}
+			}
+		}(iter)
+
+		if _, err := dirs.join(srvB.URL+"#"+famB.secret+famB.permit.Code, scope{CLI: true}); err != nil {
+			close(stopSalt)
+			wg.Wait()
+			t.Fatalf("iter %d: join B failed: %v", iter, err)
+		}
+		close(stopSalt)
+		wg.Wait()
+
+		gotStore, _, err := dirs.loadMemberships()
+		if err != nil {
+			t.Fatalf("iter %d: loadMemberships failed: %v", iter, err)
+		}
+		if _, ok := gotStore.Slots[loginSlotKey(acctA)]; !ok {
+			t.Fatalf("iter %d: slot A missing after concurrent persistSessionSalt + join B", iter)
+		}
+		if _, ok := gotStore.Slots[loginSlotKey(acctB)]; !ok {
+			t.Fatalf("iter %d: slot B lost after concurrent persistSessionSalt + join B", iter)
+		}
+
+		// Part 2: persistSessionSalt(A) concurrent with stopSlot(A) must never resurrect slot A.
+		var wgStop sync.WaitGroup
+		stopSalt2 := make(chan struct{})
+		wgStop.Add(1)
+		go func(round int) {
+			defer wgStop.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stopSalt2:
+					return
+				default:
+					memberA.persistSessionSalt(fmt.Sprintf("salt-stop-%d-%d", round, i))
+				}
+			}
+		}(iter)
+
+		st := dirs.stopTargetWithConsent(true, loginSlotKey(acctA), false)
+		close(stopSalt2)
+		wgStop.Wait()
+		if st.State != "off" {
+			t.Fatalf("iter %d: stopSlot A failed: %+v", iter, st)
+		}
+
+		afterStop, _, err := dirs.loadMemberships()
+		if err != nil {
+			t.Fatalf("iter %d: loadMemberships after stop A failed: %v", iter, err)
+		}
+		if _, ok := afterStop.Slots[loginSlotKey(acctA)]; ok {
+			t.Fatalf("iter %d: deleted slot A was resurrected by concurrent persistSessionSalt", iter)
+		}
+		if _, ok := afterStop.Slots[loginSlotKey(acctB)]; !ok {
+			t.Fatalf("iter %d: slot B missing after stop A", iter)
+		}
+
+		// Re-join A for the next iteration.
+		currentLogin.Store(acctA)
+		if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true}); err != nil {
+			t.Fatalf("iter %d: re-join A failed: %v", iter, err)
+		}
+		reStore, _, err := dirs.loadMemberships()
+		if err != nil {
+			t.Fatal(err)
+		}
+		memberA = reStore.Slots[loginSlotKey(acctA)].Member
+	}
+}
+
+func TestMultiAccountDecodeProtectedFailClosedOnMismatch(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice@example.invalid"
+	const acctB = "bob@example.invalid"
+
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-decode")
+	srvA := httptest.NewServer(famA)
+	t.Cleanup(srvA.Close)
+
+	var currentLogin atomic.Value
+	currentLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return currentLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.saveSlotState(loginSlotKey(acctA), stateData{LastState: "sent", Interval: 300}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Logged in as B: single-slot v2 files belonging to A must fail closed.
+	currentLogin.Store(acctB)
+	var m membership
+	if err := dirs.load(authorizationFile, &m); !errors.Is(err, invalidStorage) {
+		t.Fatalf("expected membership decode mismatch to fail closed, got err=%v member=%+v", err, m)
+	}
+	var st stateData
+	if err := dirs.load(stateFile, &st); !errors.Is(err, invalidStorage) {
+		t.Fatalf("expected state decode mismatch to fail closed, got err=%v state=%+v", err, st)
+	}
+
+	// Logged out (empty login): single-slot fallback still works for legacy/unit callers.
+	currentLogin.Store("")
+	if err := dirs.load(authorizationFile, &m); err != nil || m.Upload == "" {
+		t.Fatalf("expected empty-login single-slot fallback to succeed, got err=%v member=%+v", err, m)
+	}
+	if err := dirs.load(stateFile, &st); err != nil || st.LastState != "sent" {
+		t.Fatalf("expected empty-login single-slot state fallback to succeed, got err=%v state=%+v", err, st)
 	}
 }

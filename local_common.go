@@ -24,12 +24,13 @@ const (
 	desktopLockTimeout = 3 * time.Second
 	lockPollInterval   = 5 * time.Millisecond
 
-	// Global lock order: sync.lock -> desktop-evidence.lock -> verified-calls.lock -> quota.lock -> personal-view.lock.
+	// Global lock order: sync.lock -> desktop-evidence.lock -> verified-calls.lock -> quota.lock -> personal-view.lock -> membership.lock -> .storage-key.lock.
 	syncLockFile            = "sync.lock"
 	desktopEvidenceLockFile = "desktop-evidence.lock"
 	verifiedCallsLockFile   = "verified-calls.lock"
 	quotaLockFile           = "quota.lock"
 	personalViewLockFile    = "personal-view.lock"
+	membershipLockFile      = "membership.lock"
 	watchLockFile           = "watch.lock"
 	storageKeyLockFile      = ".storage-key.lock"
 	storageSealFile         = "storage-sealed.dat"

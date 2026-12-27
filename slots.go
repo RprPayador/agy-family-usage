@@ -246,7 +246,10 @@ func (dirs paths) loadSlotState(slotKey string, allowLegacy bool) (stateData, bo
 
 func (dirs paths) saveSlotState(slotKey string, saved stateData, consumeLegacy bool) error {
 	store, _, err := dirs.loadStateStore()
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 		store = stateStore{Schema: multiSlotVersion, Slots: map[string]stateData{}}
 	}
 	if store.Slots == nil {
@@ -393,7 +396,7 @@ func (dirs paths) deleteSlotQuota(slotKey, localBinding string) {
 		changed = true
 	}
 	if legacy != nil {
-		if localBinding == "" || legacy.Binding == localBinding {
+		if localBinding != "" && legacy.Binding == localBinding {
 			_ = removeFileWithRetry(filepath.Join(dirs.data, quotaCacheFile))
 		}
 		return
@@ -435,7 +438,7 @@ func (dirs paths) loadPersonalSlot(file, slotKey, expectedBinding string) (perso
 	if cached, ok := store.Slots[slotKey]; ok {
 		return cached, false, nil
 	}
-	if legacy != nil && (expectedBinding == "" || legacy.Binding == expectedBinding) {
+	if legacy != nil && expectedBinding != "" && legacy.Binding == expectedBinding {
 		return *legacy, true, nil
 	}
 	return personalCache{}, false, os.ErrNotExist
@@ -443,7 +446,10 @@ func (dirs paths) loadPersonalSlot(file, slotKey, expectedBinding string) (perso
 
 func (dirs paths) savePersonalSlot(file, slotKey string, cache personalCache) error {
 	store, legacy, err := dirs.loadPersonalStore(file)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 		store = personalStore{Schema: multiSlotVersion, Slots: map[string]personalCache{}}
 	}
 	if store.Slots == nil {
@@ -482,7 +488,7 @@ func (dirs paths) deletePersonalSlot(file, slotKey, localBinding string) error {
 		}
 	}
 	if legacy != nil {
-		if localBinding == "" || legacy.Binding == localBinding {
+		if localBinding != "" && legacy.Binding == localBinding {
 			return removeFileWithRetry(filepath.Join(dirs.data, file))
 		}
 		return nil
@@ -519,9 +525,12 @@ func (dirs paths) decodeProtected(name string, plain []byte, value any) bool {
 		if !ok || len(store.Slots) == 0 {
 			return false
 		}
-		if _, slot, found := store.slotForLogin(dirs.login()); found {
-			*dst = slot.Member
-			return true
+		if login := dirs.login(); login != "" {
+			if _, slot, found := store.slotForLogin(login); found {
+				*dst = slot.Member
+				return true
+			}
+			return false
 		}
 		if len(store.Slots) == 1 {
 			for _, slot := range store.Slots {
@@ -543,6 +552,11 @@ func (dirs paths) decodeProtected(name string, plain []byte, value any) bool {
 				*dst = st
 				return true
 			}
+			if len(ss.Slots) == 0 && ss.Legacy != nil {
+				*dst = *ss.Legacy
+				return true
+			}
+			return false
 		}
 		if len(ss.Slots) == 1 {
 			for _, st := range ss.Slots {
@@ -550,7 +564,7 @@ func (dirs paths) decodeProtected(name string, plain []byte, value any) bool {
 				return true
 			}
 		}
-		if ss.Legacy != nil {
+		if len(ss.Slots) == 0 && ss.Legacy != nil {
 			*dst = *ss.Legacy
 			return true
 		}
@@ -568,6 +582,7 @@ func (dirs paths) decodeProtected(name string, plain []byte, value any) bool {
 				*dst = pc
 				return true
 			}
+			return false
 		}
 		if len(ps.Slots) == 1 {
 			for _, pc := range ps.Slots {
@@ -589,6 +604,7 @@ func (dirs paths) decodeProtected(name string, plain []byte, value any) bool {
 				*dst = qc
 				return true
 			}
+			return false
 		}
 		if len(qs.Slots) == 1 {
 			for _, qc := range qs.Slots {
@@ -610,6 +626,7 @@ func (dirs paths) decodeProtected(name string, plain []byte, value any) bool {
 				*dst = *bf
 				return true
 			}
+			return false
 		}
 		if len(hs.Slots) == 1 {
 			for _, bf := range hs.Slots {

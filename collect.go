@@ -744,7 +744,10 @@ func (dirs paths) saveBookForSlot(slotKey string, book *bookFile) error {
 		slotKey = book.Binding
 	}
 	store, legacy, _, err := dirs.loadHistoryStore()
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 		store = historyStore{Schema: multiSlotVersion, Slots: map[string]*bookFile{}}
 	}
 	if store.Slots == nil {

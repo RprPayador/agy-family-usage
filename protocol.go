@@ -817,6 +817,13 @@ func (member membership) persistSessionSalt(newSalt string) {
 	if err != nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), stateLockTimeout)
+	defer cancel()
+	unlock, err := dirs.lockExclusive(ctx, membershipLockFile, stateLockTimeout)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	store, _, err := dirs.loadMemberships()
 	if err != nil || len(store.Slots) == 0 {
 		return

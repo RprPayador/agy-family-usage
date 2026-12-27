@@ -159,8 +159,16 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 	if ensureDataDir(dirs.data) != nil {
 		return reportStatus{State: "storage"}, invalidStorage
 	}
+	unlockMembership, err := dirs.lockExclusive(ctx, membershipLockFile, stateLockTimeout)
+	if err != nil {
+		if errors.Is(err, errLockTimeout) || errors.Is(err, context.DeadlineExceeded) {
+			return reportStatus{State: "busy"}, err
+		}
+		return reportStatus{State: "storage"}, err
+	}
 	store, _, loadErr := dirs.loadMemberships()
 	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+		unlockMembership()
 		return reportStatus{State: "storage"}, invalidStorage
 	}
 	if store.Slots == nil {
@@ -184,7 +192,13 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 		VerifiedBinding: verifiedCallsBinding(login),
 		Member:          member,
 	}
-	if dirs.saveMemberships(store) != nil || dirs.writeStorageSeal() != nil {
+	saveErr := dirs.saveMemberships(store)
+	var sealErr error
+	if saveErr == nil {
+		sealErr = dirs.writeStorageSeal()
+	}
+	unlockMembership()
+	if saveErr != nil || sealErr != nil {
 		return reportStatus{State: "storage"}, invalidStorage
 	}
 	// A fresh invitation starts a clean schedule for this account slot only;
@@ -219,7 +233,7 @@ func (dirs paths) stopAll(reason string) reportStatus {
 	// Caller already holds sync.lock; acquire remaining locks in global order
 	// and release in reverse order without removing lock files themselves.
 	// Never degrade to lockless deletion if any required lock cannot be acquired.
-	for _, lockName := range []string{desktopEvidenceLockFile, verifiedCallsLockFile, quotaLockFile, personalViewLockFile} {
+	for _, lockName := range []string{desktopEvidenceLockFile, verifiedCallsLockFile, quotaLockFile, personalViewLockFile, membershipLockFile} {
 		unlock, err := dirs.lockExclusive(ctx, lockName, stateLockTimeout)
 		if err != nil {
 			if errors.Is(err, errLockTimeout) || errors.Is(err, context.DeadlineExceeded) {
@@ -257,7 +271,7 @@ func (dirs paths) stopAll(reason string) reportStatus {
 func (dirs paths) stopSlot(slotKey, login, reason string) reportStatus {
 	ctx, cancel := context.WithTimeout(context.Background(), stateLockTimeout)
 	defer cancel()
-	for _, lockName := range []string{desktopEvidenceLockFile, verifiedCallsLockFile, quotaLockFile, personalViewLockFile} {
+	for _, lockName := range []string{desktopEvidenceLockFile, verifiedCallsLockFile, quotaLockFile, personalViewLockFile, membershipLockFile} {
 		unlock, err := dirs.lockExclusive(ctx, lockName, stateLockTimeout)
 		if err != nil {
 			if errors.Is(err, errLockTimeout) || errors.Is(err, context.DeadlineExceeded) {
@@ -268,11 +282,24 @@ func (dirs paths) stopSlot(slotKey, login, reason string) reportStatus {
 		defer unlock()
 	}
 	store, _, err := dirs.loadMemberships()
-	if errors.Is(err, os.ErrNotExist) || len(store.Slots) == 0 {
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(store.Slots) == 0) {
+		var firstErr error
+		authRemoved := false
 		for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile, storageSealFile} {
-			_ = removeFileWithRetry(filepath.Join(dirs.data, name))
+			rmErr := removeFileWithRetry(filepath.Join(dirs.data, name))
+			if name == authorizationFile && rmErr == nil {
+				authRemoved = true
+			}
+			if rmErr != nil && firstErr == nil {
+				firstErr = rmErr
+			}
 		}
-		dirs.clearStorageKey()
+		if authRemoved {
+			dirs.clearStorageKey()
+		}
+		if firstErr != nil {
+			return reportStatus{State: invalidStorage.Error()}
+		}
 		return reportStatus{State: reason}
 	}
 	if err != nil {
@@ -438,31 +465,61 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	member := slot.Member
 	canonicalKey := loginSlotKey(login)
 	wasLegacy := slot.Legacy
-	if wasLegacy || migratedMembership || slotKey != canonicalKey || slot.AnchorBinding == "" || slot.VerifiedBinding == "" {
-		if slotKey != canonicalKey {
-			delete(store.Slots, slotKey)
-		}
-		slot.Binding = canonicalKey
-		slot.Legacy = false
-		slot.AnchorBinding = anchorBinding(login)
-		slot.VerifiedBinding = verifiedCallsBinding(login)
-		store.Slots[canonicalKey] = slot
-		if dirs.saveMemberships(store) != nil {
-			st.State = "storage"
-			return st
-		}
-		slotKey = canonicalKey
-	}
+	needsMembershipMigration := wasLegacy || migratedMembership || slotKey != canonicalKey || slot.AnchorBinding == "" || slot.VerifiedBinding == ""
 	st.Server, st.Until, st.Scope = member.Server, member.Permit.Until, member.Scope
 	st.HistoryFrom = member.Permit.HistoryFrom
 	allowLegacyState := wasLegacy || len(store.Slots) == 1
-	saved, migratedState, err := dirs.loadSlotState(slotKey, allowLegacyState)
+	saved, migratedState, err := dirs.loadSlotState(canonicalKey, allowLegacyState)
 	if err != nil {
 		st.State = "storage"
 		return st
 	}
 	if migratedState {
-		_ = dirs.saveSlotState(slotKey, saved, allowLegacyState)
+		if err := dirs.saveSlotState(canonicalKey, saved, allowLegacyState); err != nil {
+			st.State = "storage"
+			return st
+		}
+	}
+	if needsMembershipMigration {
+		lockCtx, lockCancel := context.WithTimeout(context.Background(), stateLockTimeout)
+		unlockMembership, lockErr := dirs.lockExclusive(lockCtx, membershipLockFile, stateLockTimeout)
+		lockCancel()
+		if lockErr != nil {
+			if errors.Is(lockErr, errLockTimeout) || errors.Is(lockErr, context.DeadlineExceeded) {
+				st.State = "busy"
+			} else {
+				st.State = "storage"
+			}
+			return st
+		}
+		freshStore, _, freshErr := dirs.loadMemberships()
+		if freshErr != nil {
+			unlockMembership()
+			st.State = "storage"
+			return st
+		}
+		freshKey, freshSlot, freshFound := freshStore.slotForLogin(login)
+		if !freshFound {
+			unlockMembership()
+			st.State = identityMissing.Error()
+			return st
+		}
+		if freshKey != canonicalKey {
+			delete(freshStore.Slots, freshKey)
+		}
+		freshSlot.Binding = canonicalKey
+		freshSlot.Legacy = false
+		freshSlot.AnchorBinding = anchorBinding(login)
+		freshSlot.VerifiedBinding = verifiedCallsBinding(login)
+		freshStore.Slots[canonicalKey] = freshSlot
+		saveErr := dirs.saveMemberships(freshStore)
+		unlockMembership()
+		if saveErr != nil {
+			st.State = "storage"
+			return st
+		}
+		member = freshSlot.Member
+		slotKey = canonicalKey
 	}
 	st.Sent, st.Next, st.Retry, st.Pending = saved.Sent, saved.Next, saved.Retry, saved.Pending != nil
 	if saved.Interval < 60 || saved.Interval > 3600 {
@@ -939,7 +996,10 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 			return quotaCache{}, guardErr
 		}
 		store, legacy, _, loadErr := dirs.loadQuotaStore()
-		if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+		if loadErr != nil {
+			if !errors.Is(loadErr, os.ErrNotExist) {
+				return cached, nil
+			}
 			store = quotaStore{Schema: multiSlotVersion, Slots: map[string]quotaCache{}}
 		}
 		if store.Slots == nil {
