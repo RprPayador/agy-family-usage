@@ -147,8 +147,10 @@ func (dirs paths) personal(member membership, login string, report *familyReport
 	if self == nil {
 		return visible
 	}
-	var saved personalCache
-	if dirs.load(personalFile, &saved) != nil || saved.Binding != member.localBinding(login) ||
+	slotKey := loginSlotKey(login)
+	expectedBinding := member.localBinding(login)
+	saved, _, err := dirs.loadPersonalSlot(personalFile, slotKey, expectedBinding)
+	if err != nil || saved.Binding != expectedBinding ||
 		saved.At < member.Permit.From || saved.At > now {
 		return visible
 	}
@@ -248,10 +250,11 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 		return visible
 	}
 	// Only run when in view-only mode (scope == {}) or when personal.dat is absent
-	// (never bypass a corrupted personal.dat or failed write in upload mode).
+	// for this slot (never bypass a corrupted personal.dat or failed write in upload mode).
+	slotKey := loginSlotKey(login)
+	binding := member.localBinding(login)
 	if member.Scope != (scope{}) {
-		var probe personalCache
-		if err := dirs.load(personalFile, &probe); !errors.Is(err, os.ErrNotExist) {
+		if _, _, err := dirs.loadPersonalSlot(personalFile, slotKey, binding); !errors.Is(err, os.ErrNotExist) {
 			return visible
 		}
 	}
@@ -287,10 +290,10 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	if len(active) == 0 {
 		return visible
 	}
-	binding := member.localBinding(login)
 	var cached personalCache
 	if unlock, lockErr := dirs.lockShared(ctx, personalViewLockFile, stateLockTimeout); lockErr == nil {
-		loadErr := dirs.load(personalViewFile, &cached)
+		var loadErr error
+		cached, _, loadErr = dirs.loadPersonalSlot(personalViewFile, slotKey, binding)
 		unlock()
 		if loadErr == nil && cached.Binding == binding && cached.Schema == personalViewSchema &&
 			cached.At >= member.Permit.From && now-cached.At >= 0 && now-cached.At <= personalViewTTL {
@@ -378,7 +381,7 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	if len(visible) > 0 {
 		if unlock, lockErr := dirs.lockExclusive(ctx, personalViewLockFile, stateLockTimeout); lockErr == nil {
 			if dirs.guard(member, login, time.Now()) == nil {
-				_ = dirs.save(personalViewFile, resultCache)
+				_ = dirs.savePersonalSlot(personalViewFile, slotKey, resultCache)
 			}
 			unlock()
 		}

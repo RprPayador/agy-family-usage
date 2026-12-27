@@ -54,22 +54,16 @@ func (dirs paths) currentStatus() reportStatus {
 	return status
 }
 
-func (dirs paths) loadStatus() (membership, reportStatus) {
-	st := reportStatus{}
-	var member membership
-	if err := dirs.load(authorizationFile, &member); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			st.State = "storage"
-		} else {
-			st.State = "off"
-		}
-		return membership{}, st
+func (dirs paths) slotStatus(slotKey string, slot membershipSlot) reportStatus {
+	member := slot.Member
+	st := reportStatus{
+		Server:      member.Server,
+		Until:       member.Permit.Until,
+		Scope:       member.Scope,
+		HistoryFrom: member.Permit.HistoryFrom,
+		Version:     version,
 	}
-	st.Server, st.Until, st.Scope = member.Server, member.Permit.Until, member.Scope
-	st.HistoryFrom = member.Permit.HistoryFrom
-	st.Version = version
-	var saved stateData
-	if dirs.load(stateFile, &saved) == nil {
+	if saved, _, err := dirs.loadSlotState(slotKey, slot.Legacy); err == nil {
 		st.Sent, st.Next, st.Retry, st.Pending = saved.Sent, saved.Next, saved.Retry, saved.Pending != nil
 		st.Interval, st.Update = saved.Interval, saved.Update
 		st.State = saved.LastState
@@ -89,7 +83,32 @@ func (dirs paths) loadStatus() (membership, reportStatus) {
 	if member.Scope == (scope{}) {
 		st.State = readOnly.Error()
 	}
-	return member, st
+	return st
+}
+
+func (dirs paths) loadStatus() (membership, reportStatus) {
+	st := reportStatus{}
+	store, _, err := dirs.loadMemberships()
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			st.State = "storage"
+		} else {
+			st.State = "off"
+		}
+		return membership{}, st
+	}
+	if len(store.Slots) == 0 {
+		st.State = "off"
+		return membership{}, st
+	}
+	login := dirs.login()
+	slotKey, slot, ok := store.slotForLogin(login)
+	if !ok {
+		st.State = "identity"
+		st.Version = version
+		return membership{}, st
+	}
+	return slot.Member, dirs.slotStatus(slotKey, slot)
 }
 
 func (dirs paths) join(inviteText string, selected scope) (reportStatus, error) {
@@ -136,19 +155,54 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 		return reportStatus{State: "storage"}, err
 	}
 	defer unlockView()
-	if ensureDataDir(dirs.data) != nil || dirs.save(authorizationFile, member) != nil {
+	if ensureDataDir(dirs.data) != nil {
 		return reportStatus{State: "storage"}, invalidStorage
 	}
-	// A fresh invitation starts a clean schedule; anchors and verified-calls are
-	// kept only when they already belong to the same signed-in account.
-	_ = os.Remove(filepath.Join(dirs.data, stateFile))
-	_ = os.Remove(filepath.Join(dirs.data, personalFile))
-	dirs.pruneForeignVerifiedCallsUnlocked(login)
-	_ = os.Remove(filepath.Join(dirs.data, personalViewFile))
+	store, _, loadErr := dirs.loadMemberships()
+	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+		return reportStatus{State: "storage"}, invalidStorage
+	}
+	if store.Slots == nil {
+		store.Slots = map[string]membershipSlot{}
+	}
+	slotKey := loginSlotKey(login)
+	replacedLegacy := false
+	var prevMember membership
+	if oldKey, oldSlot, hadOld := store.slotForLogin(login); hadOld {
+		prevMember = oldSlot.Member
+		if oldSlot.Legacy {
+			replacedLegacy = true
+		}
+		if oldKey != slotKey {
+			delete(store.Slots, oldKey)
+		}
+	}
+	store.Slots[slotKey] = membershipSlot{
+		Binding:         slotKey,
+		AnchorBinding:   anchorBinding(login),
+		VerifiedBinding: verifiedCallsBinding(login),
+		Member:          member,
+	}
+	if dirs.saveMemberships(store) != nil {
+		return reportStatus{State: "storage"}, invalidStorage
+	}
+	// A fresh invitation starts a clean schedule for this account slot only;
+	// other accounts' slots, anchors, and verified-calls partitions are preserved.
+	dirs.deleteSlotState(slotKey, replacedLegacy)
+	oldLocalBinding := ""
+	if prevMember != (membership{}) {
+		oldLocalBinding = prevMember.localBinding(login)
+	}
+	dirs.deletePersonalSlot(personalFile, slotKey, oldLocalBinding)
+	dirs.deletePersonalSlot(personalViewFile, slotKey, oldLocalBinding)
 	return dirs.currentStatus(), nil
 }
 
 func (dirs paths) stop(reason string) reportStatus {
+	return dirs.stopAll(reason)
+}
+
+func (dirs paths) stopAll(reason string) reportStatus {
 	ctx, cancel := context.WithTimeout(context.Background(), stateLockTimeout)
 	defer cancel()
 	// Caller already holds sync.lock; acquire remaining locks in global order
@@ -172,7 +226,91 @@ func (dirs paths) stop(reason string) reportStatus {
 	return reportStatus{State: reason}
 }
 
+// stopSlot removes a single account slot and its isolated state/ledger
+// partitions while leaving all other bound accounts untouched. Only when the
+// last remaining slot is removed are all state files and the storage key
+// cleared. Caller must already hold sync.lock.
+func (dirs paths) stopSlot(slotKey, login, reason string) reportStatus {
+	ctx, cancel := context.WithTimeout(context.Background(), stateLockTimeout)
+	defer cancel()
+	for _, lockName := range []string{desktopEvidenceLockFile, verifiedCallsLockFile, quotaLockFile, personalViewLockFile} {
+		unlock, err := dirs.lockExclusive(ctx, lockName, stateLockTimeout)
+		if err != nil {
+			if errors.Is(err, errLockTimeout) || errors.Is(err, context.DeadlineExceeded) {
+				return reportStatus{State: "busy"}
+			}
+			return reportStatus{State: invalidStorage.Error()}
+		}
+		defer unlock()
+	}
+	store, _, err := dirs.loadMemberships()
+	if errors.Is(err, os.ErrNotExist) || len(store.Slots) == 0 {
+		for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile} {
+			_ = os.Remove(filepath.Join(dirs.data, name))
+		}
+		dirs.clearStorageKey()
+		return reportStatus{State: reason}
+	}
+	if err != nil {
+		return reportStatus{State: invalidStorage.Error()}
+	}
+	slot, found := store.Slots[slotKey]
+	if !found && login != "" {
+		if k, s, ok := store.slotForLogin(login); ok {
+			slotKey, slot, found = k, s, true
+		}
+	}
+	if !found {
+		return reportStatus{State: "identity"}
+	}
+	delete(store.Slots, slotKey)
+	if len(store.Slots) == 0 {
+		for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile} {
+			_ = os.Remove(filepath.Join(dirs.data, name))
+		}
+		dirs.clearStorageKey()
+		return reportStatus{State: reason}
+	}
+	// Persist updated membership.dat first so any concurrent writer for the
+	// removed slot fails dirs.guard().
+	if dirs.saveMemberships(store) != nil {
+		return reportStatus{State: invalidStorage.Error()}
+	}
+	anchorKey := slot.AnchorBinding
+	verifiedKey := slot.VerifiedBinding
+	localBinding := ""
+	if n := normalize(login); n != "" {
+		if anchorKey == "" {
+			anchorKey = anchorBinding(n)
+		}
+		if verifiedKey == "" {
+			verifiedKey = verifiedCallsBinding(n)
+		}
+		localBinding = slot.Member.localBinding(n)
+	}
+	uploadDigest := ""
+	if slot.Member.Upload != "" {
+		uploadDigest = digest(slot.Member.Upload)
+	}
+	dirs.deleteSlotState(slotKey, slot.Legacy)
+	dirs.deleteBookForSlot(slotKey, uploadDigest)
+	dirs.deleteSlotQuota(slotKey, localBinding)
+	dirs.deletePersonalSlot(personalFile, slotKey, localBinding)
+	dirs.deletePersonalSlot(personalViewFile, slotKey, localBinding)
+	dirs.deleteAnchorAccountUnlocked(anchorKey)
+	dirs.deleteVerifiedCallsAccountUnlocked(verifiedKey)
+	return reportStatus{State: reason}
+}
+
 func (dirs paths) stopWithConsent(consent bool) reportStatus {
+	return dirs.stopTargetWithConsent(consent, "", false)
+}
+
+func (dirs paths) stopAllWithConsent(consent bool) reportStatus {
+	return dirs.stopTargetWithConsent(consent, "", true)
+}
+
+func (dirs paths) stopTargetWithConsent(consent bool, target string, all bool) reportStatus {
 	if !consent {
 		return reportStatus{State: "invite"}
 	}
@@ -183,12 +321,45 @@ func (dirs paths) stopWithConsent(consent bool) reportStatus {
 		return reportStatus{State: "busy"}
 	}
 	defer unlock()
-	return dirs.stop("off")
+	if all {
+		return dirs.stopAll("off")
+	}
+	store, _, loadErr := dirs.loadMemberships()
+	if errors.Is(loadErr, os.ErrNotExist) || len(store.Slots) == 0 {
+		return dirs.stopAll("off")
+	}
+	if loadErr != nil {
+		return dirs.stopAll("off")
+	}
+	trimmed := strings.TrimSpace(target)
+	if trimmed != "" {
+		slotKey, slot, ok := store.slotForTarget(trimmed)
+		if !ok {
+			return reportStatus{State: "identity"}
+		}
+		login := ""
+		if !isHex(strings.ToLower(trimmed), 64) {
+			login = normalize(trimmed)
+		} else if cur := dirs.login(); cur != "" && slot.matchesLogin(cur) {
+			login = cur
+		}
+		return dirs.stopSlot(slotKey, login, "off")
+	}
+	login := dirs.login()
+	slotKey, _, ok := store.slotForLogin(login)
+	if !ok {
+		return reportStatus{State: "identity"}
+	}
+	return dirs.stopSlot(slotKey, login, "off")
 }
 
 func (dirs paths) guard(member membership, login string, now time.Time) error {
-	var current membership
-	if dirs.load(authorizationFile, &current) != nil || current != member {
+	store, _, err := dirs.loadMemberships()
+	if err != nil {
+		return invalidStorage
+	}
+	_, slot, ok := store.slotForLogin(login)
+	if !ok || slot.Member != member {
 		return invalidStorage
 	}
 	if now.UnixMilli() >= member.Permit.Until {
@@ -209,19 +380,52 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	}
 	defer unlock()
 	now := time.Now()
-	var member membership
-	if err := dirs.load(authorizationFile, &member); err != nil {
+	store, migratedMembership, err := dirs.loadMemberships()
+	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			st.State = "storage"
 		}
 		return st
 	}
+	if len(store.Slots) == 0 {
+		return st
+	}
+	login := dirs.login()
+	slotKey, slot, hasSlot := store.slotForLogin(login)
+	if !hasSlot {
+		// Silent fail-closed: unbound account does not send /v1/policy, /v1/check,
+		// or /v1/usage probes and does not mutate any bound account's state files.
+		st.State = identityMissing.Error()
+		return st
+	}
+	member := slot.Member
+	canonicalKey := loginSlotKey(login)
+	wasLegacy := slot.Legacy
+	if wasLegacy || migratedMembership || slotKey != canonicalKey || slot.AnchorBinding == "" || slot.VerifiedBinding == "" {
+		if slotKey != canonicalKey {
+			delete(store.Slots, slotKey)
+		}
+		slot.Binding = canonicalKey
+		slot.Legacy = false
+		slot.AnchorBinding = anchorBinding(login)
+		slot.VerifiedBinding = verifiedCallsBinding(login)
+		store.Slots[canonicalKey] = slot
+		if dirs.saveMemberships(store) != nil {
+			st.State = "storage"
+			return st
+		}
+		slotKey = canonicalKey
+	}
 	st.Server, st.Until, st.Scope = member.Server, member.Permit.Until, member.Scope
 	st.HistoryFrom = member.Permit.HistoryFrom
-	var saved stateData
-	if err := dirs.load(stateFile, &saved); err != nil && !errors.Is(err, os.ErrNotExist) {
+	allowLegacyState := wasLegacy || len(store.Slots) == 1
+	saved, migratedState, err := dirs.loadSlotState(slotKey, allowLegacyState)
+	if err != nil {
 		st.State = "storage"
 		return st
+	}
+	if migratedState {
+		_ = dirs.saveSlotState(slotKey, saved, allowLegacyState)
 	}
 	st.Sent, st.Next, st.Retry, st.Pending = saved.Sent, saved.Next, saved.Retry, saved.Pending != nil
 	if saved.Interval < 60 || saved.Interval > 3600 {
@@ -229,14 +433,13 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	}
 	st.Interval, st.Update, st.Skipped, st.Audit = saved.Interval, saved.Update, saved.Skipped, saved.Audit
 	if now.UnixMilli() >= member.Permit.Until {
-		return dirs.stop("expired")
+		return dirs.stopSlot(slotKey, login, "expired")
 	}
-	login := dirs.login()
 	if login == "" || !member.Permit.matches(login, now.UnixMilli()) {
-		return dirs.fail(&saved, st, identityMissing, now)
+		return dirs.failSlot(slotKey, login, &saved, st, identityMissing, now)
 	}
 	if member.Scope.CLI && !member.Scope.Desktop && dirs.cliLogin() == "" {
-		return dirs.fail(&saved, st, identityMissing, now)
+		return dirs.failSlot(slotKey, login, &saved, st, identityMissing, now)
 	}
 	audit := runEnvAudit()
 	saved.Audit = audit.diagnosticSummary()
@@ -251,7 +454,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		}
 		st.Skipped = skips
 		saved.Skipped = skips
-		return dirs.fail(&saved, st, proxyEnvBlocked, now)
+		return dirs.failSlot(slotKey, login, &saved, st, proxyEnvBlocked, now)
 	}
 	if !force && saved.Version == version && saved.Next > now.UnixMilli() {
 		st.State = saved.LastState
@@ -264,7 +467,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	if err := dirs.guard(member, login, now); err != nil {
-		return dirs.fail(&saved, st, err, now)
+		return dirs.failSlot(slotKey, login, &saved, st, err, now)
 	}
 	state := saved.LastState
 	if saved.Update == "failed" {
@@ -283,7 +486,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		}
 		st.Update = saved.Update
 		if !plan.UploadAllowed {
-			return dirs.fail(&saved, st, readOnly, now)
+			return dirs.failSlot(slotKey, login, &saved, st, readOnly, now)
 		}
 	}
 	if member.Scope == (scope{}) {
@@ -291,9 +494,9 @@ func (dirs paths) syncRun(force bool) reportStatus {
 			_, policyErr = member.report(ctx)
 		}
 		if policyErr != nil {
-			return dirs.fail(&saved, st, policyErr, now)
+			return dirs.failSlot(slotKey, login, &saved, st, policyErr, now)
 		}
-		return dirs.fail(&saved, st, readOnly, now)
+		return dirs.failSlot(slotKey, login, &saved, st, readOnly, now)
 	}
 	verify := func() error {
 		if runEnvAudit().Blocked {
@@ -311,20 +514,20 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		return dirs.guard(member, login, time.Now())
 	}
 	if err := verify(); err != nil {
-		return dirs.fail(&saved, st, err, now)
+		return dirs.failSlot(slotKey, login, &saved, st, err, now)
 	}
 	if saved.Pending != nil && saved.Pending.Basis == basis && saved.Pending.At >= member.Permit.From && now.UnixMilli()-saved.Pending.At < (24*time.Hour).Milliseconds() {
 		if err := member.post(ctx, "/v1/usage", member.Upload, saved.Pending, nil); err != nil {
 			if !errors.Is(err, rejected) {
-				return dirs.fail(&saved, st, err, now)
+				return dirs.failSlot(slotKey, login, &saved, st, err, now)
 			}
 			saved.Pending = nil
 		} else {
-			book := dirs.loadBook(member)
+			book := dirs.loadBookForSlot(member, slotKey)
 			book.update(*saved.Pending)
-			bookErr := dirs.saveBook(book)
+			bookErr := dirs.saveBookForSlot(slotKey, book)
 			saved.Pending = nil
-			out := dirs.sent(&saved, st, time.Now())
+			out := dirs.sentSlot(slotKey, &saved, st, time.Now())
 			if bookErr != nil && out.State == "sent" {
 				out.State = invalidStorage.Error()
 			}
@@ -334,7 +537,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	saved.Pending = nil
 	quota, quotaErr := dirs.quotaWithErr(ctx, member, login)
 	if quotaErr != nil && !isQuotaDiagnostic(quotaErr) {
-		return dirs.fail(&saved, st, quotaErr, time.Now())
+		return dirs.failSlot(slotKey, login, &saved, st, quotaErr, time.Now())
 	}
 	now = time.Now()
 	var pools []reading
@@ -354,16 +557,16 @@ func (dirs paths) syncRun(force bool) reportStatus {
 			now = time.Now()
 			pools = serverFallbackPools(serverReport, member.Permit, now.UnixMilli())
 		} else if errors.Is(repErr, denied) || errors.Is(repErr, integrityRejected) {
-			return dirs.fail(&saved, st, repErr, time.Now())
+			return dirs.failSlot(slotKey, login, &saved, st, repErr, time.Now())
 		}
 	}
 	if len(pools) == 0 {
 		if quotaErr == nil {
 			quotaErr = noQuota
 		}
-		return dirs.fail(&saved, st, quotaErr, now)
+		return dirs.failSlot(slotKey, login, &saved, st, quotaErr, now)
 	}
-	book := dirs.loadBook(member)
+	book := dirs.loadBookForSlot(member, slotKey)
 	usageFrom := time.UnixMilli(member.Permit.usageFrom())
 	liveCalls, skips, rejectedIDs := dirs.evidenceWithConflicts(ctx, member.Scope, login, dirs.loadAnchorsContext(ctx), usageFrom, now)
 	calls := liveCalls
@@ -380,12 +583,12 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	}
 	if err != nil {
 		if errors.Is(err, noEvidence) && ctx.Err() == nil && dirs.guard(member, login, time.Now()) == nil {
-			_ = dirs.save(personalFile, personal)
+			_ = dirs.savePersonalSlot(personalFile, slotKey, personal)
 		}
-		return dirs.fail(&saved, st, err, now)
+		return dirs.failSlot(slotKey, login, &saved, st, err, now)
 	}
 	if err := verify(); err != nil {
-		return dirs.fail(&saved, st, err, now)
+		return dirs.failSlot(slotKey, login, &saved, st, err, now)
 	}
 	if ctx.Err() == nil {
 		_ = dirs.persistDesktopProofsContext(ctx, login, liveCalls, now)
@@ -394,29 +597,29 @@ func (dirs paths) syncRun(force bool) reportStatus {
 				st.State = "busy"
 				return st
 			}
-			return dirs.fail(&saved, st, mergeErr, now)
+			return dirs.failSlot(slotKey, login, &saved, st, mergeErr, now)
 		}
 	}
 	err = member.post(ctx, "/v1/usage", member.Upload, &report, nil)
 	if err == nil || errors.Is(err, offline) {
-		_ = dirs.save(personalFile, personal)
+		_ = dirs.savePersonalSlot(personalFile, slotKey, personal)
 	}
 	if err != nil {
 		if errors.Is(err, offline) {
 			saved.Pending = &report
 		}
-		return dirs.fail(&saved, st, err, now)
+		return dirs.failSlot(slotKey, login, &saved, st, err, now)
 	}
 	book.update(report)
-	bookErr := dirs.saveBook(book)
-	out := dirs.sent(&saved, st, time.Now())
+	bookErr := dirs.saveBookForSlot(slotKey, book)
+	out := dirs.sentSlot(slotKey, &saved, st, time.Now())
 	if bookErr != nil && out.State == "sent" {
 		out.State = invalidStorage.Error()
 	}
 	return out
 }
 
-func (dirs paths) sent(saved *stateData, st reportStatus, now time.Time) reportStatus {
+func (dirs paths) sentSlot(slotKey string, saved *stateData, st reportStatus, now time.Time) reportStatus {
 	if saved.Interval < 60 || saved.Interval > 3600 {
 		saved.Interval = 300
 	}
@@ -426,13 +629,29 @@ func (dirs paths) sent(saved *stateData, st reportStatus, now time.Time) reportS
 	saved.Retry = 0
 	saved.Pending = nil
 	st.State, st.Sent, st.Next, st.Retry, st.Pending, st.Audit = "sent", saved.Sent, saved.Next, 0, false, saved.Audit
-	if dirs.save(stateFile, saved) != nil {
+	if dirs.saveSlotState(slotKey, *saved, false) != nil {
 		st.State = invalidStorage.Error()
 	}
 	return st
 }
 
 func (dirs paths) fail(saved *stateData, st reportStatus, err error, now time.Time) reportStatus {
+	login := dirs.login()
+	slotKey := loginSlotKey(login)
+	if slotKey == "" {
+		if store, _, loadErr := dirs.loadMemberships(); loadErr == nil && len(store.Slots) == 1 {
+			for k := range store.Slots {
+				slotKey = k
+			}
+		}
+	}
+	if slotKey == "" {
+		slotKey = digest("default-slot")
+	}
+	return dirs.failSlot(slotKey, login, saved, st, err, now)
+}
+
+func (dirs paths) failSlot(slotKey, login string, saved *stateData, st reportStatus, err error, now time.Time) reportStatus {
 	st.Pending = saved.Pending != nil
 	switch {
 	case errors.Is(err, offline):
@@ -442,7 +661,7 @@ func (dirs paths) fail(saved *stateData, st reportStatus, err error, now time.Ti
 		saved.Next = now.Add(retry).UnixMilli()
 		st.State = "offline"
 	case errors.Is(err, denied):
-		return dirs.stop("denied")
+		return dirs.stopSlot(slotKey, login, "denied")
 	case errors.Is(err, readOnly):
 		saved.Pending, saved.Retry = nil, 0
 		if saved.Interval < 60 || saved.Interval > 3600 {
@@ -467,7 +686,7 @@ func (dirs paths) fail(saved *stateData, st reportStatus, err error, now time.Ti
 	}
 	saved.LastState = st.State
 	st.Next, st.Retry, st.Sent, st.Interval, st.Update, st.Audit = saved.Next, saved.Retry, saved.Sent, saved.Interval, saved.Update, saved.Audit
-	if dirs.save(stateFile, saved) != nil {
+	if dirs.saveSlotState(slotKey, *saved, false) != nil {
 		if !errors.Is(err, offline) {
 			st.State = invalidStorage.Error()
 		}
@@ -475,14 +694,21 @@ func (dirs paths) fail(saved *stateData, st reportStatus, err error, now time.Ti
 	return st
 }
 
-// due reports whether a sync is scheduled now.
+// due reports whether a sync is scheduled now for the currently signed-in account.
 func (dirs paths) due(now time.Time) bool {
-	var member membership
-	if dirs.load(authorizationFile, &member) != nil {
+	store, _, err := dirs.loadMemberships()
+	if err != nil || len(store.Slots) == 0 {
 		return false
 	}
-	var saved stateData
-	_ = dirs.load(stateFile, &saved)
+	login := dirs.login()
+	slotKey, slot, ok := store.slotForLogin(login)
+	if !ok {
+		return false
+	}
+	saved, _, err := dirs.loadSlotState(slotKey, slot.Legacy)
+	if err != nil {
+		return false
+	}
 	return saved.Version != version || saved.Next <= now.UnixMilli()
 }
 
@@ -565,21 +791,41 @@ func (dirs paths) readCachedQuota(member membership, login string, maxAge time.D
 }
 
 func (dirs paths) readCachedQuotaContext(ctx context.Context, member membership, login string, maxAge time.Duration, lockTimeout time.Duration) (quotaCache, bool) {
+	slotKey := loginSlotKey(login)
 	binding := member.localBinding(login)
-	var cached quotaCache
+	var store quotaStore
+	var legacy *quotaCache
 	var migrated bool
 	var err error
 	if unlock, lockErr := dirs.lockShared(ctx, quotaLockFile, lockTimeout); lockErr == nil {
-		migrated, err = dirs.loadMigrating(quotaCacheFile, &cached)
+		store, legacy, migrated, err = dirs.loadQuotaStore()
 		unlock()
 	} else {
 		return quotaCache{}, false
 	}
-	if err == nil && cached.Binding == binding && cached.Raw != "" {
+	if err != nil {
+		return quotaCache{}, false
+	}
+	var cached quotaCache
+	found := false
+	if slotKey != "" {
+		if c, ok := store.Slots[slotKey]; ok {
+			cached, found = c, true
+		}
+	}
+	if !found && legacy != nil && legacy.Binding == binding {
+		cached, found, migrated = *legacy, true, true
+	}
+	if found && cached.Binding == binding && cached.Raw != "" {
 		if age := time.Now().UnixMilli() - cached.At; cached.At >= member.Permit.From && age >= 0 && age <= maxAge.Milliseconds() {
-			if migrated {
+			if migrated && slotKey != "" {
 				if unlock, lockErr := dirs.lockExclusive(ctx, quotaLockFile, lockTimeout); lockErr == nil {
-					_ = dirs.save(quotaCacheFile, cached)
+					s, _, _, _ := dirs.loadQuotaStore()
+					if s.Slots == nil {
+						s.Slots = map[string]quotaCache{}
+					}
+					s.Slots[slotKey] = cached
+					_ = dirs.saveQuotaStore(s)
 					unlock()
 				}
 			}
@@ -594,6 +840,7 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 		return cached, nil
 	}
 	// Never hold quota.lock while invoking external agy.exe subprocess.
+	slotKey := loginSlotKey(login)
 	binding := member.localBinding(login)
 	run, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -610,7 +857,23 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 		if guardErr := dirs.guard(member, login, time.Now()); guardErr != nil {
 			return quotaCache{}, guardErr
 		}
-		_ = dirs.save(quotaCacheFile, cached)
+		store, legacy, _, loadErr := dirs.loadQuotaStore()
+		if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+			store = quotaStore{Schema: multiSlotVersion, Slots: map[string]quotaCache{}}
+		}
+		if store.Slots == nil {
+			store.Slots = map[string]quotaCache{}
+		}
+		if legacy != nil && legacy.Binding != "" && legacy.Binding != binding {
+			legacyKey := digest("legacy-quota\x00" + legacy.Binding)
+			if _, exists := store.Slots[legacyKey]; !exists {
+				store.Slots[legacyKey] = *legacy
+			}
+		}
+		if slotKey != "" {
+			store.Slots[slotKey] = cached
+		}
+		_ = dirs.saveQuotaStore(store)
 		return cached, nil
 	}
 	if guardErr := dirs.guard(member, login, time.Now()); guardErr != nil {

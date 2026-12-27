@@ -33,7 +33,7 @@ func usage() {
   agy-usage sync [--force]
   agy-usage status
   agy-usage report
-  agy-usage stop --consent
+  agy-usage stop --consent [--all | --slot <slot-hash>]
   agy-usage version`)
 }
 
@@ -176,17 +176,20 @@ func (dirs paths) handleHookPayload(raw []byte, now time.Time) {
 			}
 		}
 		if desktopRoot != "" {
-			var member membership
 			login := dirs.login()
-			if dirs.load(authorizationFile, &member) == nil &&
-				(member.Scope.Desktop || member.Scope == (scope{})) &&
-				member.Permit.matches(login, now.UnixMilli()) {
-				// View-only members (scope == {}) still record strictly local desktop
-				// anchors so personal breakdown covers Antigravity Desktop calls;
-				// view-only mode never uploads to /v1/usage.
-				if member.Scope == (scope{}) || dirs.currentStatus().State != readOnly.Error() {
-					guard := func() error { return dirs.guard(member, login, now) }
-					_ = dirs.recordDesktopAtGuarded(context.Background(), desktopRoot, guard, login, payload.ConversationID, *payload.Invocation, *payload.Steps, payload.Event, now)
+			if store, _, err := dirs.loadMemberships(); err == nil {
+				if slotKey, slot, ok := store.slotForLogin(login); ok {
+					member := slot.Member
+					if (member.Scope.Desktop || member.Scope == (scope{})) &&
+						member.Permit.matches(login, now.UnixMilli()) {
+						// View-only members (scope == {}) still record strictly local desktop
+						// anchors so personal breakdown covers Antigravity Desktop calls;
+						// view-only mode never uploads to /v1/usage.
+						if member.Scope == (scope{}) || dirs.slotStatus(slotKey, slot).State != readOnly.Error() {
+							guard := func() error { return dirs.guard(member, login, now) }
+							_ = dirs.recordDesktopAtGuarded(context.Background(), desktopRoot, guard, login, payload.ConversationID, *payload.Invocation, *payload.Steps, payload.Event, now)
+						}
+					}
 				}
 			}
 		}
@@ -235,7 +238,16 @@ func main() {
 	case "watch":
 		dirs.watch()
 	case "stop":
-		printStatus(dirs.stopWithConsent(hasFlag(args[1:], "--consent")))
+		set := flag.NewFlagSet("stop", flag.ContinueOnError)
+		set.SetOutput(io.Discard)
+		consent := set.Bool("consent", false, "")
+		all := set.Bool("all", false, "")
+		slotTarget := set.String("slot", "", "")
+		if err := set.Parse(args[1:]); err != nil {
+			printStatus(reportStatus{State: "invite"})
+			os.Exit(2)
+		}
+		printStatus(dirs.stopTargetWithConsent(*consent, *slotTarget, *all))
 	case "version", "--version":
 		fmt.Println(version)
 	default:

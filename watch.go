@@ -32,8 +32,7 @@ func (dirs paths) enabled() bool {
 }
 
 func (dirs paths) startWatch() {
-	var member membership
-	if dirs.load(authorizationFile, &member) != nil || !dirs.enabled() {
+	if !dirs.hasAnyMembership() || !dirs.enabled() {
 		return
 	}
 	handle, err := dirs.lockNamed("watch.lock")

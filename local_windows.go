@@ -159,7 +159,7 @@ func (dirs paths) load(name string, value any) error {
 		return invalidStorage
 	}
 	plain, err := storageSealer(sealed, false)
-	if err != nil || !strict(plain, value) {
+	if err != nil || !dirs.decodeProtected(name, plain, value) {
 		return invalidStorage
 	}
 	return nil
@@ -180,7 +180,7 @@ func (dirs paths) loadMigrating(name string, value any) (migrated bool, err erro
 		return false, invalidStorage
 	}
 	if plain, unsealErr := storageSealer(sealed, false); unsealErr == nil {
-		if !strict(plain, value) {
+		if !dirs.decodeProtected(name, plain, value) {
 			return false, invalidStorage
 		}
 		return false, nil

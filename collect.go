@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"maps"
 	"math"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -541,23 +543,83 @@ func validBookFile(book *bookFile) bool {
 }
 
 func (dirs paths) loadBook(member membership) *bookFile {
+	slotKey := digest(member.Upload)
+	if login := dirs.login(); login != "" && member.Permit.matchesIdentity(login) {
+		slotKey = loginSlotKey(login)
+	}
+	return dirs.loadBookForSlot(member, slotKey)
+}
+
+func (dirs paths) loadBookForSlot(member membership, slotKey string) *bookFile {
 	binding := digest(member.Upload)
-	book := &bookFile{}
-	migrated, err := dirs.loadMigrating(historyFile, book)
-	if err != nil || book.Binding != binding || !validBookFile(book) {
+	if slotKey == "" {
+		slotKey = binding
+	}
+	store, legacy, migrated, err := dirs.loadHistoryStore()
+	if err != nil {
 		return &bookFile{Binding: binding, Pools: map[string][]bookWindow{}}
 	}
-	if migrated {
-		_ = dirs.save(historyFile, book)
+	if book, ok := store.Slots[slotKey]; ok && book != nil && book.Binding == binding && validBookFile(book) {
+		if migrated {
+			_ = dirs.saveHistoryStore(store)
+		}
+		return book
 	}
-	return book
+	if slotKey != binding {
+		if book, ok := store.Slots[binding]; ok && book != nil && book.Binding == binding && validBookFile(book) {
+			store.Slots[slotKey] = book
+			delete(store.Slots, binding)
+			_ = dirs.saveHistoryStore(store)
+			return book
+		}
+	}
+	if legacy != nil && legacy.Binding == binding && validBookFile(legacy) {
+		store.Slots[slotKey] = legacy
+		_ = dirs.saveHistoryStore(store)
+		return legacy
+	}
+	return &bookFile{Binding: binding, Pools: map[string][]bookWindow{}}
 }
 
 func (dirs paths) saveBook(book *bookFile) error {
+	if book == nil {
+		return invalidStorage
+	}
+	slotKey := book.Binding
+	if login := dirs.login(); login != "" {
+		if store, _, err := dirs.loadMemberships(); err == nil {
+			if _, slot, ok := store.slotForLogin(login); ok && digest(slot.Member.Upload) == book.Binding {
+				slotKey = loginSlotKey(login)
+			}
+		}
+	}
+	return dirs.saveBookForSlot(slotKey, book)
+}
+
+func (dirs paths) saveBookForSlot(slotKey string, book *bookFile) error {
 	if book == nil || !validBookFile(book) {
 		return invalidStorage
 	}
-	return dirs.save(historyFile, book)
+	if slotKey == "" {
+		slotKey = book.Binding
+	}
+	store, legacy, _, err := dirs.loadHistoryStore()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		store = historyStore{Schema: multiSlotVersion, Slots: map[string]*bookFile{}}
+	}
+	if store.Slots == nil {
+		store.Slots = map[string]*bookFile{}
+	}
+	if legacy != nil && legacy.Binding != "" && legacy.Binding != book.Binding && validBookFile(legacy) {
+		if _, exists := store.Slots[legacy.Binding]; !exists {
+			store.Slots[legacy.Binding] = legacy
+		}
+	}
+	store.Slots[slotKey] = book
+	if slotKey != book.Binding {
+		delete(store.Slots, book.Binding)
+	}
+	return dirs.saveHistoryStore(store)
 }
 
 func (book *bookFile) update(report snapshot) {

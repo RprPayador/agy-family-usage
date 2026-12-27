@@ -239,7 +239,8 @@ func TestVerifiedCallsAccountIsolationStopAndJoinHistory(t *testing.T) {
 		t.Fatalf("expected 1 call for account A, got %d", len(mergedA))
 	}
 
-	// Switching login to account B must NEVER leak account A's calls and must reset the ledger.
+	// Switching login to account B must NEVER leak account A's calls, while
+	// preserving account A's partition in the multi-account ledger.
 	const otherAccount = "b@example.invalid"
 	stubIdentity(t, otherAccount)
 	readOnlyB := dirs.mergeVerifiedCallsReadOnly(otherAccount, nil, nil, now.Add(-time.Hour), now)
@@ -251,11 +252,15 @@ func TestVerifiedCallsAccountIsolationStopAndJoinHistory(t *testing.T) {
 		t.Fatalf("account switch leaked account A calls to account B: %+v", mergedB)
 	}
 	book, loaded := dirs.loadVerifiedCalls()
-	if !loaded || book.Login != verifiedCallsBinding(otherAccount) || len(book.Calls) != 0 {
-		t.Fatalf("ledger was not cleanly reset for account B: loaded=%v book=%+v", loaded, book)
+	if !loaded || len(book.Calls) != 0 {
+		t.Fatalf("expected empty calls for account B without leaking A: loaded=%v book=%+v", loaded, book)
+	}
+	if len(book.Accounts[verifiedCallsBinding(account)]) != 1 {
+		t.Fatalf("switching to account B dropped account A's verified calls partition: %+v", book.Accounts)
 	}
 
-	// Re-populate for account A and test joinHistory preservation vs foreign pruning.
+	// Re-populate for account A and test joinHistory preservation of both
+	// same-account and foreign-account partitions.
 	stubIdentity(t, account)
 	dirs.mergeAndPersistVerifiedCalls(account, callA, nil, now.Add(-time.Hour), now)
 
@@ -270,7 +275,8 @@ func TestVerifiedCallsAccountIsolationStopAndJoinHistory(t *testing.T) {
 		t.Fatalf("joinHistory dropped same-account verified-calls.json: ok=%v book=%+v", ok, book)
 	}
 
-	// Joining when verified-calls.json belongs to a foreign account must prune it.
+	// Joining when verified-calls.json belongs to a foreign account must preserve
+	// the foreign account's partition without leaking it to account A.
 	foreignBook := verifiedCallBook{
 		Login: verifiedCallsBinding(otherAccount),
 		Calls: callA,
@@ -281,8 +287,8 @@ func TestVerifiedCallsAccountIsolationStopAndJoinHistory(t *testing.T) {
 	if _, err := dirs.join(inviteA, scope{CLI: true}); err != nil {
 		t.Fatalf("join A with foreign ledger failed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dirs.data, verifiedCallsFile)); !os.IsNotExist(err) {
-		t.Fatalf("joinHistory left foreign account verified-calls.json on disk: err=%v", err)
+	if book, ok := dirs.loadVerifiedCalls(); !ok || len(book.Calls) != 0 || len(book.Accounts[verifiedCallsBinding(otherAccount)]) != 1 {
+		t.Fatalf("joinHistory failed to preserve foreign partition safely: ok=%v book=%+v", ok, book)
 	}
 
 	// Re-populate and verify stop --consent removes verified-calls.json.

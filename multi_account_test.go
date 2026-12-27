@@ -1,0 +1,714 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type accountFakeFamily struct {
+	*fakeFamily
+	login string
+}
+
+func (f *accountFakeFamily) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+	if req.URL.Path == "/v1/redeem" {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.revoked {
+			rw.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		token := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+		if token != proof(f.secret, f.login) {
+			rw.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(rw).Encode(redemption{Permit: f.permit, Upload: f.upload})
+		return
+	}
+	f.fakeFamily.ServeHTTP(rw, req)
+}
+
+func newFakeFamilyForAccount(now time.Time, login, _, secretSeed string) *accountFakeFamily {
+	secret := digest(secretSeed + "-secret")
+	salt := digest(secret)
+	return &accountFakeFamily{
+		login: login,
+		fakeFamily: &fakeFamily{
+			secret: secret,
+			upload: digest(secretSeed + "-upload"),
+			permit: permit{
+				Salt:  salt,
+				Code:  proof(salt, login)[:16],
+				From:  now.Add(-time.Hour).UnixMilli(),
+				Until: now.Add(24 * time.Hour).UnixMilli(),
+			},
+			sample: map[string]sample{},
+		},
+	}
+}
+
+func quotaDocumentFor(now time.Time, login string, remaining float64) []byte {
+	reset := now.Add(3 * 24 * time.Hour).Truncate(time.Second).UTC().Format(time.RFC3339)
+	return []byte(fmt.Sprintf(
+		`{"status":"SUCCESS","account":"%s","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":%.2f,"reset_time":"%s"}]}]}}}`,
+		login, remaining, reset,
+	))
+}
+
+func writeCLILogFile(t *testing.T, appDir, filename, login string, responseIDs ...string) {
+	t.Helper()
+	folder := filepath.Join(appDir, "log")
+	if err := os.MkdirAll(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	text := "I1218 09:05:20.275008       1 server_oauth.go:215] applyAuthResult: email=" + login + ", authMethod=consumer, quotaProject=\r\n"
+	for _, responseID := range responseIDs {
+		text += "I1218 09:05:22.330498    1855 http_helpers.go:92] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: trace-id ResponseID: " + responseID + "\r\n"
+	}
+	if err := os.WriteFile(filepath.Join(folder, filename), []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMultiAccountSequentialJoinPreservesBothSlotsAndState(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice@example.invalid"
+	const acctB = "bob@example.invalid"
+
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-seq")
+	srvA := httptest.NewServer(famA)
+	t.Cleanup(srvA.Close)
+
+	famB := newFakeFamilyForAccount(now, acctB, "FamilyB", "fam-b-seq")
+	srvB := httptest.NewServer(famB)
+	t.Cleanup(srvB.Close)
+
+	var currentLogin atomic.Value
+	currentLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return currentLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	prevUsage := usageSource
+	usageSource = func(_ context.Context, _ paths) []byte {
+		login := currentLogin.Load().(string)
+		if login == acctA {
+			return quotaDocumentFor(now, acctA, 0.70)
+		}
+		return quotaDocumentFor(now, acctB, 0.40)
+	}
+	t.Cleanup(func() { usageSource = prevUsage })
+
+	cliDir := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeCLILogFile(t, cliDir, "acp-server-20261218_090522-1001.log", acctA, "resp-alice-000001")
+	writeStep(t, cliDir, "conv-a", "resp-alice-000001", "gemini-4-carbon", now.Add(-15*time.Minute), tokens{Input: 200000, Output: 50000})
+
+	// 1. Join and sync Account A.
+	inviteA := srvA.URL + "#" + famA.secret + famA.permit.Code
+	if st, err := dirs.join(inviteA, scope{CLI: true, Desktop: true}); err != nil || st.Server != srvA.URL {
+		t.Fatalf("join A failed: st=%+v err=%v", st, err)
+	}
+	if st := dirs.syncRun(true); st.State != "sent" {
+		t.Fatalf("sync A failed: %+v", st)
+	}
+	if len(famA.uploads) != 1 {
+		t.Fatalf("expected 1 upload for A, got %d", len(famA.uploads))
+	}
+
+	// 2. Switch to Account B, join and sync.
+	currentLogin.Store(acctB)
+	writeCLILogFile(t, cliDir, "acp-server-20261218_090622-1002.log", acctB, "resp-bob-00000001")
+	writeStep(t, cliDir, "conv-b", "resp-bob-00000001", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 100000, Output: 25000})
+
+	inviteB := srvB.URL + "#" + famB.secret + famB.permit.Code
+	if st, err := dirs.join(inviteB, scope{CLI: true, Desktop: true}); err != nil || st.Server != srvB.URL {
+		t.Fatalf("join B failed: st=%+v err=%v", st, err)
+	}
+	if st := dirs.syncRun(true); st.State != "sent" {
+		t.Fatalf("sync B failed: %+v", st)
+	}
+	if len(famB.uploads) != 1 {
+		t.Fatalf("expected 1 upload for B, got %d", len(famB.uploads))
+	}
+
+	// 3. Verify both slots exist in membership.dat and A's state/history/verified-calls are intact.
+	store, _, err := dirs.loadMemberships()
+	if err != nil || len(store.Slots) != 2 {
+		t.Fatalf("expected 2 membership slots, got len=%d err=%v", len(store.Slots), err)
+	}
+	slotKeyA := loginSlotKey(acctA)
+	slotKeyB := loginSlotKey(acctB)
+	slotA, okA := store.Slots[slotKeyA]
+	slotB, okB := store.Slots[slotKeyB]
+	if !okA || !okB || slotA.Member.Server != srvA.URL || slotB.Member.Server != srvB.URL {
+		t.Fatalf("slot routing mismatch: okA=%v okB=%v", okA, okB)
+	}
+
+	// Switch back to Account A and confirm status, report, history, and verified calls are intact.
+	currentLogin.Store(acctA)
+	stA := dirs.currentStatus()
+	if stA.Server != srvA.URL || stA.State != "sent" {
+		t.Fatalf("expected A status preserved after B joined, got %+v", stA)
+	}
+	repA := dirs.readReport(true)
+	if repA.Report == nil || repA.Local.Server != srvA.URL {
+		t.Fatalf("expected valid report for A from srvA, got %+v", repA)
+	}
+	bookA := dirs.loadBookForSlot(slotA.Member, slotKeyA)
+	if len(bookA.Pools["Gemini"]) == 0 {
+		t.Fatalf("expected A's history window preserved, got %+v", bookA.Pools)
+	}
+	vc, ok := dirs.loadVerifiedCalls()
+	if !ok || len(vc.Accounts[verifiedCallsBinding(acctA)]) != 1 || len(vc.Accounts[verifiedCallsBinding(acctB)]) != 1 {
+		t.Fatalf("expected both A and B verified calls preserved, got ok=%v accounts=%+v", ok, vc.Accounts)
+	}
+
+	// 4. Verify zero raw email addresses appear in persisted JSON structures (except quota raw CLI output).
+	for _, name := range []string{authorizationFile, stateFile, historyFile, verifiedCallsFile, personalFile} {
+		raw, err := os.ReadFile(filepath.Join(dirs.data, name))
+		if err != nil {
+			continue
+		}
+		plain, err := dirs.unseal(name, raw)
+		if err != nil {
+			t.Fatalf("unseal %s: %v", name, err)
+		}
+		text := strings.ToLower(string(plain))
+		if strings.Contains(text, acctA) || strings.Contains(text, acctB) {
+			t.Fatalf("%s contains raw email address in decrypted JSON!", name)
+		}
+	}
+}
+
+func TestMultiAccountSwitchABCWithHooksDesktopLogsPanelAndSync(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice@example.invalid"
+	const acctB = "bob@example.invalid"
+	const acctC = "charlie@example.invalid"
+
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-abc")
+	srvA := httptest.NewServer(famA)
+	t.Cleanup(srvA.Close)
+	famB := newFakeFamilyForAccount(now, acctB, "FamilyB", "fam-b-abc")
+	srvB := httptest.NewServer(famB)
+	t.Cleanup(srvB.Close)
+
+	var currentLogin atomic.Value
+	currentLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return currentLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	prevUsage := usageSource
+	usageSource = func(_ context.Context, _ paths) []byte {
+		return quotaDocumentFor(now, currentLogin.Load().(string), 0.60)
+	}
+	t.Cleanup(func() { usageSource = prevUsage })
+
+	// Join A and B.
+	if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true, Desktop: true}); err != nil {
+		t.Fatal(err)
+	}
+	currentLogin.Store(acctB)
+	if _, err := dirs.join(srvB.URL+"#"+famB.secret+famB.permit.Code, scope{CLI: true, Desktop: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Record desktop proof + verified call for A.
+	currentLogin.Store(acctA)
+	writeDesktopProfile(t, dirs, acctA)
+	writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-5*time.Minute), "resp-desk-a-000001"))
+	if err := dirs.persistDesktopLogProofs(now, map[string]desktopLogStamp{}); err != nil {
+		t.Fatalf("persistDesktopLogProofs A: %v", err)
+	}
+	dirs.mergeAndPersistVerifiedCalls(acctA, map[string]call{
+		"resp-vc-a-00000001": {ID: "resp-vc-a-00000001", Model: "gemini-4-carbon", At: now.Add(-5 * time.Minute), tokens: tokens{Input: 10000, Output: 2000}},
+	}, nil, now.Add(-time.Hour), now)
+
+	// Switch to B, record desktop proof + verified call + hook for B.
+	currentLogin.Store(acctB)
+	writeDesktopProfile(t, dirs, acctB)
+	writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-4*time.Minute), "resp-desk-b-000001"))
+	if err := dirs.persistDesktopLogProofs(now, map[string]desktopLogStamp{}); err != nil {
+		t.Fatalf("persistDesktopLogProofs B: %v", err)
+	}
+	hookPayload, _ := json.Marshal(map[string]any{
+		"conversationId":  "conv-hook-b",
+		"transcriptPath":  filepath.Join(dirs.home, ".gemini", "antigravity", "brain", "conv-hook-b", ".system_generated", "logs", "transcript.jsonl"),
+		"hookEventName":   "PreInvocation",
+		"invocationNum":   1,
+		"initialNumSteps": 0,
+	})
+	dirs.handleHookPayload(hookPayload, now)
+	dirs.mergeAndPersistVerifiedCalls(acctB, map[string]call{
+		"resp-vc-b-00000001": {ID: "resp-vc-b-00000001", Model: "gemini-4-neon-d", At: now.Add(-4 * time.Minute), tokens: tokens{Input: 15000, Output: 3000}},
+	}, nil, now.Add(-time.Hour), now)
+
+	// Switch to unbound C, fire hook, desktop log proofs, panel read, sync.
+	currentLogin.Store(acctC)
+	writeDesktopProfile(t, dirs, acctC)
+	writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-3*time.Minute), "resp-desk-c-000001"))
+	dirs.handleHookPayload(hookPayload, now)
+	_ = dirs.persistDesktopLogProofs(now, map[string]desktopLogStamp{})
+	repC := dirs.readReport(true)
+	if repC.Report != nil || repC.ReportState != "identity" {
+		t.Fatalf("expected identity report state for unbound C, got %+v", repC)
+	}
+	stC := dirs.syncRun(true)
+	if stC.State != "identity" {
+		t.Fatalf("expected identity sync state for unbound C, got %+v", stC)
+	}
+
+	// Verify A and B's anchors and verified calls are both completely intact and uncontaminated.
+	ab := dirs.loadAnchors()
+	if _, ok := ab.Accounts[anchorBinding(acctA)].Proofs[digest("resp-desk-a-000001")]; !ok {
+		t.Fatalf("account A desktop proof lost after A->B->C switching: %+v", ab.Accounts)
+	}
+	if _, ok := ab.Accounts[anchorBinding(acctB)].Proofs[digest("resp-desk-b-000001")]; !ok {
+		t.Fatalf("account B desktop proof lost after A->B->C switching: %+v", ab.Accounts)
+	}
+	if _, leaked := ab.Accounts[anchorBinding(acctC)]; leaked {
+		t.Fatalf("unbound account C should not have anchors written: %+v", ab.Accounts[anchorBinding(acctC)])
+	}
+	if _, contaminated := ab.Accounts[anchorBinding(acctA)].Proofs[digest("resp-desk-b-000001")]; contaminated {
+		t.Fatalf("account B proof leaked into account A")
+	}
+
+	vc, loaded := dirs.loadVerifiedCalls()
+	if !loaded {
+		t.Fatal("expected verified-calls.json loadable")
+	}
+	if _, ok := vc.Accounts[verifiedCallsBinding(acctA)]["resp-vc-a-00000001"]; !ok {
+		t.Fatalf("account A verified call lost: %+v", vc.Accounts)
+	}
+	if _, ok := vc.Accounts[verifiedCallsBinding(acctB)]["resp-vc-b-00000001"]; !ok {
+		t.Fatalf("account B verified call lost: %+v", vc.Accounts)
+	}
+	if _, contaminated := vc.Accounts[verifiedCallsBinding(acctA)]["resp-vc-b-00000001"]; contaminated {
+		t.Fatalf("account B verified call leaked into account A")
+	}
+}
+
+func TestMultiAccountUnboundAccountSilentFailClosed(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice@example.invalid"
+	const acctC = "unbound@example.invalid"
+
+	var totalHits atomic.Int32
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-silent")
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalHits.Add(1)
+		famA.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srvA.Close)
+
+	var currentLogin atomic.Value
+	currentLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return currentLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true, Desktop: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Reset HTTP counter after join.
+	totalHits.Store(0)
+
+	// Snapshot A's membership.dat bytes before switching to C.
+	beforeMember, err := os.ReadFile(filepath.Join(dirs.data, authorizationFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch to unbound C.
+	currentLogin.Store(acctC)
+	if dirs.due(now) {
+		t.Fatal("expected due(now)=false for unbound account C")
+	}
+	if st := dirs.syncRun(true); st.State != "identity" {
+		t.Fatalf("expected identity state for unbound C syncRun, got %+v", st)
+	}
+	if rep := dirs.readReport(true); rep.Report != nil || rep.ReportState != "identity" {
+		t.Fatalf("expected identity reportState for unbound C readReport, got %+v", rep)
+	}
+	if hits := totalHits.Load(); hits != 0 {
+		t.Fatalf("unbound account C sent %d HTTP requests (must be 0)", hits)
+	}
+
+	afterMember, err := os.ReadFile(filepath.Join(dirs.data, authorizationFile))
+	if err != nil || string(afterMember) != string(beforeMember) {
+		t.Fatalf("unbound account C modified membership.dat")
+	}
+}
+
+func TestMultiAccountSingleSlotUnbindAndFinalCleanup(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice@example.invalid"
+	const acctB = "bob@example.invalid"
+	const acctC = "unbound@example.invalid"
+
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-stop")
+	srvA := httptest.NewServer(famA)
+	t.Cleanup(srvA.Close)
+	famB := newFakeFamilyForAccount(now, acctB, "FamilyB", "fam-b-stop")
+	srvB := httptest.NewServer(famB)
+	t.Cleanup(srvB.Close)
+
+	var currentLogin atomic.Value
+	currentLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return currentLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	prevUsage := usageSource
+	usageSource = func(_ context.Context, _ paths) []byte {
+		return quotaDocumentFor(now, currentLogin.Load().(string), 0.55)
+	}
+	t.Cleanup(func() { usageSource = prevUsage })
+
+	cliDir := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeCLILogFile(t, cliDir, "acp-server-20261218_090522-2001.log", acctA, "resp-stop-a-000001")
+	writeStep(t, cliDir, "conv-stop-a", "resp-stop-a-000001", "gemini-4-carbon", now.Add(-15*time.Minute), tokens{Input: 100000, Output: 20000})
+	writeCLILogFile(t, cliDir, "acp-server-20261218_090622-2002.log", acctB, "resp-stop-b-000001")
+	writeStep(t, cliDir, "conv-stop-b", "resp-stop-b-000001", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 100000, Output: 20000})
+
+	// Join and sync both A and B.
+	if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true, Desktop: true}); err != nil {
+		t.Fatal(err)
+	}
+	if st := dirs.syncRun(true); st.State != "sent" {
+		t.Fatalf("sync A: %+v", st)
+	}
+	currentLogin.Store(acctB)
+	if _, err := dirs.join(srvB.URL+"#"+famB.secret+famB.permit.Code, scope{CLI: true, Desktop: true}); err != nil {
+		t.Fatal(err)
+	}
+	if st := dirs.syncRun(true); st.State != "sent" {
+		t.Fatalf("sync B: %+v", st)
+	}
+
+	// Unbound account C calling stopWithConsent must NOT remove A or B.
+	currentLogin.Store(acctC)
+	if st := dirs.stopWithConsent(true); st.State != "identity" {
+		t.Fatalf("expected identity when unbound C calls stop, got %+v", st)
+	}
+	if store, _, err := dirs.loadMemberships(); err != nil || len(store.Slots) != 2 {
+		t.Fatalf("unbound stop altered slots: len=%d err=%v", len(store.Slots), err)
+	}
+
+	// Panel leave while logged in as B removes ONLY B.
+	currentLogin.Store(acctB)
+	leaveRes := dirs.panelAction(panelAction{Op: "leave", Consent: true})
+	if leaveRes.Local.State != "off" {
+		t.Fatalf("expected panel leave B to return off, got %+v", leaveRes.Local)
+	}
+	store, _, err := dirs.loadMemberships()
+	if err != nil || len(store.Slots) != 1 {
+		t.Fatalf("expected 1 slot remaining after leaving B, got len=%d err=%v", len(store.Slots), err)
+	}
+	if _, ok := store.Slots[loginSlotKey(acctB)]; ok {
+		t.Fatal("account B slot still present after leave")
+	}
+	vc, ok := dirs.loadVerifiedCalls()
+	if !ok || len(vc.Accounts[verifiedCallsBinding(acctB)]) != 0 || len(vc.Accounts[verifiedCallsBinding(acctA)]) != 1 {
+		t.Fatalf("expected only A verified calls remaining, got ok=%v accounts=%+v", ok, vc.Accounts)
+	}
+
+	// Account A still syncs and reads report cleanly.
+	currentLogin.Store(acctA)
+	if st := dirs.syncRun(true); st.State != "sent" {
+		t.Fatalf("account A sync failed after B left: %+v", st)
+	}
+	if rep := dirs.readReport(true); rep.Report == nil || rep.Local.Server != srvA.URL {
+		t.Fatalf("account A readReport failed after B left: %+v", rep)
+	}
+
+	// Unbind last remaining slot A -> all 8 state files removed.
+	if st := dirs.stopWithConsent(true); st.State != "off" {
+		t.Fatalf("stop A failed: %+v", st)
+	}
+	for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile} {
+		if _, err := os.Stat(filepath.Join(dirs.data, name)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed after last slot unbound, got err=%v", name, err)
+		}
+	}
+
+	// Also verify explicit --all clears multiple slots at once.
+	currentLogin.Store(acctA)
+	if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	currentLogin.Store(acctB)
+	if _, err := dirs.join(srvB.URL+"#"+famB.secret+famB.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	if st := dirs.stopAllWithConsent(true); st.State != "off" {
+		t.Fatalf("stopAllWithConsent failed: %+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(dirs.data, authorizationFile)); !os.IsNotExist(err) {
+		t.Fatalf("expected authorizationFile removed after stop --all, got err=%v", err)
+	}
+}
+
+func TestMultiAccountSingleSlotExpiryAndDeniedIsolation(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice@example.invalid"
+	const acctB = "bob@example.invalid"
+
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-exp")
+	srvA := httptest.NewServer(famA)
+	t.Cleanup(srvA.Close)
+
+	famB := newFakeFamilyForAccount(now, acctB, "FamilyB", "fam-b-exp")
+	srvB := httptest.NewServer(famB)
+	t.Cleanup(srvB.Close)
+
+	var currentLogin atomic.Value
+	currentLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return currentLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	prevUsage := usageSource
+	usageSource = func(_ context.Context, _ paths) []byte {
+		return quotaDocumentFor(now, currentLogin.Load().(string), 0.50)
+	}
+	t.Cleanup(func() { usageSource = prevUsage })
+
+	cliDir := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeCLILogFile(t, cliDir, "acp-server-20261218_090522-3001.log", acctA, "resp-exp-a-000001")
+	writeStep(t, cliDir, "conv-exp-a", "resp-exp-a-000001", "gemini-4-carbon", now.Add(-15*time.Minute), tokens{Input: 100000, Output: 20000})
+
+	// Join A and B.
+	if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	currentLogin.Store(acctB)
+	if _, err := dirs.join(srvB.URL+"#"+famB.secret+famB.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Expire B's permit in membership.dat directly.
+	store, _, err := dirs.loadMemberships()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slotB := store.Slots[loginSlotKey(acctB)]
+	slotB.Member.Permit.Until = now.Add(-time.Minute).UnixMilli()
+	store.Slots[loginSlotKey(acctB)] = slotB
+	if err := dirs.saveMemberships(store); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sync B -> expired, removes ONLY B.
+	if st := dirs.syncRun(true); st.State != "expired" {
+		t.Fatalf("expected expired for B, got %+v", st)
+	}
+	currentLogin.Store(acctA)
+	if st := dirs.syncRun(true); st.State != "sent" {
+		t.Fatalf("expected A unaffected after B expired, got %+v", st)
+	}
+
+	// Re-join B, then make FamilyB deny B's check -> removes ONLY B.
+	currentLogin.Store(acctB)
+	if _, err := dirs.join(srvB.URL+"#"+famB.secret+famB.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	famB.revoked = true
+	if st := dirs.syncRun(true); st.State != "denied" {
+		t.Fatalf("expected denied for B, got %+v", st)
+	}
+	currentLogin.Store(acctA)
+	if st := dirs.syncRun(true); st.State != "sent" {
+		t.Fatalf("expected A unaffected after B denied, got %+v", st)
+	}
+}
+
+func TestLegacySingleSlotLosslessMigration(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice@example.invalid"
+	const acctB = "bob@example.invalid"
+
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-mig")
+	srvA := httptest.NewServer(famA)
+	t.Cleanup(srvA.Close)
+
+	famB := newFakeFamilyForAccount(now, acctB, "FamilyB", "fam-b-mig")
+	srvB := httptest.NewServer(famB)
+	t.Cleanup(srvB.Close)
+
+	var currentLogin atomic.Value
+	currentLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return currentLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	prevUsage := usageSource
+	usageSource = func(_ context.Context, _ paths) []byte {
+		return quotaDocumentFor(now, currentLogin.Load().(string), 0.65)
+	}
+	t.Cleanup(func() { usageSource = prevUsage })
+
+	// Construct legacy v1 single-slot persistence files for Account A.
+	legacyMember := membership{
+		Server: srvA.URL,
+		Scope:  scope{CLI: true, Desktop: true},
+		redemption: redemption{
+			Permit: famA.permit,
+			Upload: famA.upload,
+		},
+	}
+	if err := dirs.save(authorizationFile, legacyMember); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.save(stateFile, stateData{
+		Version:   version,
+		Interval:  420,
+		LastState: "sent",
+		Sent:      now.Add(-10 * time.Minute).UnixMilli(),
+		Next:      now.Add(-time.Minute).UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	priorReset := now.Add(-24 * time.Hour).Truncate(time.Second).UnixMilli()
+	if err := dirs.save(historyFile, bookFile{
+		Binding: digest(famA.upload),
+		Pools: map[string][]bookWindow{
+			"Gemini": {{Start: priorReset - week, End: priorReset, amount: amount{Input: 2.5, Output: 1.0}}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.save(verifiedCallsFile, verifiedCallBook{
+		Login: verifiedCallsBinding(acctA),
+		Calls: map[string]call{
+			"resp-legacy-vc-0001": {
+				ID:     "resp-legacy-vc-0001",
+				Model:  "gemini-4-carbon",
+				At:     now.Add(-20 * time.Minute),
+				tokens: tokens{Input: 150000, Output: 40000},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.save(anchorFile, anchorBook{
+		Login: anchorBinding(acctA),
+		Proofs: map[string]desktopProof{
+			digest("resp-legacy-anchor-1"): {
+				Owner: digest(digest("resp-legacy-anchor-1") + acctA),
+				From:  now.Add(-30 * time.Minute).UnixNano(),
+				At:    now.Add(-29 * time.Minute).UnixNano(),
+				Until: now.Add(-28 * time.Minute).UnixNano(),
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.save(quotaCacheFile, quotaCache{
+		At:      now.UnixMilli(),
+		Raw:     string(quotaDocumentFor(now, acctA, 0.65)),
+		Binding: legacyMember.localBinding(acctA),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// First status & sync should migrate seamlessly without re-joining and include legacy verified call!
+	stBefore := dirs.currentStatus()
+	if stBefore.Server != srvA.URL || stBefore.Interval != 420 {
+		t.Fatalf("legacy status load failed: %+v", stBefore)
+	}
+	stSync := dirs.syncRun(true)
+	if stSync.State != "sent" {
+		t.Fatalf("legacy sync failed: %+v", stSync)
+	}
+	if len(famA.uploads) != 1 || len(famA.uploads[0].Windows) == 0 || famA.uploads[0].Windows[0].amount.total() <= 0 {
+		t.Fatalf("expected migrated verified call to contribute to uploaded usage: %+v", famA.uploads)
+	}
+
+	// Verify membership.dat is now v2 keyed by sha256(lower(acctA)).
+	store, migrated, err := dirs.loadMemberships()
+	if err != nil || migrated {
+		t.Fatalf("expected membership.dat already migrated to v2: migrated=%v err=%v", migrated, err)
+	}
+	if slot, ok := store.Slots[loginSlotKey(acctA)]; !ok || slot.Legacy {
+		t.Fatalf("expected canonical non-legacy slot for A, got ok=%v slot=%+v", ok, slot)
+	}
+
+	// Now join Account B and ensure A's migrated history, anchors, and verified calls remain intact.
+	currentLogin.Store(acctB)
+	if _, err := dirs.join(srvB.URL+"#"+famB.secret+famB.permit.Code, scope{CLI: true, Desktop: true}); err != nil {
+		t.Fatal(err)
+	}
+	currentLogin.Store(acctA)
+	bookA := dirs.loadBookForSlot(legacyMember, loginSlotKey(acctA))
+	if len(bookA.Pools["Gemini"]) < 2 {
+		t.Fatalf("expected legacy history window + new window preserved for A, got %+v", bookA.Pools["Gemini"])
+	}
+	ab := dirs.loadAnchors()
+	if _, ok := ab.Accounts[anchorBinding(acctA)].Proofs[digest("resp-legacy-anchor-1")]; !ok {
+		t.Fatalf("expected legacy desktop anchor preserved for A, got %+v", ab.Accounts)
+	}
+}
+
+func TestMultiAccountMidSyncAccountSwitchGuard(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice@example.invalid"
+	const acctB = "bob@example.invalid"
+
+	var currentLogin atomic.Value
+	currentLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return currentLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	var switchOnce sync.Once
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-race")
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/check" {
+			// Simulate user switching account from A to B mid-sync.
+			switchOnce.Do(func() {
+				currentLogin.Store(acctB)
+			})
+		}
+		famA.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srvA.Close)
+
+	if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	st := dirs.syncRun(true)
+	if st.State != "identity" {
+		t.Fatalf("expected guard to abort mid-sync account switch with identity, got %+v", st)
+	}
+	if len(famA.uploads) != 0 {
+		t.Fatalf("expected 0 uploads after mid-sync account switch, got %d", len(famA.uploads))
+	}
+}
