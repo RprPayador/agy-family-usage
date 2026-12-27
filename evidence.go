@@ -1326,6 +1326,9 @@ func (dirs paths) recordDesktopAt(root, login, conversation string, invocation, 
 }
 
 func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard func() error, login, conversation string, invocation, steps int, event string, at time.Time) error {
+	if runEnvAudit().Blocked {
+		return proxyEnvBlocked
+	}
 	login = normalize(login)
 	if login == "" || conversation == "" || len(conversation) > 128 || invocation < 0 || steps < 0 {
 		return noEvidence
@@ -1400,6 +1403,9 @@ func (dirs paths) persistDesktopProofs(login string, calls map[string]call, at t
 }
 
 func (dirs paths) persistDesktopProofsContext(ctx context.Context, login string, calls map[string]call, at time.Time) error {
+	if runEnvAudit().Blocked {
+		return proxyEnvBlocked
+	}
 	login = normalize(login)
 	if login == "" || len(calls) == 0 {
 		return nil
@@ -1524,6 +1530,9 @@ type desktopLogStamp struct {
 // language_server.log files and anchors newly observed direct ResponseIDs into
 // anchors.json so legitimate calls survive an unexpected restart or log rotation.
 func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]desktopLogStamp) error {
+	if runEnvAudit().Blocked {
+		return proxyEnvBlocked
+	}
 	var member membership
 	if err := dirs.load(authorizationFile, &member); err != nil {
 		return err
@@ -1564,7 +1573,7 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 			}
 			continue
 		}
-		if err := dirs.persistDesktopLogEntries(src.root, login, binding, res.verified, now); err != nil {
+		if err := dirs.persistDesktopLogEntries(context.Background(), src.root, login, binding, res.verified, now); err != nil {
 			continue
 		}
 		if seenLogs != nil {
@@ -1574,17 +1583,17 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 	return nil
 }
 
-func (dirs paths) persistDesktopLogEntries(root, login, binding string, verified map[string]time.Time, now time.Time) error {
-	handle, err := dirs.lockNamed("desktop-evidence.lock")
+func (dirs paths) persistDesktopLogEntries(ctx context.Context, root, login, binding string, verified map[string]time.Time, now time.Time) error {
+	unlock, err := dirs.lockExclusive(ctx, desktopEvidenceLockFile, stateLockTimeout)
 	if err != nil {
 		return err
 	}
-	defer closeLock(handle)
+	defer unlock()
 	if dirs.login() != login || desktopProfileEmail(root) != login {
 		return identityMissing
 	}
-	book, _ := dirs.loadAnchorsUnlocked()
-	dirty := false
+	book, migrated := dirs.loadAnchorsUnlocked()
+	dirty := migrated
 	if book.Login != binding {
 		book = anchorBook{Login: binding}
 		dirty = true
@@ -1638,6 +1647,9 @@ func (dirs paths) persistDesktopLogEntries(root, login, binding string, verified
 	}
 	if dirs.login() != login || desktopProfileEmail(root) != login {
 		return identityMissing
+	}
+	if migrated {
+		return dirs.migrateLegacyStorage(anchorFile, book)
 	}
 	return dirs.save(anchorFile, book)
 }

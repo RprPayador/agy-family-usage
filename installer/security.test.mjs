@@ -14,10 +14,11 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   MAX_ZIP_ENTRIES,
+  deployVerifiedPayload,
   extractZipToDir,
   findAgyExe,
   inspectZipBuffer,
@@ -27,8 +28,11 @@ import {
 } from './bin/cli.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+const CLI_MJS = path.join(__dirname, 'bin', 'cli.mjs');
 const INSTALL_SH = path.join(__dirname, 'install.sh');
 const INSTALL_PS1 = path.join(__dirname, 'install.ps1');
+const OFFICIAL_PUB_KEY = '3878f705a8b1f3c95e4b1436de7f3092c5d61b46d2a039bf8011835ef786da2e';
 
 const DARWIN_TARGET = {
   id: 'darwin-arm64',
@@ -651,6 +655,15 @@ test('install.ps1 contains all required security guardrails and --invite-stdin p
   assert.match(ps1, /join --invite-stdin --scope/);
   assert.match(ps1, /StandardInput\.WriteLine/);
   assert.match(ps1, /join --invite \$\(Format-Win32Arg/);
+
+  // Req 5: Exact manifest set validation, wrapper dir hardening & file-by-file deployment
+  assert.match(ps1, /Get-ChildItem\s+-LiteralPath\s+\$PayloadDir\s+-Force/);
+  assert.match(ps1, /Get-ChildItem\s+-LiteralPath\s+\$StageDir\s+-Force/);
+  assert.match(ps1, /\[System\.StringComparer\]::Ordinal/);
+  assert.match(ps1, /VerifiedFiles\s*=\s*\$verifiedFiles/);
+  assert.match(ps1, /foreach\s*\(\$fileName\s+in\s+\$verified\.ManifestInfo\.VerifiedFiles\)/);
+  assert.match(ps1, /Copy-Item\s+-LiteralPath\s+\$srcFile\s+-Destination\s+\$dstFile\s+-Force/);
+  assert.doesNotMatch(ps1, /Copy-Item\s+-Path\s+\(Join-Path\s+\$verified\.PayloadDir/);
 });
 
 test('install.sh probes --invite-stdin capability and avoids bash here-string temp files', async () => {
@@ -661,4 +674,262 @@ test('install.sh probes --invite-stdin capability and avoids bash here-string te
   assert.match(sh, /printf '%s\\n' "\$invite_text" \| "\$join_bin" "\$\{join_args\[@\]\}"/);
   assert.match(sh, /join_args=\(join --invite "\$invite_text" --scope "\$scope_val"\)/);
   assert.doesNotMatch(sh, /<<<\s*"\$(INVITE|invite_text)"/);
+  assert.match(sh, /resolve_staged_payload_dir\(\)/);
+  assert.match(sh, /deploy_verified_files\(\)/);
+  assert.match(sh, /verified-files\.txt/);
+  assert.doesNotMatch(sh, /cp -R "\$\{VERIFIED_PAYLOAD_DIR\}\/\."/);
+});
+
+// ============================================================================
+// Requirement 5: Strict manifest exact-set verification & file-by-file deploy
+// ============================================================================
+
+function createSignedPayloadFixture(tmpDir, keyFile, version, platform) {
+  const payloadDir = path.join(tmpDir, `signed-${platform}-${Math.random().toString(16).slice(2)}`);
+  const binName = platform.startsWith('windows-') ? 'agy-usage.exe' : 'agy-usage';
+  const pyInit = `
+import json, os, sys
+d, bin_name, ver = sys.argv[1], sys.argv[2], sys.argv[3]
+os.makedirs(d, exist_ok=True)
+with open(os.path.join(d, bin_name), 'wb') as f:
+    f.write(b'#!/bin/sh\\necho ok\\n')
+with open(os.path.join(d, 'plugin.json'), 'w', encoding='utf-8') as f:
+    json.dump({'name': 'agy-usage', 'version': ver}, f)
+with open(os.path.join(d, 'hooks.json'), 'w', encoding='utf-8') as f:
+    f.write('{"agy-family-usage":{}}\\n')
+with open(os.path.join(d, 'mcp_config.json'), 'w', encoding='utf-8') as f:
+    f.write('{"mcpServers":{}}\\n')
+`;
+  const initRes = spawnSync('python3', ['-c', pyInit, payloadDir, binName, version], { encoding: 'utf8' });
+  assert.equal(initRes.status, 0, initRes.stderr);
+
+  const manifestPath = path.join(payloadDir, 'manifest.json');
+  const signRes = spawnSync(
+    'go',
+    ['run', './cmd/agy-release', 'manifest', keyFile, 'agy', version, payloadDir, manifestPath, platform],
+    { cwd: REPO_ROOT, encoding: 'utf8' }
+  );
+  assert.equal(signRes.status, 0, `agy-release manifest failed: ${signRes.stderr}`);
+  return { payloadDir, binName, manifestPath };
+}
+
+function zipDirectoryWithEmptyDirs(srcDir, zipPath) {
+  const py = `
+import os, stat, sys, zipfile
+src, dst = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(dst, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+    for root, dirs, files in os.walk(src):
+        dirs.sort()
+        files.sort()
+        for d in dirs:
+            full_d = os.path.join(root, d)
+            rel_d = os.path.relpath(full_d, src).replace(os.sep, '/') + '/'
+            zi = zipfile.ZipInfo(rel_d)
+            zi.external_attr = (stat.S_IFDIR | 0o755) << 16
+            zf.writestr(zi, b'')
+        for name in files:
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, src).replace(os.sep, '/')
+            zi = zipfile.ZipInfo(rel)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.create_system = 3
+            mode = 0o100755 if name in ('agy-usage', 'agy-usage.exe') else 0o100644
+            zi.external_attr = mode << 16
+            with open(full, 'rb') as f:
+                zf.writestr(zi, f.read())
+`;
+  const res = spawnSync('python3', ['-c', py, srcDir, zipPath], { encoding: 'utf8' });
+  assert.equal(res.status, 0, `zip helper failed: ${res.stderr}`);
+}
+
+test('cli.mjs rejects smuggled files/dotfiles/subdirs/wrapper siblings and deploys only verified files', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'agy-sec-strict-cli-'));
+  try {
+    const keyFile = path.join(tmp, 'test.key');
+    assert.equal(
+      spawnSync('go', ['run', './cmd/agy-release', 'init', keyFile], { cwd: REPO_ROOT, encoding: 'utf8' }).status,
+      0
+    );
+    const pubRes = spawnSync('go', ['run', './cmd/agy-release', 'public', keyFile], { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(pubRes.status, 0, pubRes.stderr);
+    const testPubKey = pubRes.stdout.trim();
+
+    const patchedCliPath = path.join(tmp, 'cli-strict-test.mjs');
+    const cliSrc = await readFile(CLI_MJS, 'utf8');
+    await writeFile(patchedCliPath, cliSrc.replace(OFFICIAL_PUB_KEY, testPubKey));
+    const patchedCli = await import(pathToFileURL(patchedCliPath).href);
+
+    // 1. Smuggled extra file, hidden file, and empty subdirectory in flat signed ZIP
+    const smuggleCases = [
+      {
+        name: 'extra regular file (evil.dll)',
+        mutate: async (dir) => { await writeFile(path.join(dir, 'evil.dll'), 'MZ-evil'); },
+        pattern: /额外文件/,
+      },
+      {
+        name: 'hidden dotfile (.hidden)',
+        mutate: async (dir) => { await writeFile(path.join(dir, '.hidden'), 'secret'); },
+        pattern: /额外文件/,
+      },
+      {
+        name: 'empty subdirectory (extra-dir)',
+        mutate: async (dir) => { await mkdir(path.join(dir, 'extra-dir')); },
+        pattern: /额外子目录/,
+      },
+    ];
+
+    for (const tc of smuggleCases) {
+      const fix = createSignedPayloadFixture(tmp, keyFile, '9.9.9', 'darwin-arm64');
+      await tc.mutate(fix.payloadDir);
+      const zipPath = path.join(tmp, `bad-${Math.random().toString(16).slice(2)}.zip`);
+      zipDirectoryWithEmptyDirs(fix.payloadDir, zipPath);
+      const stageDir = path.join(tmp, `stage-${Math.random().toString(16).slice(2)}`);
+      await mkdir(stageDir, { recursive: true });
+      await assert.rejects(
+        () => patchedCli.extractAndVerifyArchive(zipPath, stageDir, '9.9.9', DARWIN_TARGET),
+        tc.pattern,
+        `cli.mjs should reject ${tc.name}`
+      );
+    }
+
+    // 2. Single top-level wrapper directory with sibling file (regular and hidden)
+    for (const siblingName of ['sibling.dll', '.sibling-hidden']) {
+      const wrapRoot = path.join(tmp, `wrap-${Math.random().toString(16).slice(2)}`);
+      const fix = createSignedPayloadFixture(tmp, keyFile, '9.9.9', 'darwin-arm64');
+      const innerDir = path.join(wrapRoot, 'agy-usage-9.9.9');
+      await mkdir(innerDir, { recursive: true });
+      for (const f of await readdir(fix.payloadDir)) {
+        await writeFile(path.join(innerDir, f), await readFile(path.join(fix.payloadDir, f)));
+      }
+      await writeFile(path.join(wrapRoot, siblingName), 'smuggled-sibling');
+      const zipPath = path.join(tmp, `wrap-bad-${Math.random().toString(16).slice(2)}.zip`);
+      zipDirectoryWithEmptyDirs(wrapRoot, zipPath);
+      const stageDir = path.join(tmp, `stage-wrap-${Math.random().toString(16).slice(2)}`);
+      await mkdir(stageDir, { recursive: true });
+      await assert.rejects(
+        () => patchedCli.extractAndVerifyArchive(zipPath, stageDir, '9.9.9', DARWIN_TARGET),
+        /顶层目录包含未在 manifest\.json 中声明的额外文件或子目录/,
+        `cli.mjs should reject wrapper sibling ${siblingName}`
+      );
+    }
+
+    // 3. Clean signed ZIP (with optional official README.md & LICENSE) succeeds and deployVerifiedPayload copies only verifiedFiles (with 0755)
+    const cleanFix = createSignedPayloadFixture(tmp, keyFile, '9.9.9', 'darwin-arm64');
+    await writeFile(path.join(cleanFix.payloadDir, 'README.md'), '# agy-usage\n');
+    await writeFile(path.join(cleanFix.payloadDir, 'LICENSE'), 'MIT\n');
+    const cleanZip = path.join(tmp, 'clean.zip');
+    zipDirectoryWithEmptyDirs(cleanFix.payloadDir, cleanZip);
+    const cleanStage = path.join(tmp, 'stage-clean');
+    await mkdir(cleanStage, { recursive: true });
+    const verified = await patchedCli.extractAndVerifyArchive(cleanZip, cleanStage, '9.9.9', DARWIN_TARGET);
+    assert.deepEqual(
+      verified.manifestInfo.verifiedFiles,
+      ['agy-usage', 'hooks.json', 'manifest.json', 'mcp_config.json', 'plugin.json']
+    );
+
+    // Drop an unverified file into payloadDir after verification to prove deployVerifiedPayload does NOT copy recursively
+    await writeFile(path.join(verified.payloadDir, 'unverified-after.dll'), 'should-not-deploy');
+    const targetDir = path.join(tmp, 'deployed-plugin');
+    await deployVerifiedPayload(verified.payloadDir, targetDir, DARWIN_TARGET, verified.manifestInfo.verifiedFiles);
+    const deployedEntries = (await readdir(targetDir)).sort();
+    assert.deepEqual(deployedEntries, ['agy-usage', 'hooks.json', 'manifest.json', 'mcp_config.json', 'plugin.json']);
+    const binStat = await lstat(path.join(targetDir, 'agy-usage'));
+    assert.equal(binStat.mode & 0o777, 0o755);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('install.sh rejects smuggled files/dotfiles/subdirs across all backends and deploys only verified-files.txt', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'agy-sec-strict-sh-'));
+  try {
+    const keyFile = path.join(tmp, 'test.key');
+    assert.equal(
+      spawnSync('go', ['run', './cmd/agy-release', 'init', keyFile], { cwd: REPO_ROOT, encoding: 'utf8' }).status,
+      0
+    );
+    const pubRes = spawnSync('go', ['run', './cmd/agy-release', 'public', keyFile], { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(pubRes.status, 0, pubRes.stderr);
+    const testPubKey = pubRes.stdout.trim();
+
+    const patchedShPath = path.join(tmp, 'install-strict-test.sh');
+    const shSrc = await readFile(INSTALL_SH, 'utf8');
+    await writeFile(patchedShPath, shSrc.replace(OFFICIAL_PUB_KEY, testPubKey));
+
+    const runPatchedSh = (snippet) =>
+      spawnSync(
+        'bash',
+        ['-euo', 'pipefail', '-c', `AGY_INSTALLER_LIB_ONLY=1 source "${patchedShPath}"\n${snippet}`],
+        { encoding: 'utf8' }
+      );
+
+    // 1. All 4 verification paths reject extra file, hidden file, and empty subdir
+    const smuggleCases = [
+      { name: 'evil.dll', mutate: async (dir) => { await writeFile(path.join(dir, 'evil.dll'), 'evil'); } },
+      { name: '.hidden', mutate: async (dir) => { await writeFile(path.join(dir, '.hidden'), 'hidden'); } },
+      { name: 'extra-dir', mutate: async (dir) => { await mkdir(path.join(dir, 'extra-dir')); } },
+    ];
+
+    for (const tc of smuggleCases) {
+      const fix = createSignedPayloadFixture(tmp, keyFile, '9.9.9', 'darwin-arm64');
+      await tc.mutate(fix.payloadDir);
+      const workDir = path.join(tmp, `work-${Math.random().toString(16).slice(2)}`);
+      await mkdir(workDir, { recursive: true });
+
+      const backends = [
+        { name: 'node', cmd: `verify_manifest_with_node "${fix.payloadDir}" "9.9.9" "darwin-arm64" "${testPubKey}" "${workDir}"` },
+        { name: 'python3-openssl', cmd: `verify_manifest_with_python "${fix.payloadDir}" "9.9.9" "darwin-arm64" "${testPubKey}" 1 "${workDir}"` },
+        { name: 'python3-direct', cmd: `verify_manifest_with_python "${fix.payloadDir}" "9.9.9" "darwin-arm64" "${testPubKey}" 0 "${workDir}"` },
+        { name: 'perl', cmd: `verify_manifest_with_perl "${fix.payloadDir}" "9.9.9" "darwin-arm64" "${testPubKey}" "${workDir}"` },
+      ];
+
+      for (const b of backends) {
+        const res = runPatchedSh(b.cmd);
+        assert.notEqual(res.status, 0, `install.sh ${b.name} backend should reject ${tc.name}`);
+        assert.match(res.stderr, /未在 manifest\.json 中声明的/, `${b.name} stderr: ${res.stderr}`);
+      }
+    }
+
+    // 2. Single-wrapper directory with sibling regular or hidden file is rejected by resolve_staged_payload_dir
+    for (const siblingName of ['sibling.dll', '.sibling-hidden']) {
+      const stageDir = path.join(tmp, `wrap-stage-${Math.random().toString(16).slice(2)}`);
+      const innerDir = path.join(stageDir, 'agy-usage-9.9.9');
+      await mkdir(innerDir, { recursive: true });
+      await writeFile(path.join(innerDir, 'plugin.json'), '{"name":"agy-usage"}');
+      await writeFile(path.join(stageDir, siblingName), 'smuggled');
+      const res = runPatchedSh(`resolve_staged_payload_dir "${stageDir}"`);
+      assert.notEqual(res.status, 0, `resolve_staged_payload_dir should reject sibling ${siblingName}`);
+      assert.match(res.stderr, /顶层目录包含未在 manifest\.json 中声明的额外文件或子目录/);
+    }
+
+    // 3. Clean payload passes all backends, writes verified-files.txt, and deploy_verified_files copies only listed files
+    const cleanFix = createSignedPayloadFixture(tmp, keyFile, '9.9.9', 'darwin-arm64');
+    const cleanBackends = [
+      { name: 'node', cmd: (wd) => `verify_manifest_with_node "${cleanFix.payloadDir}" "9.9.9" "darwin-arm64" "${testPubKey}" "${wd}"` },
+      { name: 'python3-direct', cmd: (wd) => `verify_manifest_with_python "${cleanFix.payloadDir}" "9.9.9" "darwin-arm64" "${testPubKey}" 0 "${wd}"` },
+      { name: 'perl', cmd: (wd) => `verify_manifest_with_perl "${cleanFix.payloadDir}" "9.9.9" "darwin-arm64" "${testPubKey}" "${wd}"` },
+    ];
+    let verifiedListPath = '';
+    for (const b of cleanBackends) {
+      const wd = path.join(tmp, `clean-work-${b.name}`);
+      await mkdir(wd, { recursive: true });
+      const res = runPatchedSh(b.cmd(wd));
+      assert.equal(res.status, 0, `install.sh ${b.name} clean verify failed: ${res.stderr}`);
+      const listContent = (await readFile(path.join(wd, 'verified-files.txt'), 'utf8')).trim().split('\n');
+      assert.deepEqual(listContent, ['agy-usage', 'hooks.json', 'manifest.json', 'mcp_config.json', 'plugin.json']);
+      verifiedListPath = path.join(wd, 'verified-files.txt');
+    }
+
+    // Place an unverified file in payloadDir after verification to prove deploy_verified_files does NOT copy recursively
+    await writeFile(path.join(cleanFix.payloadDir, 'unverified-after.dll'), 'should-not-deploy');
+    const targetDir = path.join(tmp, 'sh-deployed-plugin');
+    const deployRes = runPatchedSh(`deploy_verified_files "${cleanFix.payloadDir}" "${targetDir}" "${verifiedListPath}"`);
+    assert.equal(deployRes.status, 0, `deploy_verified_files failed: ${deployRes.stderr}`);
+    const deployedEntries = (await readdir(targetDir)).sort();
+    assert.deepEqual(deployedEntries, ['agy-usage', 'hooks.json', 'manifest.json', 'mcp_config.json', 'plugin.json']);
+    const binStat = await lstat(path.join(targetDir, 'agy-usage'));
+    assert.equal(binStat.mode & 0o777, 0o755);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
 });
