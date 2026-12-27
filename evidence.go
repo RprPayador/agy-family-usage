@@ -1661,6 +1661,7 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 		}
 	}
 	binding := anchorBinding(login)
+	guard := func() error { return dirs.guard(member, login, now) }
 	for _, src := range dirs.desktopSources() {
 		logPath := filepath.Join(src.root, "logs", "language_server.log")
 		info, err := os.Lstat(logPath)
@@ -1682,7 +1683,7 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 			}
 			continue
 		}
-		if err := dirs.persistDesktopLogEntries(context.Background(), src.root, login, binding, res.verified, now); err != nil {
+		if err := dirs.persistDesktopLogEntries(context.Background(), src.root, guard, login, binding, res.verified, now); err != nil {
 			continue
 		}
 		if seenLogs != nil {
@@ -1692,7 +1693,7 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 	return nil
 }
 
-func (dirs paths) persistDesktopLogEntries(ctx context.Context, root, login, binding string, verified map[string]time.Time, now time.Time) error {
+func (dirs paths) persistDesktopLogEntries(ctx context.Context, root string, guard func() error, login, binding string, verified map[string]time.Time, now time.Time) error {
 	unlock, err := dirs.lockExclusive(ctx, desktopEvidenceLockFile, stateLockTimeout)
 	if err != nil {
 		return err
@@ -1700,6 +1701,11 @@ func (dirs paths) persistDesktopLogEntries(ctx context.Context, root, login, bin
 	defer unlock()
 	if dirs.login() != login || desktopProfileEmail(root) != login {
 		return identityMissing
+	}
+	if guard != nil {
+		if err := guard(); err != nil {
+			return err
+		}
 	}
 	book, plaintextMigrated, schemaMigrated := dirs.loadAnchorsUnlocked()
 	dirty := plaintextMigrated || schemaMigrated
@@ -1757,6 +1763,11 @@ func (dirs paths) persistDesktopLogEntries(ctx context.Context, root, login, bin
 	}
 	if dirs.login() != login || desktopProfileEmail(root) != login {
 		return identityMissing
+	}
+	if guard != nil {
+		if err := guard(); err != nil {
+			return err
+		}
 	}
 	return dirs.persistAnchorsUnlocked(book, plaintextMigrated)
 }

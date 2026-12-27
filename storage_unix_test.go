@@ -4,11 +4,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -534,5 +536,229 @@ func TestStorageUnixMasterKeyBlocksPlaintextDowngradeWithoutSealOrEncryptedFiles
 	}
 	if raw, err := os.ReadFile(vcPath); err != nil || !bytes.Equal(raw, forgedVC) {
 		t.Fatalf("verified-calls.json was modified after rejected plaintext load: err=%v", err)
+	}
+}
+
+type fileCleanupKeyStore struct {
+	*memoryKeyStore
+}
+
+func (s *fileCleanupKeyStore) deleteKey(dataDir string) error {
+	_ = os.Remove(filepath.Join(dataDir, ".keystore-backend"))
+	_ = os.Remove(filepath.Join(dataDir, ".master.salt"))
+	return s.memoryKeyStore.deleteKey(dataDir)
+}
+
+func TestDeleteMasterKeySerializesWithStorageKeyLock(t *testing.T) {
+	t.Run("blocks while .storage-key.lock is held and cleans metadata and cache on release", func(t *testing.T) {
+		base := newMemoryKeyStore()
+		store := &fileCleanupKeyStore{memoryKeyStore: base}
+		defer setUnixKeyStore(store)()
+
+		dataDir := filepath.Join(t.TempDir(), "key-lock-dir")
+		if err := ensureDataDir(dataDir); err != nil {
+			t.Fatalf("ensureDataDir: %v", err)
+		}
+		key, err := getOrCreateMasterKey(dataDir)
+		if err != nil {
+			t.Fatalf("getOrCreateMasterKey: %v", err)
+		}
+		zeroBytes(key)
+
+		backendPath := filepath.Join(dataDir, ".keystore-backend")
+		saltPath := filepath.Join(dataDir, ".master.salt")
+		if err := os.WriteFile(backendPath, []byte("machine\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(saltPath, []byte("0123456789abcdef0123456789abcdef"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Hold an exclusive flock directly on .storage-key.lock to verify cross-process serialization.
+		lockPath := filepath.Join(dataDir, storageKeyLockFile)
+		lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			t.Fatalf("open lock file: %v", err)
+		}
+		if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+			_ = lockFile.Close()
+			t.Fatalf("flock LOCK_EX: %v", err)
+		}
+		unlocked := false
+		defer func() {
+			if !unlocked {
+				_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+				_ = lockFile.Close()
+			}
+		}()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			deleteMasterKey(dataDir)
+		}()
+
+		select {
+		case <-done:
+			t.Fatal("deleteMasterKey completed while .storage-key.lock was held")
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		base.mu.Lock()
+		delCallsWhileLocked := base.deleteCalls
+		base.mu.Unlock()
+		if delCallsWhileLocked != 0 {
+			t.Fatalf("store.deleteKey was called while .storage-key.lock was held: deleteCalls=%d", delCallsWhileLocked)
+		}
+		if _, err := os.Stat(backendPath); err != nil {
+			t.Fatalf(".keystore-backend removed while lock was held: %v", err)
+		}
+		if _, err := os.Stat(saltPath); err != nil {
+			t.Fatalf(".master.salt removed while lock was held: %v", err)
+		}
+
+		// Release .storage-key.lock and verify deleteMasterKey proceeds and cleans up everything.
+		if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN); err != nil {
+			t.Fatalf("flock LOCK_UN: %v", err)
+		}
+		_ = lockFile.Close()
+		unlocked = true
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("deleteMasterKey did not complete after .storage-key.lock was released")
+		}
+
+		base.mu.Lock()
+		delCallsAfter := base.deleteCalls
+		base.mu.Unlock()
+		if delCallsAfter != 1 {
+			t.Fatalf("expected 1 store.deleteKey call after unlock, got %d", delCallsAfter)
+		}
+		if _, err := os.Stat(backendPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf(".keystore-backend still exists after deleteMasterKey: %v", err)
+		}
+		if _, err := os.Stat(saltPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf(".master.salt still exists after deleteMasterKey: %v", err)
+		}
+
+		cacheKey := canonicalDataDir(dataDir)
+		unixKeyStoreMu.RLock()
+		_, cached := masterKeyCache[cacheKey]
+		unixKeyStoreMu.RUnlock()
+		if cached {
+			t.Fatal("masterKeyCache entry was not cleared by deleteMasterKey")
+		}
+		if masterKeyPresent(dataDir) {
+			t.Fatal("masterKeyPresent still true after deleteMasterKey")
+		}
+	})
+
+	t.Run("missing dataDir evicts cache without recreating dir or lockless delete", func(t *testing.T) {
+		store := newMemoryKeyStore()
+		defer setUnixKeyStore(store)()
+
+		missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+		cacheKey := canonicalDataDir(missingDir)
+		unixKeyStoreMu.Lock()
+		masterKeyCache[cacheKey] = bytes.Repeat([]byte{0x42}, masterKeySize)
+		unixKeyStoreMu.Unlock()
+
+		deleteMasterKey(missingDir)
+
+		unixKeyStoreMu.RLock()
+		_, cached := masterKeyCache[cacheKey]
+		unixKeyStoreMu.RUnlock()
+		if cached {
+			t.Fatal("masterKeyCache entry was not evicted for missing dataDir")
+		}
+		if _, err := os.Stat(missingDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("deleteMasterKey unexpectedly created missing dataDir: %v", err)
+		}
+		if store.deleteCalls != 0 {
+			t.Fatalf("expected 0 lockless store.deleteKey calls for missing dataDir, got %d", store.deleteCalls)
+		}
+	})
+
+	t.Run("symlink lock file evicts cache without lockless delete", func(t *testing.T) {
+		store := newMemoryKeyStore()
+		defer setUnixKeyStore(store)()
+
+		dataDir := filepath.Join(t.TempDir(), "symlink-lock-dir")
+		if err := ensureDataDir(dataDir); err != nil {
+			t.Fatalf("ensureDataDir: %v", err)
+		}
+		decoy := filepath.Join(t.TempDir(), "decoy-lock")
+		if err := os.WriteFile(decoy, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(decoy, filepath.Join(dataDir, storageKeyLockFile)); err != nil {
+			t.Fatal(err)
+		}
+
+		cacheKey := canonicalDataDir(dataDir)
+		unixKeyStoreMu.Lock()
+		masterKeyCache[cacheKey] = bytes.Repeat([]byte{0x24}, masterKeySize)
+		unixKeyStoreMu.Unlock()
+
+		deleteMasterKey(dataDir)
+
+		unixKeyStoreMu.RLock()
+		_, cached := masterKeyCache[cacheKey]
+		unixKeyStoreMu.RUnlock()
+		if cached {
+			t.Fatal("masterKeyCache entry was not evicted when .storage-key.lock is a symlink")
+		}
+		if store.deleteCalls != 0 {
+			t.Fatalf("expected 0 lockless store.deleteKey calls when lock is symlink, got %d", store.deleteCalls)
+		}
+	})
+}
+
+func TestPersistDesktopLogEntriesGuardDoesNotRecreateMasterKeyAfterStop(t *testing.T) {
+	stubAuditSources(t, nil, winINetProxyConfig{})
+	store := newMemoryKeyStore()
+	defer setUnixKeyStore(store)()
+
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	writeDesktopProfile(t, dirs, account)
+	seedDesktopAuthMember(t, dirs, now)
+
+	root := filepath.Join(dirs.roaming, "Antigravity")
+	respID := "resp-unix-no-key-resurrect-1"
+	writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-2*time.Minute), respID))
+
+	members, _, err := dirs.loadMemberships()
+	if err != nil {
+		t.Fatalf("loadMemberships: %v", err)
+	}
+	_, slot, ok := members.slotForLogin(account)
+	if !ok {
+		t.Fatal("expected membership slot before stop")
+	}
+	guard := func() error { return dirs.guard(slot.Member, account, now) }
+
+	if st := dirs.stopWithConsent(true); st.State != "off" {
+		t.Fatalf("stopWithConsent failed: %+v", st)
+	}
+	if masterKeyPresent(dirs.data) {
+		t.Fatal("expected master key to be deleted after stopWithConsent")
+	}
+	createsAfterStop := store.createCalls
+
+	verified := map[string]time.Time{
+		respID: now.Add(-2 * time.Minute),
+	}
+	if err := dirs.persistDesktopLogEntries(context.Background(), root, guard, account, anchorBinding(account), verified, now); err == nil {
+		t.Fatal("expected stale persistDesktopLogEntries to fail guard after stop")
+	}
+	if _, err := os.Stat(filepath.Join(dirs.data, anchorFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("anchors.json recreated after stop: %v", err)
+	}
+	if store.createCalls != createsAfterStop || masterKeyPresent(dirs.data) {
+		t.Fatalf("master key was recreated after stop: createCalls=%d (was %d), present=%v", store.createCalls, createsAfterStop, masterKeyPresent(dirs.data))
 	}
 }
