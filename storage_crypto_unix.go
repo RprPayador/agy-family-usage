@@ -469,8 +469,28 @@ func getOrCreateMasterKeyLocked(dataDir string) ([]byte, error) {
 	return key, nil
 }
 
+func evictMasterKeyCache(cacheKey string) {
+	unixKeyStoreMu.Lock()
+	if old, ok := masterKeyCache[cacheKey]; ok {
+		zeroBytes(old)
+		delete(masterKeyCache, cacheKey)
+	}
+	unixKeyStoreMu.Unlock()
+}
+
 func deleteMasterKey(dataDir string) {
 	cacheKey := canonicalDataDir(dataDir)
+	if validateExistingDataDir(dataDir) != nil {
+		evictMasterKeyCache(cacheKey)
+		return
+	}
+	unlock, lockErr := acquireStorageKeyLock(dataDir)
+	if lockErr != nil {
+		evictMasterKeyCache(cacheKey)
+		return
+	}
+	defer unlock()
+
 	unixKeyStoreMu.Lock()
 	store := unixKeyStore
 	if old, ok := masterKeyCache[cacheKey]; ok {
@@ -481,4 +501,7 @@ func deleteMasterKey(dataDir string) {
 	if store != nil {
 		_ = store.deleteKey(dataDir)
 	}
+	// Evict again before releasing .storage-key.lock in case a concurrent
+	// lockless loadKey fast-path repopulated the cache while deleteKey ran.
+	evictMasterKeyCache(cacheKey)
 }

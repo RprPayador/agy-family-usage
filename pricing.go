@@ -38,6 +38,7 @@ type price struct {
 	rate
 	Tiers           []json.RawMessage
 	ContextOver200k json.RawMessage `json:"context_over_200k"`
+	external        bool
 }
 
 func isClaudeModel(id string) bool {
@@ -164,12 +165,14 @@ func loadPrices(cache string) catalog {
 			continue
 		}
 		for id, model := range provider.Models {
-			if !strings.HasPrefix(id, prefix) {
+			normID := normalize(id)
+			if !strings.HasPrefix(normID, prefix) {
 				continue
 			}
 			// Bundled prices.json is authoritative for all known models;
-			// never let unsigned external models.json entries overwrite them.
-			if _, exists := prices[id]; exists {
+			// never let unsigned external models.json entries shadow them via
+			// exact keys, aliases, suffixes, date snapshots, or prefix fallbacks.
+			if _, ok := prices.resolve(normID, false); ok {
 				continue
 			}
 			// Never let an invalid, negative, extreme, or incomplete models.json
@@ -177,7 +180,9 @@ func loadPrices(cache string) catalog {
 			if !model.Cost.valid() {
 				continue
 			}
-			prices[id] = model.Cost
+			entry := model.Cost
+			entry.external = true
+			prices[normID] = entry
 		}
 	}
 	priceCacheMu.Lock()
@@ -191,29 +196,73 @@ func loadPrices(cache string) catalog {
 	return prices
 }
 
-func (prices catalog) forCall(row call) rate {
-	raw := normalize(row.Model)
-	id := familyID(row.Model)
-	base, ok := prices[raw]
-	if !ok {
-		base, ok = prices[id]
+// resolve looks up model in prices using the full resolution chain, restricted
+// to entries matching the requested external flag.
+func (prices catalog) resolve(model string, external bool) (price, bool) {
+	lookup := func(key string) (price, bool) {
+		if key == "" {
+			return price{}, false
+		}
+		p, ok := prices[key]
+		if !ok || p.external != external {
+			return price{}, false
+		}
+		return p, true
 	}
-	if !ok {
-		if stripped := snapshotDateSuffix.ReplaceAllString(id, ""); stripped != id {
-			base, ok = prices[stripped]
+
+	raw := normalize(model)
+	id := familyID(model)
+	if base, ok := lookup(raw); ok {
+		return base, true
+	}
+	if base, ok := lookup(id); ok {
+		return base, true
+	}
+
+	candidates := []string{id}
+	if stripped := snapshotDateSuffix.ReplaceAllString(id, ""); stripped != id {
+		if base, ok := lookup(stripped); ok {
+			return base, true
+		}
+		candidates = append(candidates, stripped)
+		if canon := familyID(stripped); canon != "" && canon != stripped && canon != id {
+			if base, ok := lookup(canon); ok {
+				return base, true
+			}
+			candidates = append(candidates, canon)
 		}
 	}
-	if !ok && strings.HasPrefix(id, "gemini-4-carbon-") {
-		base, ok = prices["gemini-4-carbon"]
+
+	for _, cand := range candidates {
+		if strings.HasPrefix(cand, "gemini-4-carbon-") {
+			if base, ok := lookup("gemini-4-carbon"); ok {
+				return base, true
+			}
+		}
+		if cand == "gemini-4-helium" {
+			if base, ok := lookup("gemini-helium"); ok {
+				return base, true
+			}
+		}
+		if cand == "gemini-helium" {
+			if base, ok := lookup("gemini-4-helium"); ok {
+				return base, true
+			}
+		}
+		if strings.HasPrefix(cand, "claude-mythos-") {
+			if base, ok := lookup("claude-fable-" + strings.TrimPrefix(cand, "claude-mythos-")); ok {
+				return base, true
+			}
+		}
 	}
-	if !ok && id == "gemini-4-helium" {
-		base, ok = prices["gemini-helium"]
-	}
-	if !ok && id == "gemini-helium" {
-		base, ok = prices["gemini-4-helium"]
-	}
-	if !ok && strings.HasPrefix(id, "claude-mythos-") {
-		base, ok = prices["claude-fable-"+strings.TrimPrefix(id, "claude-mythos-")]
+	return price{}, false
+}
+
+func (prices catalog) forCall(row call) rate {
+	id := familyID(row.Model)
+	base, ok := prices.resolve(row.Model, false)
+	if !ok {
+		base, ok = prices.resolve(row.Model, true)
 	}
 	if !ok || !base.rate.valid() {
 		return rate{}

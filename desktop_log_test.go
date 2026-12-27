@@ -1838,3 +1838,184 @@ func TestDesktopAnchorPersistenceBlockedByProxyEnvOrHostsHijack(t *testing.T) {
 		})
 	}
 }
+
+func TestPersistDesktopLogEntriesGuardBlocksAfterFullAndSingleSlotStop(t *testing.T) {
+	stubAuditSources(t, nil, winINetProxyConfig{})
+
+	t.Run("full stop rejects stale persistDesktopLogEntries and skips seenLogs", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+		seedDesktopAuthMember(t, dirs, now)
+
+		root := filepath.Join(dirs.roaming, "Antigravity")
+		respID := "resp-stale-full-stop-001"
+		writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-2*time.Minute), respID))
+
+		store, _, err := dirs.loadMemberships()
+		if err != nil {
+			t.Fatalf("loadMemberships: %v", err)
+		}
+		_, slot, ok := store.slotForLogin(account)
+		if !ok {
+			t.Fatal("expected membership slot before stop")
+		}
+		member := slot.Member
+		guard := func() error { return dirs.guard(member, account, now) }
+
+		// Confirm initial log proof persistence works while member is active.
+		seen := map[string]desktopLogStamp{}
+		if err := dirs.persistDesktopLogProofs(now, seen); err != nil {
+			t.Fatalf("initial persistDesktopLogProofs failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dirs.data, anchorFile)); err != nil {
+			t.Fatalf("expected anchors.json before stop: %v", err)
+		}
+
+		// Execute full logout.
+		if st := dirs.stopWithConsent(true); st.State != "off" {
+			t.Fatalf("stopWithConsent failed: %+v", st)
+		}
+		if _, err := os.Stat(filepath.Join(dirs.data, anchorFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("anchors.json still exists after stop: %v", err)
+		}
+
+		// A stale persistDesktopLogEntries call with the pre-stop guard must fail
+		// and must not recreate anchors.json even though desktop login is unchanged.
+		verified := map[string]time.Time{
+			respID: now.Add(-2 * time.Minute),
+		}
+		if err := dirs.persistDesktopLogEntries(context.Background(), root, guard, account, anchorBinding(account), verified, now); err == nil {
+			t.Fatal("expected stale persistDesktopLogEntries to fail guard after full stop")
+		}
+		if _, err := os.Stat(filepath.Join(dirs.data, anchorFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("anchors.json was recreated after full stop: %v", err)
+		}
+
+		// Calling persistDesktopLogProofs after stop must also fail without updating seenLogs.
+		postStopSeen := map[string]desktopLogStamp{}
+		if err := dirs.persistDesktopLogProofs(now, postStopSeen); err == nil {
+			t.Fatal("expected persistDesktopLogProofs to fail after full stop")
+		}
+		if len(postStopSeen) != 0 {
+			t.Fatalf("persistDesktopLogProofs updated seenLogs after stop: %+v", postStopSeen)
+		}
+	})
+
+	t.Run("single-slot stop rejects stale persistDesktopLogEntries and preserves remaining slot", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+
+		const acctA = "alice@example.invalid"
+		const acctB = "bob@example.invalid"
+
+		famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-log-guard")
+		srvA := httptest.NewServer(famA)
+		t.Cleanup(srvA.Close)
+
+		famB := newFakeFamilyForAccount(now, acctB, "FamilyB", "fam-b-log-guard")
+		srvB := httptest.NewServer(famB)
+		t.Cleanup(srvB.Close)
+
+		root := filepath.Join(dirs.roaming, "Antigravity")
+
+		// Join Account A and persist an anchor proof for A.
+		stubIdentity(t, acctA)
+		writeDesktopProfile(t, dirs, acctA)
+		inviteA := srvA.URL + "#" + famA.secret + famA.permit.Code
+		if st, err := dirs.join(inviteA, scope{CLI: true, Desktop: true}); err != nil || st.State != "waiting" {
+			t.Fatalf("join A failed: st=%+v err=%v", st, err)
+		}
+		writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-3*time.Minute), "resp-slot-a-initial-0001"))
+		if err := dirs.persistDesktopLogProofs(now, map[string]desktopLogStamp{}); err != nil {
+			t.Fatalf("persistDesktopLogProofs A failed: %v", err)
+		}
+
+		// Join Account B and persist an anchor proof for B.
+		stubIdentity(t, acctB)
+		writeDesktopProfile(t, dirs, acctB)
+		inviteB := srvB.URL + "#" + famB.secret + famB.permit.Code
+		if st, err := dirs.join(inviteB, scope{CLI: true, Desktop: true}); err != nil || st.State != "waiting" {
+			t.Fatalf("join B failed: st=%+v err=%v", st, err)
+		}
+		writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-2*time.Minute), "resp-slot-b-initial-0001"))
+		if err := dirs.persistDesktopLogProofs(now, map[string]desktopLogStamp{}); err != nil {
+			t.Fatalf("persistDesktopLogProofs B failed: %v", err)
+		}
+
+		// Switch desktop back to Account A and capture A's member & guard before stopping slot A.
+		stubIdentity(t, acctA)
+		writeDesktopProfile(t, dirs, acctA)
+		store, _, err := dirs.loadMemberships()
+		if err != nil {
+			t.Fatalf("loadMemberships: %v", err)
+		}
+		_, slotA, ok := store.slotForLogin(acctA)
+		if !ok {
+			t.Fatal("expected slot A before single-slot stop")
+		}
+		guardA := func() error { return dirs.guard(slotA.Member, acctA, now) }
+
+		// Remove only slot A via stopTargetWithConsent.
+		if st := dirs.stopTargetWithConsent(true, acctA, false); st.State != "off" {
+			t.Fatalf("stopTargetWithConsent(A) failed: %+v", st)
+		}
+
+		// Stale persistDesktopLogEntries for A must fail guard and not resurrect A's anchor account.
+		verifiedA := map[string]time.Time{
+			"resp-slot-a-stale-000002": now.Add(-time.Minute),
+		}
+		if err := dirs.persistDesktopLogEntries(context.Background(), root, guardA, acctA, anchorBinding(acctA), verifiedA, now); err == nil {
+			t.Fatal("expected stale persistDesktopLogEntries to fail guard after single-slot stop")
+		}
+
+		book := dirs.loadAnchors()
+		if _, leaked := book.Accounts[anchorBinding(acctA)]; leaked {
+			t.Fatalf("slot A anchor account was resurrected after single-slot stop: %+v", book.Accounts[anchorBinding(acctA)])
+		}
+		acctBAnchor, okB := book.Accounts[anchorBinding(acctB)]
+		if !okB || len(acctBAnchor.Proofs) == 0 {
+			t.Fatalf("slot B anchor proofs were not preserved after stopping slot A: %+v", book.Accounts)
+		}
+	})
+
+	t.Run("concurrent persistDesktopLogProofs and stop completes without deadlock", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+		seedDesktopAuthMember(t, dirs, now)
+		writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-2*time.Minute), "resp-conc-stop-log-00001"))
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for range 5 {
+						_ = dirs.persistDesktopLogProofs(now, map[string]desktopLogStamp{})
+					}
+				}()
+			}
+			if st := dirs.stopWithConsent(true); st.State != "off" {
+				t.Errorf("concurrent stopWithConsent failed: %+v", st)
+			}
+			wg.Wait()
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("concurrent persistDesktopLogProofs and stopWithConsent deadlocked")
+		}
+
+		// After all concurrent workers and stop finish, anchors.json must not exist.
+		if _, err := os.Stat(filepath.Join(dirs.data, anchorFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("anchors.json resurrected during concurrent stop: %v", err)
+		}
+	})
+}
