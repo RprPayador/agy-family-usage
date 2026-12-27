@@ -549,3 +549,258 @@ func TestAttestRedeemNegotiatesSessionSaltAndChallenge(t *testing.T) {
 		t.Fatalf("expected redeem challenge & salt cached, got nonce=%q salt=%q", nonce, cachedSalt)
 	}
 }
+
+func TestAttestSaltBindingDoesNotFallbackToStalePersistedSalt(t *testing.T) {
+	rep := testIntegrityReport()
+	prevIntegrity := integrityOverride
+	integrityOverride = func() integrityReport { return rep }
+	t.Cleanup(func() { integrityOverride = prevIntegrity })
+
+	t.Run("cached saltless challenge does not fall back to stale member.SessionSalt", func(t *testing.T) {
+		clearChallengeCache()
+		t.Cleanup(clearChallengeCache)
+
+		var member membership
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			if !verifyAttestHeadersOnServer(r, body, member, rep, "saltless-nonce-1", "") {
+				w.Header().Set(hdrIntegrityResult, "rejected")
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(member.Permit)
+		}))
+		t.Cleanup(srv.Close)
+
+		member = testAttestMember(srv.URL)
+		member.SessionSalt = "stale-redeem-salt-from-disk"
+		storeChallenge(member.sessionCacheKey(), "saltless-nonce-1", time.Now().Add(time.Minute), "", time.Now())
+
+		if err := member.check(context.Background()); err != nil {
+			t.Fatalf("expected saltless challenge to sign with empty salt instead of stale SessionSalt, got %v", err)
+		}
+	})
+
+	t.Run("cold start without cached nonce triggers 409 and retries with saltless challenge", func(t *testing.T) {
+		clearChallengeCache()
+		t.Cleanup(clearChallengeCache)
+
+		var calls atomic.Int32
+		var member membership
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			if calls.Add(1) == 1 {
+				if gotNonce := strings.TrimSpace(r.Header.Get(hdrAttestNonce)); gotNonce != "" {
+					t.Errorf("first cold-start hop should have empty nonce, got %q", gotNonce)
+				}
+				if !verifyAttestHeadersOnServer(r, body, member, rep, "", "") {
+					t.Errorf("first cold-start hop should sign without stale persisted salt")
+				}
+				w.Header().Set(hdrIntegrityResult, integrityChallengeRequired)
+				w.Header().Set(hdrChallenge, "server-restarted-saltless-nonce")
+				w.Header().Set(hdrChallengeExpires, strconv.FormatInt(time.Now().Add(3*time.Minute).Unix(), 10))
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			if !verifyAttestHeadersOnServer(r, body, member, rep, "server-restarted-saltless-nonce", "") {
+				w.Header().Set(hdrIntegrityResult, "rejected")
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(member.Permit)
+		}))
+		t.Cleanup(srv.Close)
+
+		member = testAttestMember(srv.URL)
+		member.SessionSalt = "stale-redeem-salt-from-disk"
+		if err := member.check(context.Background()); err != nil {
+			t.Fatalf("expected 409 auto-retry with saltless challenge to succeed, got %v", err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("expected 2 attempts (1 cold + 1 retry), got %d", got)
+		}
+	})
+
+	t.Run("409 returning saltless nonce clears stale in-memory salt", func(t *testing.T) {
+		clearChallengeCache()
+		t.Cleanup(clearChallengeCache)
+
+		var calls atomic.Int32
+		var member membership
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			if calls.Add(1) == 1 {
+				w.Header().Set(hdrIntegrityResult, integrityChallengeExpired)
+				w.Header().Set(hdrChallenge, "restarted-empty-salt-nonce")
+				w.Header().Set(hdrChallengeExpires, strconv.FormatInt(time.Now().Add(3*time.Minute).Unix(), 10))
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			if !verifyAttestHeadersOnServer(r, body, member, rep, "restarted-empty-salt-nonce", "") {
+				w.Header().Set(hdrIntegrityResult, "rejected")
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		t.Cleanup(srv.Close)
+
+		member = testAttestMember(srv.URL)
+		member.SessionSalt = "stale-persisted-salt"
+		storeChallenge(member.sessionCacheKey(), "old-nonce", time.Now().Add(time.Minute), "old-in-memory-salt", time.Now())
+
+		snap := snapshot{Basis: basis, At: time.Now().UnixMilli()}
+		if err := member.post(context.Background(), "/v1/usage", member.Upload, &snap, nil); err != nil {
+			t.Fatalf("expected 409 saltless retry to clear stale in-memory salt and succeed, got %v", err)
+		}
+	})
+}
+
+func TestAttestSessionSaltPersistedAndCrossProcessSynced(t *testing.T) {
+	clearChallengeCache()
+	t.Cleanup(clearChallengeCache)
+
+	rep := testIntegrityReport()
+	prevIntegrity := integrityOverride
+	integrityOverride = func() integrityReport { return rep }
+	t.Cleanup(func() { integrityOverride = prevIntegrity })
+
+	dataDir := t.TempDir()
+	testDirs := paths{data: dataDir, defaultData: dataDir}
+	prevLayout := sessionSaltLayout
+	sessionSaltLayout = func() (paths, error) { return testDirs, nil }
+	t.Cleanup(func() { sessionSaltLayout = prevLayout })
+
+	const login = "member@example.com"
+	prevIdentity := identitySource
+	identitySource = func() string { return login }
+	t.Cleanup(func() { identitySource = prevIdentity })
+
+	var mu sync.Mutex
+	currentSalt := "rotated-salt-after-restart-1"
+	activeNonce := ""
+	nonceSeq := 0
+	issueNonce := func() string {
+		nonceSeq++
+		activeNonce = "srv-nonce-" + strconv.Itoa(nonceSeq)
+		return activeNonce
+	}
+
+	var member membership
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+
+		switch r.URL.Path {
+		case "/v1/check":
+			gotNonce := strings.TrimSpace(r.Header.Get(hdrAttestNonce))
+			if gotNonce == "" || gotNonce != activeNonce {
+				next := issueNonce()
+				w.Header().Set(hdrIntegrityResult, integrityChallengeRequired)
+				w.Header().Set(hdrChallenge, next)
+				w.Header().Set(hdrChallengeExpires, strconv.FormatInt(time.Now().Add(3*time.Minute).Unix(), 10))
+				w.Header().Set(hdrChallengeSalt, currentSalt)
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			if !verifyAttestHeadersOnServer(r, body, member, rep, gotNonce, currentSalt) {
+				w.Header().Set(hdrIntegrityResult, "rejected")
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			next := issueNonce()
+			w.Header().Set(hdrChallenge, next)
+			w.Header().Set(hdrChallengeExpires, strconv.FormatInt(time.Now().Add(3*time.Minute).Unix(), 10))
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(member.Permit)
+		case "/v1/policy":
+			currentSalt = "rotated-salt-from-policy-2"
+			next := issueNonce()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(clientPolicy{
+				IntervalSeconds:    300,
+				UploadAllowed:      true,
+				Challenge:          next,
+				ChallengeExpiresAt: time.Now().Add(3 * time.Minute).Unix(),
+				ChallengeKeySalt:   currentSalt,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	nowMS := time.Now().UnixMilli()
+	salt := digest(strings.Repeat("e", 64))
+	code := proof(salt, login)[:16]
+	member = membership{
+		Server: srv.URL,
+		redemption: redemption{
+			Upload: strings.Repeat("a", 64),
+			Permit: permit{
+				Salt:  salt,
+				Code:  code,
+				From:  nowMS - week,
+				Until: nowMS + week,
+			},
+		},
+		SessionSalt: "initial-redeem-salt",
+	}
+	if err := testDirs.save(authorizationFile, member); err != nil {
+		t.Fatalf("save initial authorizationFile failed: %v", err)
+	}
+
+	// 1. Cold start -> 409 with rotated salt -> retry succeeds & persists rotated salt.
+	if err := member.check(context.Background()); err != nil {
+		t.Fatalf("check after restart failed: %v", err)
+	}
+	var reloaded membership
+	if err := testDirs.load(authorizationFile, &reloaded); err != nil {
+		t.Fatalf("reload authorizationFile failed: %v", err)
+	}
+	if reloaded.SessionSalt != "rotated-salt-after-restart-1" {
+		t.Fatalf("expected persisted SessionSalt %q, got %q", "rotated-salt-after-restart-1", reloaded.SessionSalt)
+	}
+
+	// dirs.guard must still succeed with the in-memory member whose SessionSalt rotated on disk.
+	if err := testDirs.guard(member, login, time.Now()); err != nil {
+		t.Fatalf("dirs.guard should tolerate SessionSalt rotation on disk, got %v", err)
+	}
+
+	// 2. Simulate new CLI process loading authorizationFile from disk and calling /v1/policy.
+	clearChallengeCache()
+	if _, err := reloaded.policy(context.Background(), clientKind, rep.Version, "sent"); err != nil {
+		t.Fatalf("policy in new process failed: %v", err)
+	}
+	var reloadedAfterPolicy membership
+	if err := testDirs.load(authorizationFile, &reloadedAfterPolicy); err != nil {
+		t.Fatalf("reload authorizationFile after policy failed: %v", err)
+	}
+	if reloadedAfterPolicy.SessionSalt != "rotated-salt-from-policy-2" {
+		t.Fatalf("expected persisted SessionSalt %q after policy, got %q", "rotated-salt-from-policy-2", reloadedAfterPolicy.SessionSalt)
+	}
+
+	// 3. Persistence failure degrades to memory-only without blocking requests.
+	prevSealer := storageSealer
+	storageSealer = func(data []byte, encrypt bool) ([]byte, error) {
+		if encrypt {
+			return nil, invalidStorage
+		}
+		return prevSealer(data, encrypt)
+	}
+	t.Cleanup(func() { storageSealer = prevSealer })
+
+	clearChallengeCache()
+	mu.Lock()
+	currentSalt = "memory-only-salt-3"
+	mu.Unlock()
+	if err := reloadedAfterPolicy.check(context.Background()); err != nil {
+		t.Fatalf("expected request to succeed when disk persistence fails, got %v", err)
+	}
+	if got := peekChallenge(reloadedAfterPolicy.sessionCacheKey()); got.SessionSalt != "memory-only-salt-3" || !got.SaltBound {
+		t.Fatalf("expected in-memory salt updated despite write failure, got %+v", got)
+	}
+}
