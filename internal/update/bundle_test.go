@@ -3,7 +3,6 @@
 package familyupdate
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -17,55 +16,6 @@ import (
 	"testing"
 	"time"
 )
-
-func buildSignedZipFixture(t *testing.T, ver string, exeData []byte, priv ed25519.PrivateKey, mutate func(map[string][]byte)) (Release, []byte) {
-	t.Helper()
-	stage := t.TempDir()
-	platform := PlatformID()
-	exeName := BinaryNameForPlatform(platform)
-	files := map[string][]byte{
-		exeName:           exeData,
-		"hooks.json":      []byte(`{"agy-family-usage":{"SessionStart":[]}}`),
-		"mcp_config.json": []byte(`{"mcpServers":{}}`),
-		"plugin.json":     []byte(`{"name":"agy-usage","version":"` + ver + `"}`),
-	}
-	for name, body := range files {
-		if err := os.WriteFile(filepath.Join(stage, name), body, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	m, err := SignManifestFor(stage, "agy", ver, platform, priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mRaw, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	files["manifest.json"] = mRaw
-	if mutate != nil {
-		mutate(files)
-	}
-	rel, err := DescribeFor(platform, "agy", ver, bytes.NewReader(exeData), priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	for name, body := range files {
-		fw, err := zw.Create(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := fw.Write(body); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return rel, buf.Bytes()
-}
 
 func TestInstallWritesPerVersionDescriptorAndInstallBundleSwapsLiveExe(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)

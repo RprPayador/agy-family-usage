@@ -740,8 +740,11 @@ function Test-StagedManifest {
         throw 'manifest.json files 清单缺失'
     }
 
-    $fileMap = @{}
+    $fileMap = New-Object 'System.Collections.Hashtable' ([System.StringComparer]::Ordinal)
     foreach ($prop in $manifest.files.PSObject.Properties) {
+        if ($fileMap.ContainsKey($prop.Name)) {
+            throw "manifest.json 包含重复文件条目: $($prop.Name)"
+        }
         $fileMap[$prop.Name] = $prop.Value
     }
     if ($fileMap.Count -eq 0 -or $fileMap.Count -gt 64) {
@@ -796,6 +799,36 @@ function Test-StagedManifest {
     $pubBytes = ConvertFrom-HexBytes -Hex $pubHex
     $sigBytes = ConvertFrom-HexBytes -Hex $manifest.signature.Trim()
 
+    $expectedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($name in $names) {
+        [void]$expectedSet.Add($name)
+    }
+    [void]$expectedSet.Add('manifest.json')
+    $optionalDocSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    [void]$optionalDocSet.Add('README.md')
+    [void]$optionalDocSet.Add('LICENSE')
+
+    $actualEntries = @(Get-ChildItem -LiteralPath $PayloadDir -Force)
+    $actualSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($item in $actualEntries) {
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "解压目录包含未在 manifest.json 中声明的符号链接或重解析点: $($item.Name)"
+        }
+        if ($item.PSIsContainer) {
+            throw "解压目录包含未在 manifest.json 中声明的额外子目录: $($item.Name)"
+        }
+        if (-not $expectedSet.Contains($item.Name) -and -not $optionalDocSet.Contains($item.Name)) {
+            throw "解压目录包含未在 manifest.json 中声明的额外文件: $($item.Name)"
+        }
+        if ($expectedSet.Contains($item.Name)) {
+            [void]$actualSet.Add($item.Name)
+        }
+    }
+    if ($actualSet.Count -ne $expectedSet.Count) {
+        $missingNames = @($expectedSet | Where-Object { -not $actualSet.Contains($_) })
+        throw "解压目录文件集合与 manifest.json 不一致，缺少文件: $($missingNames -join ', ')"
+    }
+
     if (-not [AgyEd25519Verifier]::Verify($pubBytes, $msgBytes, $sigBytes)) {
         throw 'Ed25519 签名验证失败（安装包可能已被篡改或非官方签名构建）'
     }
@@ -826,12 +859,16 @@ function Test-StagedManifest {
         }
     }
 
+    [string[]]$verifiedFiles = @($expectedSet)
+    [Array]::Sort($verifiedFiles, [System.StringComparer]::Ordinal)
+
     return [PSCustomObject]@{
-        Version      = $manifest.version
-        Platform     = $manifest.platform
-        ManifestHash = $computedHash
-        FileCount    = $names.Count
-        BinarySha256 = $exeSha
+        Version       = $manifest.version
+        Platform      = $manifest.platform
+        ManifestHash  = $computedHash
+        FileCount     = $names.Count
+        BinarySha256  = $exeSha
+        VerifiedFiles = $verifiedFiles
     }
 }
 
@@ -1253,9 +1290,15 @@ try {
 
             $PayloadDir = $StageDir
             if (-not (Test-Path -LiteralPath (Join-Path $StageDir 'plugin.json'))) {
-                $subDirs = @(Get-ChildItem -LiteralPath $StageDir -Directory)
-                if ($subDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $subDirs[0].FullName 'plugin.json'))) {
-                    $PayloadDir = $subDirs[0].FullName
+                $stageEntries = @(Get-ChildItem -LiteralPath $StageDir -Force)
+                if ($stageEntries.Count -eq 1 -and $stageEntries[0].PSIsContainer -and (($stageEntries[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and (Test-Path -LiteralPath (Join-Path $stageEntries[0].FullName 'plugin.json'))) {
+                    $PayloadDir = $stageEntries[0].FullName
+                } elseif ($stageEntries.Count -gt 1) {
+                    $wrapperDirs = @($stageEntries | Where-Object { $_.PSIsContainer -and (($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and (Test-Path -LiteralPath (Join-Path $_.FullName 'plugin.json')) })
+                    if ($wrapperDirs.Count -ge 1) {
+                        $extraTopNames = @($stageEntries | Where-Object { $_.FullName -ne $wrapperDirs[0].FullName } | ForEach-Object { $_.Name })
+                        throw "压缩包顶层目录包含未在 manifest.json 中声明的额外文件或子目录: $($extraTopNames -join ', ')"
+                    }
                 }
             }
 
@@ -1329,7 +1372,11 @@ try {
         Remove-Item -LiteralPath $TargetDir -Recurse -Force
     }
     [IO.Directory]::CreateDirectory($TargetDir) | Out-Null
-    Copy-Item -Path (Join-Path $verified.PayloadDir '*') -Destination $TargetDir -Recurse -Force
+    foreach ($fileName in $verified.ManifestInfo.VerifiedFiles) {
+        $srcFile = Join-Path $verified.PayloadDir $fileName
+        $dstFile = Join-Path $TargetDir $fileName
+        Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+    }
     Write-Output '[完成] 插件文件已通过 Ed25519 验签并完成部署。'
 
     if (-not $AgyExe) {
