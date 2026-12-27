@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1490,4 +1494,328 @@ func TestRecordDesktopAtRejectsForeignPrefixAndBoundaries(t *testing.T) {
 			})
 		}
 	})
+}
+
+func seedDesktopAuthMember(t *testing.T, dirs paths, now time.Time) {
+	t.Helper()
+	member := membership{
+		Server: "https://example.invalid",
+		Scope:  scope{CLI: true, Desktop: true},
+		redemption: redemption{
+			Permit: testPermit(now),
+			Upload: strings.Repeat("d", 64),
+		},
+	}
+	if err := dirs.save(authorizationFile, member); err != nil {
+		t.Fatalf("save authorization: %v", err)
+	}
+}
+
+func TestPersistDesktopLogProofsPreservesExistingAnchorsWithoutDeadlock(t *testing.T) {
+	stubAuditSources(t, nil, winINetProxyConfig{})
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	writeDesktopProfile(t, dirs, account)
+	seedDesktopAuthMember(t, dirs, now)
+
+	// Pre-seed anchors.json with existing Pending and Proofs entries.
+	existingPendingKey := digest("existing-pending-key")
+	existingProofID := digest("resp-existing-proof-0001")
+	seedBook := anchorBook{
+		Login: anchorBinding(account),
+		Pending: map[string]desktopInvocation{
+			existingPendingKey: {
+				Started: now.Add(-5 * time.Minute).UnixNano(),
+				Bytes:   256,
+				Prefix:  digest("existing-prefix"),
+			},
+		},
+		Proofs: map[string]desktopProof{
+			existingProofID: {
+				Owner: digest(existingProofID + account),
+				From:  now.Add(-10 * time.Minute).UnixNano(),
+				At:    now.Add(-9 * time.Minute).UnixNano(),
+				Until: now.Add(-8 * time.Minute).UnixNano(),
+			},
+		},
+	}
+	if err := dirs.save(anchorFile, seedBook); err != nil {
+		t.Fatalf("seed anchors.json: %v", err)
+	}
+
+	newRespID := "resp-new-log-proof-00001"
+	writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-2*time.Minute), newRespID))
+
+	start := time.Now()
+	if err := dirs.persistDesktopLogProofs(now, map[string]desktopLogStamp{}); err != nil {
+		t.Fatalf("persistDesktopLogProofs failed: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed >= time.Second {
+		t.Fatalf("persistDesktopLogProofs blocked for %v (expected < 1s; possible lock self-deadlock)", elapsed)
+	}
+
+	book := dirs.loadAnchors()
+	if book.Login != anchorBinding(account) {
+		t.Fatalf("unexpected anchor login binding: got %q, want %q", book.Login, anchorBinding(account))
+	}
+	if _, ok := book.Pending[existingPendingKey]; !ok {
+		t.Fatalf("existing Pending entry was wiped by persistDesktopLogProofs: %+v", book.Pending)
+	}
+	if _, ok := book.Proofs[existingProofID]; !ok {
+		t.Fatalf("existing Proof entry was wiped by persistDesktopLogProofs: %+v", book.Proofs)
+	}
+	if p, ok := book.Proofs[digest(newRespID)]; !ok || !p.LogEvent {
+		t.Fatalf("new desktop log proof missing after persistDesktopLogProofs: ok=%v proof=%+v", ok, p)
+	}
+}
+
+func TestPersistDesktopLogProofsEncryptsAnchorsAndFailsClosedOnTamper(t *testing.T) {
+	stubAuditSources(t, nil, winINetProxyConfig{})
+	stubAuthenticatedSealer(t)
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	writeDesktopProfile(t, dirs, account)
+	seedDesktopAuthMember(t, dirs, now)
+
+	// Start from a legacy plaintext anchors.json to also verify automatic migration.
+	legacyProofID := digest("resp-legacy-plain-000001")
+	legacyBook := anchorBook{
+		Login:   anchorBinding(account),
+		Pending: map[string]desktopInvocation{},
+		Proofs: map[string]desktopProof{
+			legacyProofID: {
+				Owner: digest(legacyProofID + account),
+				From:  now.Add(-15 * time.Minute).UnixNano(),
+				At:    now.Add(-14 * time.Minute).UnixNano(),
+				Until: now.Add(-13 * time.Minute).UnixNano(),
+			},
+		},
+	}
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(dirs.data, anchorFile), legacyBook); err != nil {
+		t.Fatal(err)
+	}
+
+	newRespID := "resp-encrypted-log-00001"
+	writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-2*time.Minute), newRespID))
+
+	if err := dirs.persistDesktopLogProofs(now, map[string]desktopLogStamp{}); err != nil {
+		t.Fatalf("persistDesktopLogProofs failed: %v", err)
+	}
+
+	anchorPath := filepath.Join(dirs.data, anchorFile)
+	raw, err := os.ReadFile(anchorPath)
+	if err != nil {
+		t.Fatalf("read anchors.json: %v", err)
+	}
+	if json.Valid(raw) {
+		t.Fatal("anchors.json written by persistDesktopLogProofs is plaintext JSON")
+	}
+	if runtime.GOOS != "windows" && !bytes.HasPrefix(raw, []byte{'A', 'G', 'Y', 'E', 'N', 'V', 0x00}) {
+		t.Fatalf("expected Unix AEAD envelope header on anchors.json, got prefix %x", raw[:min(len(raw), 8)])
+	}
+	for _, needle := range []string{`"proofs"`, `"pending"`, `"login"`, digest(newRespID), legacyProofID} {
+		if strings.Contains(string(raw), needle) {
+			t.Fatalf("anchors.json leaked plaintext token %q on disk", needle)
+		}
+	}
+
+	// Valid ciphertext loads both legacy migrated proof and new log proof.
+	book := dirs.loadAnchors()
+	if _, ok := book.Proofs[legacyProofID]; !ok {
+		t.Fatalf("legacy proof lost during encrypted migration: %+v", book.Proofs)
+	}
+	if _, ok := book.Proofs[digest(newRespID)]; !ok {
+		t.Fatalf("new log proof missing from encrypted anchors.json: %+v", book.Proofs)
+	}
+
+	// Tamper with ciphertext and confirm loadAnchors fails closed.
+	flipLastByte(t, anchorPath)
+	tampered := dirs.loadAnchors()
+	if len(tampered.Proofs) != 0 || len(tampered.Pending) != 0 || tampered.Login != "" {
+		t.Fatalf("tampered anchors.json loaded instead of failing closed: %+v", tampered)
+	}
+}
+
+func TestPersistDesktopLogProofsAndRecordDesktopAtGuardedConcurrency(t *testing.T) {
+	stubAuditSources(t, nil, winINetProxyConfig{})
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	writeDesktopProfile(t, dirs, account)
+	seedDesktopAuthMember(t, dirs, now)
+
+	root := filepath.Join(dirs.roaming, "Antigravity")
+	logIDs := []string{
+		"resp-conc-log-proof-0001",
+		"resp-conc-log-proof-0002",
+		"resp-conc-log-proof-0003",
+	}
+	var logBuilder strings.Builder
+	for i, id := range logIDs {
+		logBuilder.WriteString(desktopResponseLine(now.Add(-time.Duration(i+1)*time.Minute), id))
+	}
+	writeDesktopLog(t, dirs, logBuilder.String())
+
+	const workers = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*2)
+	for i := range workers {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- dirs.persistDesktopLogProofs(now, map[string]desktopLogStamp{})
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- dirs.recordDesktopAtGuarded(
+				context.Background(),
+				root,
+				nil,
+				account,
+				fmt.Sprintf("conv-conc-guard-%d", i),
+				i,
+				0,
+				"PreInvocation",
+				now,
+			)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent desktop anchor operation failed: %v", err)
+		}
+	}
+
+	finalBook := dirs.loadAnchors()
+	for _, id := range logIDs {
+		if _, ok := finalBook.Proofs[digest(id)]; !ok {
+			t.Fatalf("lost concurrent desktop log proof %s; proofs=%+v", id, finalBook.Proofs)
+		}
+	}
+	for i := range workers {
+		key := digest(root + "\x00" + fmt.Sprintf("conv-conc-guard-%d", i) + "\x00" + fmt.Sprintf("%d", i) + "\x000")
+		if _, ok := finalBook.Pending[key]; !ok {
+			t.Fatalf("lost concurrent PreInvocation pending entry %d; pending=%+v", i, finalBook.Pending)
+		}
+	}
+}
+
+func TestDesktopAnchorPersistenceBlockedByProxyEnvOrHostsHijack(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T)
+	}{
+		{
+			name: "endpoint-override-env",
+			setup: func(t *testing.T) {
+				stubAuditSources(t, nil, winINetProxyConfig{})
+				t.Setenv("CODE_ASSIST_ENDPOINT", "https://proxy.example.invalid")
+			},
+		},
+		{
+			name: "hosts-hijack",
+			setup: func(t *testing.T) {
+				stubAuditSources(t, []byte("127.0.0.1 daily-cloudcode-pa.googleapis.com\n"), winINetProxyConfig{})
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			dirs := testPaths(t)
+			stubIdentity(t, account)
+			writeDesktopProfile(t, dirs, account)
+			seedDesktopAuthMember(t, dirs, now)
+
+			root := filepath.Join(dirs.roaming, "Antigravity")
+			writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-2*time.Minute), "resp-blocked-proxy-00001"))
+
+			tc.setup(t)
+
+			seen := map[string]desktopLogStamp{}
+			if err := dirs.persistDesktopLogProofs(now, seen); !errors.Is(err, proxyEnvBlocked) {
+				t.Fatalf("persistDesktopLogProofs: got err=%v, want %v", err, proxyEnvBlocked)
+			}
+			if len(seen) != 0 {
+				t.Fatalf("persistDesktopLogProofs updated seenLogs while blocked: %+v", seen)
+			}
+			if err := dirs.recordDesktopAtGuarded(context.Background(), root, nil, account, "conv-blocked", 1, 0, "PreInvocation", now); !errors.Is(err, proxyEnvBlocked) {
+				t.Fatalf("recordDesktopAtGuarded: got err=%v, want %v", err, proxyEnvBlocked)
+			}
+			row := call{
+				ID:          "resp-blocked-proxy-00001",
+				Model:       "gemini-4-neon-d",
+				Began:       now.Add(-3 * time.Minute),
+				At:          now.Add(-2 * time.Minute),
+				End:         now.Add(-1 * time.Minute),
+				DesktopRoot: root,
+				tokens:      tokens{Input: 1000, Output: 200},
+			}
+			if err := dirs.persistDesktopProofsContext(context.Background(), account, map[string]call{row.ID: row}, now); !errors.Is(err, proxyEnvBlocked) {
+				t.Fatalf("persistDesktopProofsContext: got err=%v, want %v", err, proxyEnvBlocked)
+			}
+			if _, err := os.Stat(filepath.Join(dirs.data, anchorFile)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected anchors.json not to be created while blocked, stat err=%v", err)
+			}
+
+			// Verify existing anchors.json is not modified while blocked either.
+			stubAuditSources(t, nil, winINetProxyConfig{})
+			t.Setenv("CODE_ASSIST_ENDPOINT", "")
+			seedBook := anchorBook{
+				Login:   anchorBinding(account),
+				Pending: map[string]desktopInvocation{},
+				Proofs: map[string]desktopProof{
+					digest("resp-preexisting-ok-0001"): {
+						Owner: digest(digest("resp-preexisting-ok-0001") + account),
+						From:  now.Add(-10 * time.Minute).UnixNano(),
+						At:    now.Add(-9 * time.Minute).UnixNano(),
+						Until: now.Add(-8 * time.Minute).UnixNano(),
+					},
+				},
+			}
+			if err := dirs.save(anchorFile, seedBook); err != nil {
+				t.Fatal(err)
+			}
+			beforeRaw, err := os.ReadFile(filepath.Join(dirs.data, anchorFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			tc.setup(t)
+			if err := dirs.persistDesktopLogProofs(now, seen); !errors.Is(err, proxyEnvBlocked) {
+				t.Fatalf("persistDesktopLogProofs (existing anchors): got err=%v, want %v", err, proxyEnvBlocked)
+			}
+			if err := dirs.recordDesktopAtGuarded(context.Background(), root, nil, account, "conv-blocked-2", 2, 0, "PreInvocation", now); !errors.Is(err, proxyEnvBlocked) {
+				t.Fatalf("recordDesktopAtGuarded (existing anchors): got err=%v, want %v", err, proxyEnvBlocked)
+			}
+			afterRaw, err := os.ReadFile(filepath.Join(dirs.data, anchorFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(beforeRaw, afterRaw) {
+				t.Fatal("anchors.json was modified while proxy/hosts block was active")
+			}
+
+			// Once the block clears, seenLogs was not advanced so the log is scanned and persisted.
+			stubAuditSources(t, nil, winINetProxyConfig{})
+			t.Setenv("CODE_ASSIST_ENDPOINT", "")
+			if err := dirs.persistDesktopLogProofs(now, seen); err != nil {
+				t.Fatalf("persistDesktopLogProofs after unblock failed: %v", err)
+			}
+			if _, ok := dirs.loadAnchors().Proofs[digest("resp-blocked-proxy-00001")]; !ok {
+				t.Fatal("expected desktop log proof to be persisted after proxy block cleared")
+			}
+		})
+	}
 }
