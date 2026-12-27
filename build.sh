@@ -7,6 +7,8 @@ UPDATE_PUBLIC_KEY=""
 SIGNING_KEY=""
 ALLOW_UNSIGNED=0
 MANIFEST_SCHEMA="${AGY_MANIFEST_SCHEMA:-v2}"
+SERVER_MANIFEST_V2_READY="${AGY_SERVER_MANIFEST_V2_READY:-}"
+SERVER_REPO="${AGY_MAGPIE_SERVER_REPO:-}"
 PLATFORMS=("windows-amd64" "darwin-arm64" "darwin-amd64")
 
 while [[ $# -gt 0 ]]; do
@@ -15,6 +17,8 @@ while [[ $# -gt 0 ]]; do
     --public-key) UPDATE_PUBLIC_KEY="$2"; shift 2 ;;
     --signing-key) SIGNING_KEY="$2"; shift 2 ;;
     --manifest-schema) MANIFEST_SCHEMA="$2"; shift 2 ;;
+    --server-manifest-v2-ready) SERVER_MANIFEST_V2_READY=1; shift ;;
+    --server-repo) SERVER_REPO="$2"; shift 2 ;;
     --platforms) IFS=',' read -r -a PLATFORMS <<< "$2"; shift 2 ;;
     --allow-unsigned) ALLOW_UNSIGNED=1; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -34,6 +38,17 @@ VER="$(node -e 'const fs=require("fs");console.log(JSON.parse(fs.readFileSync("p
 if [[ -z "$SIGNING_KEY" && "$ALLOW_UNSIGNED" != "1" ]]; then
   echo "Release builds require --signing-key to generate signed manifest.json artifacts (pass --allow-unsigned only for local development builds)." >&2
   exit 1
+fi
+
+if [[ -n "$SIGNING_KEY" ]]; then
+  GATE_ARGS=(--version "$VER" --manifest-schema "$MANIFEST_SCHEMA")
+  if [[ "$SERVER_MANIFEST_V2_READY" == "1" || "$SERVER_MANIFEST_V2_READY" == "true" || "$SERVER_MANIFEST_V2_READY" == "TRUE" ]]; then
+    GATE_ARGS+=(--server-manifest-v2-ready)
+  fi
+  if [[ -n "$SERVER_REPO" ]]; then
+    GATE_ARGS+=(--server-repo "$SERVER_REPO")
+  fi
+  go run ./cmd/agy-release gate "${GATE_ARGS[@]}"
 fi
 
 if [[ -n "$SIGNING_KEY" && -z "$UPDATE_PUBLIC_KEY" ]]; then
