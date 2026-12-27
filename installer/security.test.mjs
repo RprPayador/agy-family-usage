@@ -651,6 +651,13 @@ test('install.ps1 contains all required security guardrails and --invite-stdin p
   assert.match(ps1, /join --invite-stdin --scope/);
   assert.match(ps1, /StandardInput\.WriteLine/);
   assert.match(ps1, /join --invite \$\(Format-Win32Arg/);
+
+  // Manifest v2 platform binding & v1 transition cutoff
+  assert.match(ps1, /\$ManifestSchemaV1\s*=\s*'agy-family-usage\/manifest\/v1'/);
+  assert.match(ps1, /\$ManifestSchemaV2\s*=\s*'agy-family-usage\/manifest\/v2'/);
+  assert.match(ps1, /\$ManifestV2MinVersion\s*=\s*'0\.4\.23'/);
+  assert.match(ps1, /function Test-ManifestV1Allowed/);
+  assert.match(ps1, /\$ManifestSchemaV2`n\$\(\$manifest\.client\)`n\$\(\$manifest\.version\)`n\$TargetPlatform`n\$exeSha`n\$computedHash`n/);
 });
 
 test('install.sh probes --invite-stdin capability and avoids bash here-string temp files', async () => {

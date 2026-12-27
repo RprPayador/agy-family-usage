@@ -34,7 +34,10 @@ const GITHUB_RELEASE_BASE =
 const OFFICIAL_PUBLIC_KEY =
   '3878f705a8b1f3c95e4b1436de7f3092c5d61b46d2a039bf8011835ef786da2e';
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
-const MANIFEST_SCHEMA = 'agy-family-usage/manifest/v1';
+const MANIFEST_SCHEMA_V1 = 'agy-family-usage/manifest/v1';
+const MANIFEST_SCHEMA_V2 = 'agy-family-usage/manifest/v2';
+const MANIFEST_SCHEMA = MANIFEST_SCHEMA_V2;
+const MANIFEST_V2_MIN_VERSION = '0.4.23';
 const MANIFEST_CLIENT = 'agy';
 const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB (aligned with internal/update/release.go Limit)
 const MAX_METADATA_BYTES = 1 * 1024 * 1024; // 1 MiB
@@ -1115,16 +1118,39 @@ async function extractZipToDir(zipPath, targetDir, target) {
   }
 }
 
-function isValidVersionParts(version) {
-  if (typeof version !== 'string') return false;
+function parseVersionParts(version) {
+  if (typeof version !== 'string') return null;
   const parts = version.split('.');
-  if (parts.length !== 3) return false;
+  if (parts.length !== 3) return null;
+  const nums = [];
   for (const part of parts) {
-    if (!part || part.length > 6 || !/^\d+$/.test(part)) return false;
+    if (!part || part.length > 6 || !/^\d+$/.test(part)) return null;
     const num = Number.parseInt(part, 10);
-    if (!Number.isSafeInteger(num) || num < 0 || String(num) !== part) return false;
+    if (!Number.isSafeInteger(num) || num < 0 || String(num) !== part) return null;
+    nums.push(num);
   }
-  return true;
+  return nums;
+}
+
+function isValidVersionParts(version) {
+  return parseVersionParts(version) !== null;
+}
+
+function compareVersionParts(a, b) {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+function isManifestV1Allowed(version, minV2Version = MANIFEST_V2_MIN_VERSION) {
+  const v = parseVersionParts(version);
+  if (!v) return false;
+  const cutoff = String(minV2Version || '').trim();
+  if (!cutoff) return true;
+  const minV = parseVersionParts(cutoff);
+  if (!minV) return false;
+  return compareVersionParts(v, minV) < 0;
 }
 
 async function computeRegularFileDigest(filePath) {
@@ -1184,7 +1210,7 @@ async function verifyStagedManifest(payloadDir, expectedVersion, target, publicK
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
     throw new Error('manifest.json 格式无效');
   }
-  if (manifest.schema !== MANIFEST_SCHEMA) {
+  if (manifest.schema !== MANIFEST_SCHEMA_V2 && manifest.schema !== MANIFEST_SCHEMA_V1) {
     throw new Error(`manifest.json schema 不匹配: ${manifest.schema}`);
   }
   if (manifest.client !== MANIFEST_CLIENT) {
@@ -1192,6 +1218,11 @@ async function verifyStagedManifest(payloadDir, expectedVersion, target, publicK
   }
   if (!isValidVersionParts(manifest.version) || manifest.version !== expectedVersion) {
     throw new Error(`manifest.json 版本不匹配: 期望 ${expectedVersion}，实际 ${manifest.version}`);
+  }
+  if (manifest.schema === MANIFEST_SCHEMA_V1 && !isManifestV1Allowed(manifest.version)) {
+    throw new Error(
+      `manifest.json 版本 ${manifest.version} 已强制要求 ${MANIFEST_SCHEMA_V2}，已拒绝 ${MANIFEST_SCHEMA_V1} 清单`
+    );
   }
   if (manifest.platform !== target.id) {
     throw new Error(`manifest.json 平台不匹配: 期望 ${target.id}，实际 ${manifest.platform}`);
@@ -1215,14 +1246,12 @@ async function verifyStagedManifest(payloadDir, expectedVersion, target, publicK
 
   // Canonical byte/ASCII lexicographical sort matching Go slices.Sort.
   const names = Object.keys(manifest.files).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  if (names.length === 0) {
-    throw new Error('manifest.json files 清单为空');
+  if (names.length === 0 || names.length > 64) {
+    throw new Error('manifest.json files 清单为空或条目数超限');
   }
 
-  const resolvedBase = path.resolve(payloadDir);
+  // Verify manifestHash and Ed25519 signature BEFORE hashing any files on disk.
   const manifestHasher = createHash('sha256');
-  const actualFiles = new Map();
-
   for (const name of names) {
     if (!isSafeArchiveEntryPath(name) || name.includes('/')) {
       throw new Error(`manifest.json 包含非法文件名: ${name}`);
@@ -1233,11 +1262,39 @@ async function verifyStagedManifest(payloadDir, expectedVersion, target, publicK
       typeof expected !== 'object' ||
       !Number.isInteger(expected.size) ||
       expected.size <= 0 ||
+      expected.size > MAX_DOWNLOAD_BYTES ||
       typeof expected.sha256 !== 'string' ||
       !/^[a-fA-F0-9]{64}$/.test(expected.sha256)
     ) {
       throw new Error(`manifest.json 文件条目无效: ${name}`);
     }
+    manifestHasher.update(`${name}:${expected.size}:${expected.sha256.toLowerCase()}\n`, 'utf8');
+  }
+
+  const computedHash = manifestHasher.digest('hex').toLowerCase();
+  if (computedHash !== manifest.manifestHash.toLowerCase()) {
+    throw new Error('manifest.json manifestHash 校验失败');
+  }
+
+  const exeSha = manifest.files[target.binaryName].sha256.toLowerCase();
+  const signPayload =
+    manifest.schema === MANIFEST_SCHEMA_V2
+      ? `${MANIFEST_SCHEMA_V2}\n${manifest.client}\n${manifest.version}\n${target.id}\n${exeSha}\n${computedHash}\n`
+      : `${MANIFEST_SCHEMA_V1}\n${manifest.client}\n${manifest.version}\n${exeSha}\n${computedHash}\n`;
+  const signMessage = Buffer.from(signPayload, 'utf8');
+  const pubKey = createPublicKey({
+    key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(pubHex, 'hex')]),
+    format: 'der',
+    type: 'spki',
+  });
+  const sigBuf = Buffer.from(manifest.signature.trim(), 'hex');
+  if (!cryptoVerify(null, signMessage, pubKey, sigBuf)) {
+    throw new Error('Ed25519 签名验证失败（安装包可能已被篡改或非官方签名构建）');
+  }
+
+  const resolvedBase = path.resolve(payloadDir);
+  for (const name of names) {
+    const expected = manifest.files[name];
     const fullPath = path.resolve(payloadDir, name);
     if (!fullPath.startsWith(`${resolvedBase}${path.sep}`)) {
       throw new Error(`manifest.json 文件路径越界: ${name}`);
@@ -1254,28 +1311,6 @@ async function verifyStagedManifest(payloadDir, expectedVersion, target, publicK
     if (digest.sha256 !== expected.sha256.toLowerCase()) {
       throw new Error(`文件 SHA-256 不匹配 (${name})`);
     }
-    actualFiles.set(name, digest);
-    manifestHasher.update(`${name}:${digest.size}:${digest.sha256}\n`, 'utf8');
-  }
-
-  const computedHash = manifestHasher.digest('hex').toLowerCase();
-  if (computedHash !== manifest.manifestHash.toLowerCase()) {
-    throw new Error('manifest.json manifestHash 校验失败');
-  }
-
-  const exeDigest = actualFiles.get(target.binaryName);
-  const signMessage = Buffer.from(
-    `${MANIFEST_SCHEMA}\n${manifest.client}\n${manifest.version}\n${exeDigest.sha256}\n${computedHash}\n`,
-    'utf8'
-  );
-  const pubKey = createPublicKey({
-    key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(pubHex, 'hex')]),
-    format: 'der',
-    type: 'spki',
-  });
-  const sigBuf = Buffer.from(manifest.signature.trim(), 'hex');
-  if (!cryptoVerify(null, signMessage, pubKey, sigBuf)) {
-    throw new Error('Ed25519 签名验证失败（安装包可能已被篡改或非官方签名构建）');
   }
 
   return {
@@ -1283,7 +1318,7 @@ async function verifyStagedManifest(payloadDir, expectedVersion, target, publicK
     platform: manifest.platform,
     manifestHash: computedHash,
     fileCount: names.length,
-    binarySha256: exeDigest.sha256,
+    binarySha256: exeSha,
   };
 }
 

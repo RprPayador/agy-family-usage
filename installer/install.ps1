@@ -22,7 +22,10 @@ $InstallerVersion = '0.4.21'
 $GitHubReleaseBase = 'https://github.com/RprPayador/agy-family-usage/releases/download'
 # Official 32-byte Ed25519 public key (hex) matching build.ps1 UpdatePublicKey.
 $OfficialPublicKey = '3878f705a8b1f3c95e4b1436de7f3092c5d61b46d2a039bf8011835ef786da2e'
-$ManifestSchema = 'agy-family-usage/manifest/v1'
+$ManifestSchemaV1 = 'agy-family-usage/manifest/v1'
+$ManifestSchemaV2 = 'agy-family-usage/manifest/v2'
+$ManifestSchema = $ManifestSchemaV2
+$ManifestV2MinVersion = '0.4.23'
 $ManifestClient = 'agy'
 $TargetPlatform = 'windows-amd64'
 $MaxDownloadBytes = 67108864L    # 64 MiB (aligned with internal/update/release.go Limit)
@@ -650,6 +653,40 @@ function Expand-ZipArchiveSafe {
     }
 }
 
+function ConvertTo-SemVerParts {
+    param([string]$Version)
+    if ([string]::IsNullOrWhiteSpace($Version)) { return $null }
+    $parts = $Version.Split('.')
+    if ($parts.Length -ne 3) { return $null }
+    $nums = New-Object int[] 3
+    for ($i = 0; $i -lt 3; $i++) {
+        $p = $parts[$i]
+        if ($p.Length -eq 0 -or $p.Length -gt 6 -or $p -notmatch '^\d+$') { return $null }
+        $n = 0
+        if (-not [int]::TryParse($p, [ref]$n) -or $n -lt 0 -or $n.ToString() -ne $p) { return $null }
+        $nums[$i] = $n
+    }
+    return $nums
+}
+
+function Test-ManifestV1Allowed {
+    param(
+        [Parameter(Mandatory = $true)][string]$Version,
+        [string]$MinV2Version = $ManifestV2MinVersion
+    )
+    $vParts = ConvertTo-SemVerParts -Version $Version
+    if ($null -eq $vParts) { return $false }
+    if ([string]::IsNullOrWhiteSpace($MinV2Version)) { return $true }
+    $minParts = ConvertTo-SemVerParts -Version $MinV2Version.Trim()
+    if ($null -eq $minParts) { return $false }
+    for ($i = 0; $i -lt 3; $i++) {
+        if ($vParts[$i] -ne $minParts[$i]) {
+            return $vParts[$i] -lt $minParts[$i]
+        }
+    }
+    return $false
+}
+
 function Test-StagedManifest {
     param(
         [Parameter(Mandatory = $true)][string]$PayloadDir,
@@ -678,14 +715,17 @@ function Test-StagedManifest {
     if ($null -eq $manifest) {
         throw 'manifest.json JSON 解析失败'
     }
-    if ($manifest.schema -ne $ManifestSchema) {
+    if ($manifest.schema -ne $ManifestSchemaV2 -and $manifest.schema -ne $ManifestSchemaV1) {
         throw "manifest.json schema 不匹配: $($manifest.schema)"
     }
     if ($manifest.client -ne $ManifestClient) {
         throw "manifest.json client 不匹配: $($manifest.client)"
     }
-    if ($manifest.version -ne $ExpectedVersion -or $manifest.version -notmatch '^\d+\.\d+\.\d+$') {
+    if ($manifest.version -ne $ExpectedVersion -or $null -eq (ConvertTo-SemVerParts -Version $manifest.version)) {
         throw "manifest.json 版本不匹配: 期望 $ExpectedVersion，实际 $($manifest.version)"
+    }
+    if ($manifest.schema -eq $ManifestSchemaV1 -and -not (Test-ManifestV1Allowed -Version $manifest.version)) {
+        throw "manifest.json 版本 $($manifest.version) 已强制要求 $ManifestSchemaV2，已拒绝 $ManifestSchemaV1 清单"
     }
     if ($manifest.platform -ne $TargetPlatform) {
         throw "manifest.json 平台不匹配: 期望 $TargetPlatform，实际 $($manifest.platform)"
@@ -704,8 +744,8 @@ function Test-StagedManifest {
     foreach ($prop in $manifest.files.PSObject.Properties) {
         $fileMap[$prop.Name] = $prop.Value
     }
-    if ($fileMap.Count -eq 0) {
-        throw 'manifest.json files 清单为空'
+    if ($fileMap.Count -eq 0 -or $fileMap.Count -gt 64) {
+        throw 'manifest.json files 清单为空或条目数超限'
     }
 
     $requiredFiles = @('agy-usage.exe', 'hooks.json', 'mcp_config.json', 'plugin.json')
@@ -718,11 +758,6 @@ function Test-StagedManifest {
     [string[]]$names = @($fileMap.Keys)
     [Array]::Sort($names, [System.StringComparer]::Ordinal)
 
-    $baseFull = [IO.Path]::GetFullPath($PayloadDir)
-    if (-not $baseFull.EndsWith([IO.Path]::DirectorySeparatorChar)) {
-        $baseFull += [IO.Path]::DirectorySeparatorChar
-    }
-
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $mhSha = [System.Security.Cryptography.SHA256]::Create()
     $exeSha = ''
@@ -732,31 +767,14 @@ function Test-StagedManifest {
                 throw "manifest.json 包含非法文件名: $name"
             }
             $entry = $fileMap[$name]
-            if ($null -eq $entry -or $null -eq $entry.size -or [long]$entry.size -le 0 -or -not $entry.sha256 -or $entry.sha256 -notmatch '^[a-fA-F0-9]{64}$') {
+            if ($null -eq $entry -or $null -eq $entry.size -or [long]$entry.size -le 0 -or [long]$entry.size -gt $MaxDownloadBytes -or -not $entry.sha256 -or $entry.sha256 -notmatch '^[a-fA-F0-9]{64}$') {
                 throw "manifest.json 文件条目无效: $name"
             }
-            $fullPath = [IO.Path]::GetFullPath((Join-Path $PayloadDir $name))
-            if (-not $fullPath.StartsWith($baseFull, [StringComparison]::OrdinalIgnoreCase)) {
-                throw "manifest.json 文件路径越界: $name"
-            }
-            if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
-                throw "缺少文件: $name"
-            }
-            $fi = Get-Item -LiteralPath $fullPath -Force
-            if (($fi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw "文件不是普通文件: $name"
-            }
-            if ($fi.Length -ne [long]$entry.size -or $fi.Length -gt $MaxDownloadBytes) {
-                throw "文件大小不匹配 ($name): 期望 $($entry.size)，实际 $($fi.Length)"
-            }
-            $actualSha = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actualSha -ne $entry.sha256.ToLowerInvariant()) {
-                throw "文件 SHA-256 不匹配 ($name)"
-            }
+            $entrySha = $entry.sha256.ToLowerInvariant()
             if ($name -eq 'agy-usage.exe') {
-                $exeSha = $actualSha
+                $exeSha = $entrySha
             }
-            $lineBytes = $utf8NoBom.GetBytes("${name}:$($fi.Length):${actualSha}`n")
+            $lineBytes = $utf8NoBom.GetBytes("${name}:$([long]$entry.size):${entrySha}`n")
             [void]$mhSha.TransformBlock($lineBytes, 0, $lineBytes.Length, $null, 0)
         }
         [void]$mhSha.TransformFinalBlock((New-Object byte[] 0), 0, 0)
@@ -769,13 +787,43 @@ function Test-StagedManifest {
         throw 'manifest.json manifestHash 校验失败'
     }
 
-    $signMessage = "$ManifestSchema`n$($manifest.client)`n$($manifest.version)`n$exeSha`n$computedHash`n"
+    if ($manifest.schema -eq $ManifestSchemaV2) {
+        $signMessage = "$ManifestSchemaV2`n$($manifest.client)`n$($manifest.version)`n$TargetPlatform`n$exeSha`n$computedHash`n"
+    } else {
+        $signMessage = "$ManifestSchemaV1`n$($manifest.client)`n$($manifest.version)`n$exeSha`n$computedHash`n"
+    }
     $msgBytes = $utf8NoBom.GetBytes($signMessage)
     $pubBytes = ConvertFrom-HexBytes -Hex $pubHex
     $sigBytes = ConvertFrom-HexBytes -Hex $manifest.signature.Trim()
 
     if (-not [AgyEd25519Verifier]::Verify($pubBytes, $msgBytes, $sigBytes)) {
         throw 'Ed25519 签名验证失败（安装包可能已被篡改或非官方签名构建）'
+    }
+
+    $baseFull = [IO.Path]::GetFullPath($PayloadDir)
+    if (-not $baseFull.EndsWith([IO.Path]::DirectorySeparatorChar)) {
+        $baseFull += [IO.Path]::DirectorySeparatorChar
+    }
+    foreach ($name in $names) {
+        $entry = $fileMap[$name]
+        $fullPath = [IO.Path]::GetFullPath((Join-Path $PayloadDir $name))
+        if (-not $fullPath.StartsWith($baseFull, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "manifest.json 文件路径越界: $name"
+        }
+        if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+            throw "缺少文件: $name"
+        }
+        $fi = Get-Item -LiteralPath $fullPath -Force
+        if (($fi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "文件不是普通文件: $name"
+        }
+        if ($fi.Length -ne [long]$entry.size -or $fi.Length -gt $MaxDownloadBytes) {
+            throw "文件大小不匹配 ($name): 期望 $($entry.size)，实际 $($fi.Length)"
+        }
+        $actualSha = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualSha -ne $entry.sha256.ToLowerInvariant()) {
+            throw "文件 SHA-256 不匹配 ($name)"
+        }
     }
 
     return [PSCustomObject]@{

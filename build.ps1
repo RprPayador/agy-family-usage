@@ -2,6 +2,7 @@ param(
     [string]$Output = (Join-Path $PSScriptRoot 'dist'),
     [ValidatePattern('^$|^[a-f0-9]{64}$')][string]$UpdatePublicKey = '',
     [string]$SigningKey = '',
+    [ValidateSet('v1', 'v2', 'agy-family-usage/manifest/v1', 'agy-family-usage/manifest/v2')][string]$ManifestSchema = 'v2',
     [string[]]$Platforms = @('windows-amd64', 'darwin-arm64', 'darwin-amd64'),
     [switch]$AllowUnsigned
 )
@@ -185,7 +186,7 @@ try {
             $manifestOut = Join-Path $stage 'manifest.json'
             $env:GOOS = $previous['GOOS']
             $env:GOARCH = $previous['GOARCH']
-            go run ./cmd/agy-release manifest $SigningKey agy $ver $stage $manifestOut $platformId
+            go run ./cmd/agy-release manifest --schema $ManifestSchema $SigningKey agy $ver $stage $manifestOut $platformId
             if ($LASTEXITCODE) { throw "Manifest signing failed for $platformId" }
 
             $descName = if ($isWindows) { "$ver.json" } else { "$ver-$platformId.json" }
