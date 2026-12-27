@@ -978,6 +978,12 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 		return cached, nil
 	}
 	// Never hold quota.lock while invoking external agy.exe subprocess.
+	// Real `agy usage` output omits email, so verify keyring login consistency
+	// before and after invoking the CLI to prevent cross-account attribution.
+	normalizedLogin := normalize(login)
+	if normalizedLogin == "" || normalize(dirs.login()) != normalizedLogin {
+		return quotaCache{}, identityMissing
+	}
 	slotKey := loginSlotKey(login)
 	binding := member.localBinding(login)
 	run, cancel := context.WithTimeout(ctx, timeout)
@@ -988,6 +994,9 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 	}
 	if raw == nil {
 		return quotaCache{}, quotaExecErr
+	}
+	if normalize(dirs.login()) != normalizedLogin {
+		return quotaCache{}, identityMissing
 	}
 	cached := quotaCache{At: time.Now().UnixMilli(), Raw: string(raw), Binding: binding}
 	if unlock, lockErr := dirs.lockExclusive(ctx, quotaLockFile, stateLockTimeout); lockErr == nil {

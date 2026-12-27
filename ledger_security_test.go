@@ -135,9 +135,9 @@ func TestProtectedLedgersEncryptAndFailClosedOnTamper(t *testing.T) {
 	dirs.saveBook(book)
 
 	// 4. quota.json
-	docWithEmail := quotaDocument(now)
+	docWithEmail := strings.Replace(string(quotaDocument(now)), `"status":"SUCCESS"`, `"status":"SUCCESS","email":"`+account+`"`, 1)
 	prevUsage := usageSource
-	usageSource = func(context.Context, paths) []byte { return docWithEmail }
+	usageSource = func(context.Context, paths) []byte { return []byte(docWithEmail) }
 	t.Cleanup(func() { usageSource = prevUsage })
 	if _, err := dirs.quotaWithErr(t.Context(), member, account); err != nil {
 		t.Fatalf("quotaWithErr failed: %v", err)
