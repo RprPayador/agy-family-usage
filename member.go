@@ -142,10 +142,21 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 	}
 	// A fresh invitation starts a clean schedule; anchors and verified-calls are
 	// kept only when they already belong to the same signed-in account.
-	_ = os.Remove(filepath.Join(dirs.data, stateFile))
-	_ = os.Remove(filepath.Join(dirs.data, personalFile))
-	dirs.pruneForeignVerifiedCallsUnlocked(login)
-	_ = os.Remove(filepath.Join(dirs.data, personalViewFile))
+	var cleanupErr error
+	for _, name := range []string{stateFile, personalFile} {
+		if err := removeFileWithRetry(filepath.Join(dirs.data, name)); err != nil && cleanupErr == nil {
+			cleanupErr = err
+		}
+	}
+	if err := dirs.pruneForeignVerifiedCallsUnlocked(login); err != nil && cleanupErr == nil {
+		cleanupErr = err
+	}
+	if err := removeFileWithRetry(filepath.Join(dirs.data, personalViewFile)); err != nil && cleanupErr == nil {
+		cleanupErr = err
+	}
+	if cleanupErr != nil {
+		return reportStatus{State: "storage"}, invalidStorage
+	}
 	return dirs.currentStatus(), nil
 }
 
@@ -166,10 +177,23 @@ func (dirs paths) stop(reason string) reportStatus {
 		defer unlock()
 	}
 	// Remove authorizationFile first so any concurrent writer fails dirs.guard().
+	var firstErr error
+	authRemoved := false
 	for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile} {
-		_ = os.Remove(filepath.Join(dirs.data, name))
+		err := removeFileWithRetry(filepath.Join(dirs.data, name))
+		if name == authorizationFile && err == nil {
+			authRemoved = true
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	dirs.clearStorageKey()
+	if authRemoved {
+		dirs.clearStorageKey()
+	}
+	if firstErr != nil {
+		return reportStatus{State: invalidStorage.Error()}
+	}
 	return reportStatus{State: reason}
 }
 
