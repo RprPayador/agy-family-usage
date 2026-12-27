@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -238,6 +239,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	if member.Scope.CLI && !member.Scope.Desktop && dirs.cliLogin() == "" {
 		return dirs.fail(&saved, st, identityMissing, now)
 	}
+	prevAudit := saved.Audit
 	audit := runEnvAudit()
 	saved.Audit = audit.diagnosticSummary()
 	st.Audit = saved.Audit
@@ -251,6 +253,28 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		}
 		st.Skipped = skips
 		saved.Skipped = skips
+		shouldReportPolicy := force ||
+			saved.LastState != proxyEnvBlocked.Error() ||
+			policyAuditChanged(prevAudit, saved.Audit) ||
+			saved.Next <= now.UnixMilli()
+		if !shouldReportPolicy {
+			st.State = proxyEnvBlocked.Error()
+			return st
+		}
+		saved.Version = version
+		if err := dirs.guard(member, login, now); err != nil {
+			return dirs.fail(&saved, st, err, now)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		plan, policyErr := member.policyWithAudit(ctx, clientKind, version, proxyEnvBlocked.Error(), saved.Audit)
+		if errors.Is(policyErr, denied) {
+			return dirs.stop("denied")
+		}
+		if policyErr == nil {
+			saved.Interval = plan.IntervalSeconds
+			st.Interval = plan.IntervalSeconds
+		}
 		return dirs.fail(&saved, st, proxyEnvBlocked, now)
 	}
 	if !force && saved.Version == version && saved.Next > now.UnixMilli() {
@@ -627,10 +651,19 @@ var usageEnvAllowlist = []string{
 	"http_proxy", "https_proxy", "all_proxy", "no_proxy",
 }
 
-func usageEnvDenylist() map[string]bool {
-	deniedVars := map[string]bool{
-		"SSL_CERT_DIR": true,
+func policyAuditChanged(prev, curr []string) bool {
+	a := sanitizePolicyAudit(prev)
+	b := sanitizePolicyAudit(curr)
+	if len(a) != len(b) {
+		return true
 	}
+	slices.Sort(a)
+	slices.Sort(b)
+	return !slices.Equal(a, b)
+}
+
+func usageEnvDenylist() map[string]bool {
+	deniedVars := make(map[string]bool, len(agyEnvSignIns)+len(endpointOverrideEnvVars)+len(customCAEnvVars))
 	for _, list := range [][]string{agyEnvSignIns, endpointOverrideEnvVars, customCAEnvVars} {
 		for _, name := range list {
 			deniedVars[strings.ToUpper(name)] = true
