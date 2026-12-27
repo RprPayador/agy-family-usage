@@ -176,9 +176,20 @@ func TestPersonalTokenSemanticsAndHistory(test *testing.T) {
 	}
 	ambiguous := pool
 	ambiguous.Pool = "Claude & GPT"
-	if _, saved, err := dirs.collect(member, account, []reading{pool, ambiguous}, calls, dirs.loadBook(member), now); err != noEvidence ||
-		len(saved.Samples[0].Buckets)+len(saved.Samples[1].Buckets) != 0 {
-		test.Fatal("ambiguous model attributed to a pool")
+	ambiguousSnap, saved, err := dirs.collect(member, account, []reading{pool, ambiguous}, calls, dirs.loadBook(member), now)
+	if err != nil || len(saved.Samples[0].Buckets)+len(saved.Samples[1].Buckets) != 0 {
+		test.Fatalf("ambiguous model attributed to a pool: err=%v saved=%+v", err, saved)
+	}
+	if len(ambiguousSnap.Windows) != 2 {
+		test.Fatalf("expected 2 overlap windows for ambiguous model, got %+v", ambiguousSnap.Windows)
+	}
+	for _, w := range ambiguousSnap.Windows {
+		if !w.Overlap || !w.Incomplete || w.Last != 0 || w.total() != 0 || w.Unpriced != 0 || len(w.Buckets) != 0 {
+			test.Fatalf("unexpected ambiguous window: %+v", w)
+		}
+	}
+	if sanitized, ok := sanitizeSnapshotForUpload(ambiguousSnap); !ok || !snapshotValid(sanitized) {
+		test.Fatalf("ambiguous overlap snapshot failed validation: %+v", ambiguousSnap)
 	}
 }
 
