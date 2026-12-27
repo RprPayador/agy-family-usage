@@ -239,3 +239,35 @@ func TestExtractPoolModelsMultiPoolAttributionEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestUsageEmailMatches(t *testing.T) {
+	cases := []struct {
+		name   string
+		login  string
+		emails []string
+		want   bool
+	}{
+		{name: "empty_login_with_email", login: "", emails: []string{"user@example.com"}, want: false},
+		{name: "whitespace_login", login: "  \t ", emails: []string{"user@example.com"}, want: false},
+		{name: "no_candidates", login: "user@example.com", emails: nil, want: false},
+		{name: "single_empty_candidate", login: "user@example.com", emails: []string{""}, want: false},
+		{name: "all_empty_candidates", login: "user@example.com", emails: []string{"", ""}, want: false},
+		{name: "all_whitespace_candidates", login: "user@example.com", emails: []string{"   ", "\t\n "}, want: false},
+		{name: "single_match", login: "user@example.com", emails: []string{"user@example.com"}, want: true},
+		{name: "first_matches_second_empty", login: "user@example.com", emails: []string{"user@example.com", ""}, want: true},
+		{name: "first_empty_second_matches", login: "user@example.com", emails: []string{"", "user@example.com"}, want: true},
+		{name: "first_whitespace_second_matches", login: "user@example.com", emails: []string{"  \t", " USER@EXAMPLE.COM "}, want: true},
+		{name: "both_match_case_and_whitespace", login: " User@Example.com ", emails: []string{"USER@example.com", "\tuser@example.com\n"}, want: true},
+		{name: "single_mismatch", login: "user@example.com", emails: []string{"other@example.com"}, want: false},
+		{name: "first_matches_second_mismatches", login: "user@example.com", emails: []string{"user@example.com", "other@example.com"}, want: false},
+		{name: "first_mismatches_second_matches", login: "user@example.com", emails: []string{"other@example.com", "user@example.com"}, want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := usageEmailMatches(tc.login, tc.emails...); got != tc.want {
+				t.Fatalf("usageEmailMatches(%q, %q) = %v, want %v", tc.login, tc.emails, got, tc.want)
+			}
+		})
+	}
+}

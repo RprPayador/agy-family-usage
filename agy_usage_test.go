@@ -145,7 +145,7 @@ func writeLog(t *testing.T, appDir, login string, responseIDs ...string) {
 
 func quotaDocument(now time.Time) []byte {
 	reset := now.Add(3 * 24 * time.Hour).UTC().Format(time.RFC3339)
-	return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"` + reset + `"}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5","buckets":[{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1}]}]}}}`)
+	return []byte(`{"status":"SUCCESS","email":"` + account + `","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"` + reset + `"}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5","buckets":[{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1}]}]}}}`)
 }
 
 func cacheQuota(t *testing.T, dirs paths, now time.Time) {
@@ -1230,7 +1230,7 @@ func TestParseUsageAndLocalUsageNormalizeOrchestratorAndWorkerModels(t *testing.
 	now := time.Now().Truncate(time.Second)
 	grant := testPermit(now)
 	reset := now.Add(3 * 24 * time.Hour).UTC().Format(time.RFC3339)
-	raw := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[` +
+	raw := []byte(`{"status":"SUCCESS","email":"` + account + `","command":{"name":"usage","data":{"groups":[` +
 		`{"displayName":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini 3.1 Pro, Orchestrator (Neon), Orchestrator (Helium)","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.7,"reset_time":"` + reset + `"}]},` +
 		`{"displayName":"Claude and GPT models","description":"Models within this group: Claude Opus 5.6, GPT-OSS 120B","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.8,"reset_time":"` + reset + `"}]}]}}}`)
 
@@ -1840,6 +1840,8 @@ func TestParseUsageEmailValidation(t *testing.T) {
 		topEmail  string
 		dataEmail string
 	}{
+		{name: "both_empty_real_agy_output", topEmail: "", dataEmail: ""},
+		{name: "both_whitespace", topEmail: "   ", dataEmail: `\t `},
 		{name: "top_mismatch", topEmail: "other@example.invalid", dataEmail: ""},
 		{name: "data_mismatch", topEmail: "", dataEmail: "other@example.invalid"},
 		{name: "top_matches_data_mismatches", topEmail: account, dataEmail: "other@example.invalid"},
@@ -1862,8 +1864,6 @@ func TestParseUsageEmailValidation(t *testing.T) {
 		topEmail  string
 		dataEmail string
 	}{
-		{name: "both_empty_real_agy_output", topEmail: "", dataEmail: ""},
-		{name: "both_whitespace", topEmail: "   ", dataEmail: `\t `},
 		{name: "top_only_matches", topEmail: account, dataEmail: ""},
 		{name: "data_only_matches", topEmail: "", dataEmail: account},
 		{name: "both_match_case_insensitive", topEmail: strings.ToUpper(account), dataEmail: " " + account + " "},

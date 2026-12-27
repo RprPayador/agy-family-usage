@@ -63,7 +63,7 @@ func newFakeFamilyForAccount(now time.Time, login, _, secretSeed string) *accoun
 func quotaDocumentFor(now time.Time, login string, remaining float64) []byte {
 	reset := now.Add(3 * 24 * time.Hour).Truncate(time.Second).UTC().Format(time.RFC3339)
 	return []byte(fmt.Sprintf(
-		`{"status":"SUCCESS","account":"%s","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":%.2f,"reset_time":"%s"}]}]}}}`,
+		`{"status":"SUCCESS","email":"%s","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":%.2f,"reset_time":"%s"}]}]}}}`,
 		login, remaining, reset,
 	))
 }
