@@ -4,6 +4,7 @@ import { createWriteStream, realpathSync } from 'node:fs';
 import {
   access,
   chmod,
+  copyFile,
   cp,
   lstat,
   mkdir,
@@ -1263,6 +1264,32 @@ async function verifyStagedManifest(payloadDir, expectedVersion, target, publicK
     throw new Error('manifest.json manifestHash 校验失败');
   }
 
+  const expectedSet = new Set([...names, 'manifest.json']);
+  const optionalDocSet = new Set(['README.md', 'LICENSE']);
+  const dirEntries = await readdir(payloadDir, { withFileTypes: true });
+  const actualSet = new Set();
+  for (const entry of dirEntries) {
+    if (entry.isSymbolicLink()) {
+      throw new Error(`解压目录包含未在 manifest.json 中声明的符号链接: ${entry.name}`);
+    }
+    if (entry.isDirectory()) {
+      throw new Error(`解压目录包含未在 manifest.json 中声明的额外子目录: ${entry.name}`);
+    }
+    if (!entry.isFile()) {
+      throw new Error(`解压目录包含未在 manifest.json 中声明的非普通文件: ${entry.name}`);
+    }
+    if (!expectedSet.has(entry.name) && !optionalDocSet.has(entry.name)) {
+      throw new Error(`解压目录包含未在 manifest.json 中声明的额外文件: ${entry.name}`);
+    }
+    if (expectedSet.has(entry.name)) {
+      actualSet.add(entry.name);
+    }
+  }
+  if (actualSet.size !== expectedSet.size) {
+    const missing = [...expectedSet].filter((name) => !actualSet.has(name));
+    throw new Error(`解压目录文件集合与 manifest.json 不一致，缺少文件: ${missing.join(', ')}`);
+  }
+
   const exeDigest = actualFiles.get(target.binaryName);
   const signMessage = Buffer.from(
     `${MANIFEST_SCHEMA}\n${manifest.client}\n${manifest.version}\n${exeDigest.sha256}\n${computedHash}\n`,
@@ -1278,12 +1305,15 @@ async function verifyStagedManifest(payloadDir, expectedVersion, target, publicK
     throw new Error('Ed25519 签名验证失败（安装包可能已被篡改或非官方签名构建）');
   }
 
+  const verifiedFiles = [...expectedSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
   return {
     version: manifest.version,
     platform: manifest.platform,
     manifestHash: computedHash,
     fileCount: names.length,
     binarySha256: exeDigest.sha256,
+    verifiedFiles,
   };
 }
 
@@ -1294,11 +1324,20 @@ async function extractAndVerifyArchive(zipPath, stagingRoot, expectedVersion, ta
   const hasRootManifest = await fileExists(path.join(stagingRoot, 'plugin.json'));
   if (!hasRootManifest) {
     const entries = await readdir(stagingRoot, { withFileTypes: true });
-    const dirs = entries.filter((e) => e.isDirectory());
-    if (dirs.length === 1) {
-      const nested = path.join(stagingRoot, dirs[0].name);
+    if (entries.length === 1 && entries[0].isDirectory() && !entries[0].isSymbolicLink()) {
+      const nested = path.join(stagingRoot, entries[0].name);
       if (await fileExists(path.join(nested, 'plugin.json'))) {
         payloadDir = nested;
+      }
+    } else if (entries.length > 1) {
+      const dirs = entries.filter((e) => e.isDirectory() && !e.isSymbolicLink());
+      for (const dirEntry of dirs) {
+        if (await fileExists(path.join(stagingRoot, dirEntry.name, 'plugin.json'))) {
+          const extras = entries.filter((e) => e.name !== dirEntry.name).map((e) => e.name);
+          throw new Error(
+            `压缩包顶层目录包含未在 manifest.json 中声明的额外文件或子目录: ${extras.join(', ')}`
+          );
+        }
       }
     }
   }
@@ -1307,12 +1346,25 @@ async function extractAndVerifyArchive(zipPath, stagingRoot, expectedVersion, ta
   return { payloadDir, manifestInfo };
 }
 
-async function deployVerifiedPayload(payloadDir, targetDir, target) {
+async function deployVerifiedPayload(payloadDir, targetDir, target, verifiedFiles) {
+  if (!Array.isArray(verifiedFiles) || verifiedFiles.length === 0) {
+    throw new Error('缺少已验签文件清单，拒绝部署');
+  }
   await validateTargetDirForReplacement(targetDir, target);
   await mkdir(path.dirname(targetDir), { recursive: true });
   await rm(targetDir, { recursive: true, force: true });
   await mkdir(targetDir, { recursive: true });
-  await cp(payloadDir, targetDir, { recursive: true, force: true });
+  for (const fileName of verifiedFiles) {
+    if (!isSafeArchiveEntryPath(fileName) || fileName.includes('/')) {
+      throw new Error(`部署清单包含非法文件名: ${fileName}`);
+    }
+    const srcPath = path.join(payloadDir, fileName);
+    const st = await lstat(srcPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(`待部署文件不是普通文件: ${fileName}`);
+    }
+    await copyFile(srcPath, path.join(targetDir, fileName));
+  }
 
   if (!target.isWindows) {
     await chmod(path.join(targetDir, target.binaryName), 0o755);
@@ -1629,7 +1681,7 @@ async function main() {
     }
 
     console.log(`\n正在部署已验签文件到 ${targetDir} ...`);
-    await deployVerifiedPayload(verified.payloadDir, targetDir, target);
+    await deployVerifiedPayload(verified.payloadDir, targetDir, target, verified.manifestInfo.verifiedFiles);
     console.log('[完成] 插件文件已通过 Ed25519 验签并完成部署。');
 
     if (!agyExe) {
@@ -1677,6 +1729,8 @@ export {
   MAX_ZIP_ENTRIES,
   MAX_ZIP_ENTRY_BYTES,
   MAX_ZIP_TOTAL_BYTES,
+  deployVerifiedPayload,
+  extractAndVerifyArchive,
   extractZipToDir,
   findAgyExe,
   findAgyInFilteredPath,
@@ -1685,6 +1739,7 @@ export {
   supportsInviteStdin,
   validateTargetDirForReplacement,
   validateZipEntryPath,
+  verifyStagedManifest,
 };
 
 function isDirectInvocation() {
