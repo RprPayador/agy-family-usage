@@ -242,6 +242,9 @@ func extractPoolModels(description, fallback string) []string {
 	return models
 }
 
+// usageEmailMatches validates optional email fields reported by `agy usage`.
+// Real `agy usage --output-format json` omits email fields, so all-empty
+// candidates are accepted while any present email must match login.
 func usageEmailMatches(login string, emails ...string) bool {
 	login = normalize(login)
 	if login == "" {

@@ -1,8 +1,12 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"net/http/httptest"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -501,5 +505,123 @@ func TestCollectIgnoresOutOfRangeUnattributedCallsAndOtherPoolCalls(t *testing.T
 	}
 	if sanitized, ok := sanitizeSnapshotForUpload(report); !ok || !snapshotValid(sanitized) {
 		t.Fatalf("clean cross-pool snapshot failed validation: ok=%v snap=%+v", ok, report)
+	}
+}
+
+func TestUsageEmailMatches(t *testing.T) {
+	cases := []struct {
+		name   string
+		login  string
+		emails []string
+		want   bool
+	}{
+		{name: "empty_login_with_email", login: "", emails: []string{"user@example.com"}, want: false},
+		{name: "empty_login_empty_candidates", login: "", emails: []string{"", ""}, want: false},
+		{name: "whitespace_login", login: "  \t ", emails: []string{"user@example.com"}, want: false},
+		{name: "no_candidates", login: "user@example.com", emails: nil, want: true},
+		{name: "single_empty_candidate", login: "user@example.com", emails: []string{""}, want: true},
+		{name: "all_empty_candidates_real_agy_output", login: "user@example.com", emails: []string{"", ""}, want: true},
+		{name: "all_whitespace_candidates", login: "user@example.com", emails: []string{"   ", "\t\n "}, want: true},
+		{name: "single_match", login: "user@example.com", emails: []string{"user@example.com"}, want: true},
+		{name: "first_matches_second_empty", login: "user@example.com", emails: []string{"user@example.com", ""}, want: true},
+		{name: "first_empty_second_matches", login: "user@example.com", emails: []string{"", "user@example.com"}, want: true},
+		{name: "first_whitespace_second_matches", login: "user@example.com", emails: []string{"  \t", " USER@EXAMPLE.COM "}, want: true},
+		{name: "both_match_case_and_whitespace", login: " User@Example.com ", emails: []string{"USER@example.com", "\tuser@example.com\n"}, want: true},
+		{name: "single_mismatch", login: "user@example.com", emails: []string{"other@example.com"}, want: false},
+		{name: "first_matches_second_mismatches", login: "user@example.com", emails: []string{"user@example.com", "other@example.com"}, want: false},
+		{name: "first_mismatches_second_matches", login: "user@example.com", emails: []string{"other@example.com", "user@example.com"}, want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := usageEmailMatches(tc.login, tc.emails...); got != tc.want {
+				t.Fatalf("usageEmailMatches(%q, %q) = %v, want %v", tc.login, tc.emails, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestQuotaFetchEnforcesLoginConsistencyBeforeAndAfterUsage(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice@example.invalid"
+	const acctB = "bob@example.invalid"
+
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-quota-login-guard")
+	srvA := httptest.NewServer(famA)
+	t.Cleanup(srvA.Close)
+
+	var activeLogin atomic.Value
+	activeLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return activeLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	store, _, err := dirs.loadMemberships()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, slotA, ok := store.slotForLogin(acctA)
+	if !ok {
+		t.Fatalf("missing membership slot for %s", acctA)
+	}
+	memberA := slotA.Member
+
+	var fetchCalls atomic.Int32
+	prevUsageErr := usageSourceErr
+	t.Cleanup(func() { usageSourceErr = prevUsageErr })
+
+	// 1. Pre-fetch drift: keyring login already switched to acctB before quota fetch.
+	// Must fail closed with identityMissing without invoking `agy usage`.
+	activeLogin.Store(acctB)
+	usageSourceErr = func(context.Context, paths) ([]byte, error) {
+		fetchCalls.Add(1)
+		return quotaDocument(now), nil
+	}
+	if got, err := dirs.quotaWithTimeoutErr(t.Context(), memberA, acctA, 2*time.Second); !errors.Is(err, identityMissing) || got.Raw != "" {
+		t.Fatalf("pre-fetch login drift = (%+v, %v), want (empty, identityMissing)", got, err)
+	}
+	if calls := fetchCalls.Load(); calls != 0 {
+		t.Fatalf("expected 0 CLI calls on pre-fetch login drift, got %d", calls)
+	}
+
+	// 2. Mid-fetch switch: login starts as acctA, switches to acctB while `agy usage`
+	// runs and returns real email-less JSON. Must reject and not cache into acctA's slot.
+	activeLogin.Store(acctA)
+	usageSourceErr = func(context.Context, paths) ([]byte, error) {
+		fetchCalls.Add(1)
+		activeLogin.Store(acctB)
+		return quotaDocument(now), nil
+	}
+	if got, err := dirs.quotaWithTimeoutErr(t.Context(), memberA, acctA, 2*time.Second); !errors.Is(err, identityMissing) || got.Raw != "" {
+		t.Fatalf("mid-fetch login switch = (%+v, %v), want (empty, identityMissing)", got, err)
+	}
+	if calls := fetchCalls.Load(); calls != 1 {
+		t.Fatalf("expected 1 CLI call on mid-fetch switch, got %d", calls)
+	}
+	if _, ok := dirs.readCachedQuota(memberA, acctA, quotaCacheTTL); ok {
+		t.Fatal("mid-fetch login switch polluted acctA quota cache")
+	}
+
+	// 3. Consistent login with real email-less `agy usage` output: must succeed and parse.
+	activeLogin.Store(acctA)
+	usageSourceErr = func(context.Context, paths) ([]byte, error) {
+		fetchCalls.Add(1)
+		return quotaDocument(now), nil
+	}
+	got, err := dirs.quotaWithTimeoutErr(t.Context(), memberA, acctA, 2*time.Second)
+	if err != nil || got.Raw == "" {
+		t.Fatalf("consistent login email-less quota = (%+v, %v), want non-empty quota and nil err", got, err)
+	}
+	readings, parseErr := parseUsageWithReason([]byte(got.Raw), acctA, memberA.Permit, got.At)
+	if parseErr != nil || len(readings) == 0 {
+		t.Fatalf("parseUsageWithReason on real email-less output = (%+v, %v), want readings and nil err", readings, parseErr)
+	}
+	if local := parseLocalUsage([]byte(got.Raw), acctA, memberA.Permit, got.At); len(local) == 0 {
+		t.Fatal("parseLocalUsage on real email-less output returned empty pools")
 	}
 }
