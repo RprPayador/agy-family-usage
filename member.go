@@ -188,7 +188,7 @@ func (dirs paths) stopWithConsent(consent bool) reportStatus {
 
 func (dirs paths) guard(member membership, login string, now time.Time) error {
 	var current membership
-	if dirs.load(authorizationFile, &current) != nil || current != member {
+	if dirs.load(authorizationFile, &current) != nil || !current.sameAuthorization(member) {
 		return invalidStorage
 	}
 	if now.UnixMilli() >= member.Permit.Until {
