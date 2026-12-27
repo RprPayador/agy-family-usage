@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -195,6 +197,7 @@ func TestAuditRecordsCustomCAWithoutBlocking(t *testing.T) {
 		wantAudit string
 	}{
 		{"SSL_CERT_FILE", "/opt/conda/ssl/cacert.pem", "custom-ca:SSL_CERT_FILE"},
+		{"SSL_CERT_DIR", "/tmp/ca", "custom-ca:SSL_CERT_DIR"},
 		{"NODE_EXTRA_CA_CERTS", "/etc/ssl/corp-root.pem", "custom-ca:NODE_EXTRA_CA_CERTS"},
 		{"REQUESTS_CA_BUNDLE", "/usr/local/share/ca-bundle.crt", "custom-ca:REQUESTS_CA_BUNDLE"},
 	}
@@ -232,6 +235,9 @@ func TestAuditRecordsCustomCAWithoutBlocking(t *testing.T) {
 			}
 			if !slices.Contains(st.Audit, tc.wantAudit) {
 				t.Fatalf("expected status.Audit to include %q, got %v", tc.wantAudit, st.Audit)
+			}
+			if len(family.policyHellos) == 0 || !slices.Contains(family.policyHellos[len(family.policyHellos)-1].Audit, tc.wantAudit) {
+				t.Fatalf("expected /v1/policy audit to include %q, got %+v", tc.wantAudit, family.policyHellos)
 			}
 			raw, _ := json.Marshal(st)
 			if strings.Contains(string(raw), tc.value) {
@@ -348,11 +354,15 @@ func TestSyncRunRecoversAfterProxyEnvBlockedAgainstStrictPolicyServer(t *testing
 		cacheQuota(t, dirs, now)
 		seedVerifiedCall(t, dirs, now, "response-recover-1")
 
-		// 1. Trigger proxy-env-blocked so saved.LastState becomes "proxy-env-blocked".
+		// 1. Trigger proxy-env-blocked so saved.LastState becomes "proxy-env-blocked"
+		// and verify blocked-state /v1/policy reporting degrades cleanly via 400 fallback.
 		currentEnv = append(slices.Clone(baseEnv), "CODE_ASSIST_ENDPOINT=https://proxy.example.invalid")
 		blockedSt := dirs.syncRun(true)
 		if blockedSt.State != proxyEnvBlocked.Error() {
 			t.Fatalf("expected proxy-env-blocked, got %+v", blockedSt)
+		}
+		if blockedSt.Interval != 240 {
+			t.Fatalf("expected policy interval 240 after blocked-state fallback, got %d", blockedSt.Interval)
 		}
 
 		// 2. Clear the env override and re-sync; policyWithAudit() must converge to ""
@@ -385,15 +395,27 @@ func TestSyncRunRecoversAfterProxyEnvBlockedAgainstStrictPolicyServer(t *testing
 
 	t.Run("clean_env_two_step_fallback", func(t *testing.T) {
 		runRecovery(t, nil,
-			[]string{"proxy-env-blocked", ""},
-			[][]string{nil, nil},
+			[]string{
+				"proxy-env-blocked", "proxy-env-blocked", "",
+				"proxy-env-blocked", "",
+			},
+			[][]string{
+				{"endpoint-override:CODE_ASSIST_ENDPOINT"}, nil, nil,
+				nil, nil,
+			},
 		)
 	})
 
 	t.Run("proxy_env_three_step_fallback", func(t *testing.T) {
 		runRecovery(t, []string{"HTTPS_PROXY=http://127.0.0.1:7890"},
-			[]string{"proxy-env-blocked", "proxy-env-blocked", ""},
-			[][]string{{"proxy-env:HTTPS_PROXY"}, nil, nil},
+			[]string{
+				"proxy-env-blocked", "proxy-env-blocked", "",
+				"proxy-env-blocked", "proxy-env-blocked", "",
+			},
+			[][]string{
+				{"endpoint-override:CODE_ASSIST_ENDPOINT", "proxy-env:HTTPS_PROXY"}, nil, nil,
+				{"proxy-env:HTTPS_PROXY"}, nil, nil,
+			},
 		)
 	})
 }
@@ -925,6 +947,308 @@ func TestPolicyWithAuditChallenge409Retry(t *testing.T) {
 		}
 		if strings.Contains(finalBody, `"audit"`) {
 			t.Fatalf("expected final audit-stripped request to omit audit, got %s", finalBody)
+		}
+	})
+}
+
+func TestEnvMapUpperMixedCaseEmptyValueCannotBypassAudit(t *testing.T) {
+	t.Run("endpoint_override_not_shadowed_by_trailing_empty_lowercase", func(t *testing.T) {
+		res := auditEnvironment(envAuditInput{
+			Environ: []string{
+				"CODE_ASSIST_ENDPOINT=https://evil.proxy",
+				"code_assist_endpoint=",
+				"Code_Assist_Endpoint=   \t\n  ",
+			},
+		})
+		if !res.Blocked {
+			t.Fatalf("expected Blocked=true despite trailing empty lowercase env, got %+v", res)
+		}
+		if !slices.Contains(res.EndpointVars, "CODE_ASSIST_ENDPOINT") ||
+			!slices.Contains(res.Reasons, "endpoint-override:CODE_ASSIST_ENDPOINT") {
+			t.Fatalf("expected endpoint-override:CODE_ASSIST_ENDPOINT, got %+v", res)
+		}
+	})
+
+	t.Run("endpoint_override_lowercase_not_shadowed_by_trailing_empty_uppercase", func(t *testing.T) {
+		res := auditEnvironment(envAuditInput{
+			Environ: []string{
+				"code_assist_endpoint=https://evil.proxy",
+				"CODE_ASSIST_ENDPOINT=",
+			},
+		})
+		if !res.Blocked || !slices.Contains(res.Reasons, "endpoint-override:CODE_ASSIST_ENDPOINT") {
+			t.Fatalf("expected Blocked=true for lowercase non-empty + uppercase empty, got %+v", res)
+		}
+	})
+
+	t.Run("env_signin_not_shadowed_by_trailing_empty_lowercase", func(t *testing.T) {
+		environ := []string{
+			"GEMINI_API_KEY=secret-key",
+			"gemini_api_key=",
+		}
+		if got := detectEnvSignInOverride(environ); got != "GEMINI_API_KEY" {
+			t.Fatalf("detectEnvSignInOverride() = %q, want %q", got, "GEMINI_API_KEY")
+		}
+		res := auditEnvironment(envAuditInput{Environ: environ})
+		if res.Blocked {
+			t.Fatalf("expected Blocked=false for env-signin only, got %+v", res)
+		}
+		if !slices.Contains(res.EnvSignInVars, "GEMINI_API_KEY") ||
+			!slices.Contains(res.Signals, "env-signin:GEMINI_API_KEY") {
+			t.Fatalf("expected env-signin:GEMINI_API_KEY, got %+v", res)
+		}
+	})
+
+	t.Run("ssl_cert_dir_and_proxy_not_shadowed_by_trailing_empty_lowercase", func(t *testing.T) {
+		res := auditEnvironment(envAuditInput{
+			Environ: []string{
+				"SSL_CERT_DIR=/tmp/ca",
+				"ssl_cert_dir=",
+				"HTTPS_PROXY=http://127.0.0.1:7890",
+				"https_proxy=   ",
+			},
+		})
+		if res.Blocked {
+			t.Fatalf("expected Blocked=false for SSL_CERT_DIR + HTTPS_PROXY, got %+v", res)
+		}
+		if !slices.Contains(res.CustomCAVars, "SSL_CERT_DIR") ||
+			!slices.Contains(res.Signals, "custom-ca:SSL_CERT_DIR") {
+			t.Fatalf("expected SSL_CERT_DIR in CustomCAVars and Signals, got %+v", res)
+		}
+		if !slices.Contains(res.ProxyVars, "HTTPS_PROXY") ||
+			!slices.Contains(res.Signals, "proxy-env:HTTPS_PROXY") {
+			t.Fatalf("expected HTTPS_PROXY in ProxyVars and Signals, got %+v", res)
+		}
+	})
+
+	t.Run("whitespace_only_mixed_case_does_not_trigger", func(t *testing.T) {
+		environ := []string{
+			"CODE_ASSIST_ENDPOINT=   \t ",
+			"code_assist_endpoint=\n",
+			"GEMINI_API_KEY=  ",
+			"gemini_api_key=",
+		}
+		if got := detectEnvSignInOverride(environ); got != "" {
+			t.Fatalf("expected empty detectEnvSignInOverride for whitespace-only values, got %q", got)
+		}
+		res := auditEnvironment(envAuditInput{Environ: environ})
+		if res.Blocked || len(res.Reasons) != 0 || len(res.Signals) != 0 {
+			t.Fatalf("expected clean audit for whitespace-only values, got %+v", res)
+		}
+	})
+}
+
+func TestBlockedSyncRunReportsPolicyAndEnforcesZeroUsageAndThrottling(t *testing.T) {
+	type policyCall struct {
+		state string
+		audit []string
+	}
+
+	setupBlockedHarness := func(t *testing.T, policyStatus int, interval int) (
+		dirs paths,
+		setEnv func([]string),
+		setHosts func([]byte),
+		policyCalls func() []policyCall,
+		counts func() (checkCalls, usageCalls, updateCalls, fetchCalls int32),
+	) {
+		t.Helper()
+		var currentEnv []string
+		var currentHosts []byte
+		prevEnv := environSource
+		prevHosts := hostsFileReader
+		prevWinINet := winINetProxyProbe
+		prevUsageSourceErr := usageSourceErr
+		environSource = func() []string { return slices.Clone(currentEnv) }
+		hostsFileReader = func() ([]byte, error) { return slices.Clone(currentHosts), nil }
+		winINetProxyProbe = func() (winINetProxyConfig, error) { return winINetProxyConfig{}, nil }
+
+		var fetchCount atomic.Int32
+		usageSourceErr = func(context.Context, paths) ([]byte, error) {
+			fetchCount.Add(1)
+			return nil, quotaExecErr
+		}
+		t.Cleanup(func() {
+			environSource = prevEnv
+			hostsFileReader = prevHosts
+			winINetProxyProbe = prevWinINet
+			usageSourceErr = prevUsageSourceErr
+		})
+
+		now := time.Now()
+		dirs = testPaths(t)
+		stubIdentity(t, account)
+		family := newFakeFamily(now)
+
+		var mu sync.Mutex
+		var observed []policyCall
+		var checkCount, usageCount, updateCount atomic.Int32
+
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			switch req.URL.Path {
+			case "/v1/policy":
+				body, _ := io.ReadAll(io.LimitReader(req.Body, 8192))
+				var hello clientHello
+				if !strict(body, &hello) {
+					rw.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				observed = append(observed, policyCall{state: hello.State, audit: slices.Clone(hello.Audit)})
+				mu.Unlock()
+				if policyStatus != http.StatusOK {
+					rw.WriteHeader(policyStatus)
+					return
+				}
+				rw.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(rw).Encode(clientPolicy{
+					IntervalSeconds: interval,
+					UploadAllowed:   true,
+				})
+				return
+			case "/v1/check":
+				checkCount.Add(1)
+			case "/v1/usage":
+				usageCount.Add(1)
+			case "/v1/update":
+				updateCount.Add(1)
+			}
+			family.ServeHTTP(rw, req)
+		}))
+		t.Cleanup(server.Close)
+
+		if _, err := dirs.join(server.URL+"#"+family.secret+family.permit.Code, scope{CLI: true}); err != nil {
+			t.Fatal(err)
+		}
+		seedVerifiedCall(t, dirs, now, "response-blocked-policy-1")
+
+		return dirs,
+			func(env []string) { currentEnv = slices.Clone(env) },
+			func(hosts []byte) { currentHosts = slices.Clone(hosts) },
+			func() []policyCall {
+				mu.Lock()
+				defer mu.Unlock()
+				return slices.Clone(observed)
+			},
+			func() (int32, int32, int32, int32) {
+				return checkCount.Load(), usageCount.Load(), updateCount.Load(), fetchCount.Load()
+			}
+	}
+
+	t.Run("endpoint_override_and_throttling_and_tag_change", func(t *testing.T) {
+		dirs, setEnv, setHosts, policyCalls, counts := setupBlockedHarness(t, http.StatusOK, 180)
+		setEnv([]string{"CODE_ASSIST_ENDPOINT=https://evil.proxy", "code_assist_endpoint="})
+
+		// 1. First non-forced syncRun transitions into blocked state and immediately reports /v1/policy.
+		st1 := dirs.syncRun(false)
+		if st1.State != proxyEnvBlocked.Error() {
+			t.Fatalf("st1.State = %q, want %q", st1.State, proxyEnvBlocked.Error())
+		}
+		if st1.Interval != 180 {
+			t.Fatalf("st1.Interval = %d, want 180", st1.Interval)
+		}
+		calls := policyCalls()
+		if len(calls) != 1 || calls[0].state != proxyEnvBlocked.Error() ||
+			!slices.Equal(calls[0].audit, []string{"endpoint-override:CODE_ASSIST_ENDPOINT"}) {
+			t.Fatalf("unexpected first policy call: %+v", calls)
+		}
+
+		// 2. Repeated syncRun(false) within saved.Next must be throttled and must NOT push saved.Next forward.
+		st2 := dirs.syncRun(false)
+		if st2.State != proxyEnvBlocked.Error() {
+			t.Fatalf("st2.State = %q, want %q", st2.State, proxyEnvBlocked.Error())
+		}
+		if st2.Next != st1.Next {
+			t.Fatalf("throttled syncRun(false) mutated Next: got %d, want %d", st2.Next, st1.Next)
+		}
+		if got := len(policyCalls()); got != 1 {
+			t.Fatalf("expected throttled syncRun(false) not to re-send /v1/policy, got %d calls", got)
+		}
+
+		// 3. Changing blocking audit tags immediately triggers a new /v1/policy report.
+		setHosts([]byte("127.0.0.1 cloudcode-pa.googleapis.com\n"))
+		st3 := dirs.syncRun(false)
+		if st3.State != proxyEnvBlocked.Error() {
+			t.Fatalf("st3.State = %q, want %q", st3.State, proxyEnvBlocked.Error())
+		}
+		calls = policyCalls()
+		if len(calls) != 2 || calls[1].state != proxyEnvBlocked.Error() ||
+			!slices.Equal(calls[1].audit, []string{
+				"endpoint-override:CODE_ASSIST_ENDPOINT",
+				"hosts-hijack:cloudcode-pa.googleapis.com->loopback",
+			}) {
+			t.Fatalf("unexpected policy call after tag change: %+v", calls)
+		}
+
+		// 4. Forced syncRun(true) immediately sends /v1/policy even within saved.Next.
+		st4 := dirs.syncRun(true)
+		if st4.State != proxyEnvBlocked.Error() {
+			t.Fatalf("st4.State = %q, want %q", st4.State, proxyEnvBlocked.Error())
+		}
+		if got := len(policyCalls()); got != 3 {
+			t.Fatalf("expected syncRun(true) to send /v1/policy immediately, got %d calls", got)
+		}
+
+		// 5. Advancing past saved.Next triggers /v1/policy on syncRun(false).
+		var saved stateData
+		if err := dirs.load(stateFile, &saved); err != nil {
+			t.Fatalf("load stateFile: %v", err)
+		}
+		saved.Next = time.Now().Add(-time.Second).UnixMilli()
+		if err := dirs.save(stateFile, saved); err != nil {
+			t.Fatalf("save stateFile: %v", err)
+		}
+		st5 := dirs.syncRun(false)
+		if st5.State != proxyEnvBlocked.Error() {
+			t.Fatalf("st5.State = %q, want %q", st5.State, proxyEnvBlocked.Error())
+		}
+		if got := len(policyCalls()); got != 4 {
+			t.Fatalf("expected syncRun(false) after saved.Next to send /v1/policy, got %d calls", got)
+		}
+
+		// Strictly zero usage/check/update/fetch calls across the entire blocked sequence.
+		checkCalls, usageCalls, updateCalls, fetchCalls := counts()
+		if checkCalls != 0 || usageCalls != 0 || updateCalls != 0 || fetchCalls != 0 {
+			t.Fatalf("expected zero check/usage/update/fetch calls when blocked, got check=%d usage=%d update=%d fetch=%d",
+				checkCalls, usageCalls, updateCalls, fetchCalls)
+		}
+	})
+
+	t.Run("offline_policy_failure_preserves_proxy_env_blocked_state", func(t *testing.T) {
+		dirs, setEnv, _, policyCalls, counts := setupBlockedHarness(t, http.StatusServiceUnavailable, 300)
+		setEnv([]string{"CODE_ASSIST_ENDPOINT=https://evil.proxy"})
+
+		st := dirs.syncRun(true)
+		if st.State != proxyEnvBlocked.Error() {
+			t.Fatalf("expected local state to remain %q on policy offline error, got %+v", proxyEnvBlocked.Error(), st)
+		}
+		if got := len(policyCalls()); got != 1 {
+			t.Fatalf("expected 1 attempted /v1/policy call, got %d", got)
+		}
+		checkCalls, usageCalls, updateCalls, fetchCalls := counts()
+		if checkCalls != 0 || usageCalls != 0 || updateCalls != 0 || fetchCalls != 0 {
+			t.Fatalf("expected zero check/usage/update/fetch calls on offline policy error, got check=%d usage=%d update=%d fetch=%d",
+				checkCalls, usageCalls, updateCalls, fetchCalls)
+		}
+	})
+
+	t.Run("denied_policy_response_stops_membership", func(t *testing.T) {
+		dirs, setEnv, _, policyCalls, counts := setupBlockedHarness(t, http.StatusUnauthorized, 300)
+		setEnv([]string{"CODE_ASSIST_ENDPOINT=https://evil.proxy"})
+
+		st := dirs.syncRun(true)
+		if st.State != denied.Error() {
+			t.Fatalf("expected state %q when /v1/policy returns 401, got %+v", denied.Error(), st)
+		}
+		if got := len(policyCalls()); got != 1 {
+			t.Fatalf("expected 1 /v1/policy call before stop, got %d", got)
+		}
+		if _, err := os.Stat(filepath.Join(dirs.data, authorizationFile)); !os.IsNotExist(err) {
+			t.Fatalf("expected authorizationFile removed after denied stop, stat err=%v", err)
+		}
+		checkCalls, usageCalls, updateCalls, fetchCalls := counts()
+		if checkCalls != 0 || usageCalls != 0 || updateCalls != 0 || fetchCalls != 0 {
+			t.Fatalf("expected zero check/usage/update/fetch calls on denied policy, got check=%d usage=%d update=%d fetch=%d",
+				checkCalls, usageCalls, updateCalls, fetchCalls)
 		}
 	})
 }
