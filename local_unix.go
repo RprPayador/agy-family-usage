@@ -290,9 +290,6 @@ func layout() (paths, error) {
 		data = validated
 	}
 	cache := filepath.Join(home, ".cache", "magpie")
-	if custom := os.Getenv("XDG_CACHE_HOME"); localPath(custom) {
-		cache = filepath.Join(custom, "magpie")
-	}
 	config := filepath.Join(home, ".config", "magpie")
 	if custom := os.Getenv("XDG_CONFIG_HOME"); localPath(custom) {
 		config = filepath.Join(custom, "magpie")
@@ -375,11 +372,26 @@ func (dirs paths) writeStorageSeal() error {
 }
 
 func (dirs paths) hasValidStorageSeal() bool {
+	return dirs.hasValidStorageSealWithLock(false)
+}
+
+// hasValidStorageSealLocked is the lock-held variant of hasValidStorageSeal for
+// callers that already hold acquireStorageKeyLock(dirs.data).
+func (dirs paths) hasValidStorageSealLocked() bool {
+	return dirs.hasValidStorageSealWithLock(true)
+}
+
+func (dirs paths) hasValidStorageSealWithLock(locked bool) bool {
 	raw, err := readFile(filepath.Join(dirs.data, storageSealFile), maxProtectedFileBytes)
 	if err != nil || !hasEnvelopeMagic(raw) {
 		return false
 	}
-	key, err := getMasterKey(dirs.data)
+	var key []byte
+	if locked {
+		key, err = getMasterKeyLocked(dirs.data)
+	} else {
+		key, err = getMasterKey(dirs.data)
+	}
 	if err != nil {
 		return false
 	}
@@ -396,11 +408,30 @@ func (dirs paths) hasValidStorageSeal() bool {
 // isStorageEncrypted reports whether dataDir has already entered encrypted mode.
 // Once true, plaintext fallback and legacy migration are permanently disabled.
 func (dirs paths) isStorageEncrypted() bool {
-	if dirs.hasValidStorageSeal() || fileHasEnvelopeMagic(filepath.Join(dirs.data, storageSealFile)) {
-		return true
-	}
-	if masterKeyPresent(dirs.data) {
-		return true
+	return dirs.isStorageEncryptedWithLock(false)
+}
+
+// isStorageEncryptedLocked is the lock-held variant of isStorageEncrypted for
+// callers that already hold acquireStorageKeyLock(dirs.data).
+func (dirs paths) isStorageEncryptedLocked() bool {
+	return dirs.isStorageEncryptedWithLock(true)
+}
+
+func (dirs paths) isStorageEncryptedWithLock(locked bool) bool {
+	if locked {
+		if dirs.hasValidStorageSealLocked() || fileHasEnvelopeMagic(filepath.Join(dirs.data, storageSealFile)) {
+			return true
+		}
+		if masterKeyPresentLocked(dirs.data) {
+			return true
+		}
+	} else {
+		if dirs.hasValidStorageSeal() || fileHasEnvelopeMagic(filepath.Join(dirs.data, storageSealFile)) {
+			return true
+		}
+		if masterKeyPresent(dirs.data) {
+			return true
+		}
 	}
 	for _, name := range protectedStorageFiles {
 		if fileHasEnvelopeMagic(filepath.Join(dirs.data, name)) {
@@ -432,7 +463,7 @@ func (dirs paths) migrateLegacyStorage(primaryName string, primaryValue any) err
 		// Another process already migrated this file while we waited for the lock.
 		return nil
 	}
-	if dirs.isStorageEncrypted() {
+	if dirs.isStorageEncryptedLocked() {
 		return invalidStorage
 	}
 	key, err := getOrCreateMasterKeyLocked(dirs.data)

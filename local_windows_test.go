@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -272,4 +273,285 @@ func TestWindowsLoadMigratingBlocksPlaintextAfterSealOrEncryptedAuth(t *testing.
 	if migrated, err := dirs.loadMigrating(anchorFile, &ab); !errors.Is(err, invalidStorage) || migrated {
 		t.Fatalf("loadMigrating(anchors.json) without seal = (%v, %v), want (false, invalidStorage)", migrated, err)
 	}
+}
+
+func TestOpenLockHandleTransientConflictRetry(t *testing.T) {
+	origCreate := createLockFile
+	origSleep := sleepRetry
+	origACL := dataDirACL
+	t.Cleanup(func() {
+		createLockFile = origCreate
+		sleepRetry = origSleep
+		dataDirACL = origACL
+	})
+
+	dataDirACL = nil
+	sleeps := 0
+	sleepRetry = func(time.Duration) { sleeps++ }
+
+	t.Run("recovers after transient conflicts and passes FILE_SHARE_DELETE", func(t *testing.T) {
+		dirs := paths{data: t.TempDir()}
+		sleeps = 0
+		attempts := 0
+		transientErrs := []error{
+			windows.ERROR_SHARING_VIOLATION,
+			windows.ERROR_ACCESS_DENIED,
+			windows.ERROR_LOCK_VIOLATION,
+		}
+		var gotShareMode uint32
+		createLockFile = func(name *uint16, access, mode uint32, sa *windows.SecurityAttributes, createmode, attrs uint32, templatefile windows.Handle) (windows.Handle, error) {
+			gotShareMode = mode
+			attempts++
+			if attempts <= len(transientErrs) {
+				return windows.InvalidHandle, transientErrs[attempts-1]
+			}
+			return windows.CreateFile(name, access, mode, sa, createmode, attrs, templatefile)
+		}
+
+		handle, err := dirs.openLockHandle(syncLockFile)
+		if err != nil {
+			t.Fatalf("openLockHandle failed after transient conflicts: %v", err)
+		}
+		defer closeLock(handle)
+
+		wantShare := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE)
+		if gotShareMode != wantShare {
+			t.Fatalf("unexpected share mode: got 0x%x, want 0x%x (must include FILE_SHARE_DELETE)", gotShareMode, wantShare)
+		}
+		if attempts != len(transientErrs)+1 || sleeps != len(transientErrs) {
+			t.Fatalf("unexpected retry counts: attempts=%d sleeps=%d", attempts, sleeps)
+		}
+	})
+
+	t.Run("exhausted retries return underlying error", func(t *testing.T) {
+		dirs := paths{data: t.TempDir()}
+		sleeps = 0
+		attempts := 0
+		createLockFile = func(name *uint16, access, mode uint32, sa *windows.SecurityAttributes, createmode, attrs uint32, templatefile windows.Handle) (windows.Handle, error) {
+			attempts++
+			return windows.InvalidHandle, windows.ERROR_SHARING_VIOLATION
+		}
+
+		handle, err := dirs.openLockHandle(syncLockFile)
+		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			t.Fatalf("expected ERROR_SHARING_VIOLATION, got handle=%v err=%v", handle, err)
+		}
+		if handle != 0 {
+			t.Fatalf("expected zero handle on error, got %v", handle)
+		}
+		if attempts != ioRetryTries+1 || sleeps != ioRetryTries {
+			t.Fatalf("unexpected exhausted retry counts: attempts=%d sleeps=%d", attempts, sleeps)
+		}
+	})
+
+	t.Run("recreates missing directory on ERROR_PATH_NOT_FOUND and retries transient conflict", func(t *testing.T) {
+		dataDir := filepath.Join(t.TempDir(), "nested-data")
+		dirs := paths{data: dataDir}
+		sleeps = 0
+		attempts := 0
+		createLockFile = func(name *uint16, access, mode uint32, sa *windows.SecurityAttributes, createmode, attrs uint32, templatefile windows.Handle) (windows.Handle, error) {
+			attempts++
+			switch attempts {
+			case 1:
+				// Simulate directory removed concurrently before CreateFile runs.
+				_ = os.RemoveAll(dataDir)
+				return windows.InvalidHandle, windows.ERROR_PATH_NOT_FOUND
+			case 2:
+				// Directory should now be recreated; inject one transient conflict on the retry.
+				if _, statErr := os.Stat(dataDir); statErr != nil {
+					t.Errorf("expected dataDir to be recreated before retry: %v", statErr)
+				}
+				return windows.InvalidHandle, windows.ERROR_SHARING_VIOLATION
+			default:
+				return windows.CreateFile(name, access, mode, sa, createmode, attrs, templatefile)
+			}
+		}
+
+		handle, err := dirs.openLockHandle(syncLockFile)
+		if err != nil {
+			t.Fatalf("openLockHandle failed after ERROR_PATH_NOT_FOUND recovery: %v", err)
+		}
+		defer closeLock(handle)
+
+		if attempts != 3 || sleeps != 1 {
+			t.Fatalf("unexpected retry counts on path recovery: attempts=%d sleeps=%d", attempts, sleeps)
+		}
+	})
+}
+
+func TestRemoveFileWithRetryAndStateCleanupErrors(t *testing.T) {
+	origRemove := removeFile
+	origSleep := sleepRetry
+	t.Cleanup(func() {
+		removeFile = origRemove
+		sleepRetry = origSleep
+	})
+
+	sleeps := 0
+	sleepRetry = func(time.Duration) { sleeps++ }
+
+	t.Run("removeFileWithRetry recovers from transient conflicts", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "state.dat")
+		if err := os.WriteFile(target, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sleeps = 0
+		attempts := 0
+		transientErrs := []error{
+			windows.ERROR_SHARING_VIOLATION,
+			windows.ERROR_ACCESS_DENIED,
+			windows.ERROR_LOCK_VIOLATION,
+		}
+		removeFile = func(path string) error {
+			attempts++
+			if attempts <= len(transientErrs) {
+				return transientErrs[attempts-1]
+			}
+			return os.Remove(path)
+		}
+		if err := removeFileWithRetry(target); err != nil {
+			t.Fatalf("removeFileWithRetry failed after transient conflicts: %v", err)
+		}
+		if attempts != len(transientErrs)+1 || sleeps != len(transientErrs) {
+			t.Fatalf("unexpected retry counts: attempts=%d sleeps=%d", attempts, sleeps)
+		}
+		if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected target to be deleted, stat err=%v", err)
+		}
+	})
+
+	t.Run("removeFileWithRetry ignores os.ErrNotExist", func(t *testing.T) {
+		sleeps = 0
+		attempts := 0
+		removeFile = func(string) error {
+			attempts++
+			return windows.ERROR_FILE_NOT_FOUND
+		}
+		if err := removeFileWithRetry(filepath.Join(t.TempDir(), "gone.dat")); err != nil {
+			t.Fatalf("expected nil for missing file, got %v", err)
+		}
+		if attempts != 1 || sleeps != 0 {
+			t.Fatalf("missing file should not retry: attempts=%d sleeps=%d", attempts, sleeps)
+		}
+	})
+
+	t.Run("removeFileWithRetry returns error when retries are exhausted", func(t *testing.T) {
+		sleeps = 0
+		attempts := 0
+		removeFile = func(string) error {
+			attempts++
+			return windows.ERROR_SHARING_VIOLATION
+		}
+		err := removeFileWithRetry(filepath.Join(t.TempDir(), "locked.dat"))
+		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			t.Fatalf("expected ERROR_SHARING_VIOLATION, got %v", err)
+		}
+		if attempts != ioRetryTries+1 || sleeps != ioRetryTries {
+			t.Fatalf("unexpected exhausted retry counts: attempts=%d sleeps=%d", attempts, sleeps)
+		}
+	})
+
+	const foreignAccount = "other@example.com"
+
+	t.Run("pruneForeignVerifiedCallsUnlocked returns error on persistent failure", func(t *testing.T) {
+		dirs := testPaths(t)
+		foreignBook := verifiedCallBook{
+			Login: verifiedCallsBinding(foreignAccount),
+			Calls: map[string]call{},
+		}
+		if err := dirs.save(verifiedCallsFile, foreignBook); err != nil {
+			t.Fatal(err)
+		}
+		removeFile = func(path string) error {
+			if filepath.Base(path) == verifiedCallsFile {
+				return windows.ERROR_SHARING_VIOLATION
+			}
+			return os.Remove(path)
+		}
+		err := dirs.pruneForeignVerifiedCallsUnlocked(account)
+		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			t.Fatalf("expected ERROR_SHARING_VIOLATION, got %v", err)
+		}
+	})
+
+	t.Run("joinHistory returns storage status on persistent cleanup failure", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{stateFile, personalFile, personalViewFile} {
+			if err := os.WriteFile(filepath.Join(dirs.data, name), []byte("old"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		foreignBook := verifiedCallBook{
+			Login: verifiedCallsBinding(foreignAccount),
+			Calls: map[string]call{},
+		}
+		if err := dirs.save(verifiedCallsFile, foreignBook); err != nil {
+			t.Fatal(err)
+		}
+
+		family := newFakeFamily(now)
+		server := httptest.NewServer(family)
+		t.Cleanup(server.Close)
+		invite := server.URL + "#" + family.secret + family.permit.Code
+
+		removeFile = func(path string) error {
+			if filepath.Base(path) == personalFile {
+				return windows.ERROR_SHARING_VIOLATION
+			}
+			return os.Remove(path)
+		}
+
+		st, err := dirs.joinHistory(invite, scope{CLI: true, Desktop: true}, true)
+		if st.State != "storage" || !errors.Is(err, invalidStorage) {
+			t.Fatalf("expected storage/invalidStorage, got st=%+v err=%v", st, err)
+		}
+		for _, name := range []string{stateFile, verifiedCallsFile, personalViewFile} {
+			if _, statErr := os.Stat(filepath.Join(dirs.data, name)); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("expected %s to be removed despite personal.dat failure, statErr=%v", name, statErr)
+			}
+		}
+	})
+
+	t.Run("stop returns storage status on persistent cleanup failure while removing other files", func(t *testing.T) {
+		dirs := testPaths(t)
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		stateFiles := []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile}
+		for _, name := range stateFiles {
+			if err := os.WriteFile(filepath.Join(dirs.data, name), []byte("old"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		removeFile = func(path string) error {
+			if filepath.Base(path) == personalFile {
+				return windows.ERROR_SHARING_VIOLATION
+			}
+			return os.Remove(path)
+		}
+
+		st := dirs.stop("off")
+		if st.State != invalidStorage.Error() {
+			t.Fatalf("expected %q, got %+v", invalidStorage.Error(), st)
+		}
+		for _, name := range stateFiles {
+			_, statErr := os.Stat(filepath.Join(dirs.data, name))
+			if name == personalFile {
+				if statErr != nil {
+					t.Fatalf("expected %s to remain on simulated failure, got %v", name, statErr)
+				}
+				continue
+			}
+			if !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("expected %s to be removed despite personal.dat failure, statErr=%v", name, statErr)
+			}
+		}
+	})
 }

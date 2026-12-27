@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -141,10 +142,21 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 	}
 	// A fresh invitation starts a clean schedule; anchors and verified-calls are
 	// kept only when they already belong to the same signed-in account.
-	_ = os.Remove(filepath.Join(dirs.data, stateFile))
-	_ = os.Remove(filepath.Join(dirs.data, personalFile))
-	dirs.pruneForeignVerifiedCallsUnlocked(login)
-	_ = os.Remove(filepath.Join(dirs.data, personalViewFile))
+	var cleanupErr error
+	for _, name := range []string{stateFile, personalFile} {
+		if err := removeFileWithRetry(filepath.Join(dirs.data, name)); err != nil && cleanupErr == nil {
+			cleanupErr = err
+		}
+	}
+	if err := dirs.pruneForeignVerifiedCallsUnlocked(login); err != nil && cleanupErr == nil {
+		cleanupErr = err
+	}
+	if err := removeFileWithRetry(filepath.Join(dirs.data, personalViewFile)); err != nil && cleanupErr == nil {
+		cleanupErr = err
+	}
+	if cleanupErr != nil {
+		return reportStatus{State: "storage"}, invalidStorage
+	}
 	return dirs.currentStatus(), nil
 }
 
@@ -165,10 +177,23 @@ func (dirs paths) stop(reason string) reportStatus {
 		defer unlock()
 	}
 	// Remove authorizationFile first so any concurrent writer fails dirs.guard().
+	var firstErr error
+	authRemoved := false
 	for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile, storageSealFile} {
-		_ = os.Remove(filepath.Join(dirs.data, name))
+		err := removeFileWithRetry(filepath.Join(dirs.data, name))
+		if name == authorizationFile && err == nil {
+			authRemoved = true
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	dirs.clearStorageKey()
+	if authRemoved {
+		dirs.clearStorageKey()
+	}
+	if firstErr != nil {
+		return reportStatus{State: invalidStorage.Error()}
+	}
 	return reportStatus{State: reason}
 }
 
@@ -188,7 +213,7 @@ func (dirs paths) stopWithConsent(consent bool) reportStatus {
 
 func (dirs paths) guard(member membership, login string, now time.Time) error {
 	var current membership
-	if dirs.load(authorizationFile, &current) != nil || current != member {
+	if dirs.load(authorizationFile, &current) != nil || !current.sameAuthorization(member) {
 		return invalidStorage
 	}
 	if now.UnixMilli() >= member.Permit.Until {
@@ -238,6 +263,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	if member.Scope.CLI && !member.Scope.Desktop && dirs.cliLogin() == "" {
 		return dirs.fail(&saved, st, identityMissing, now)
 	}
+	prevAudit := saved.Audit
 	audit := runEnvAudit()
 	saved.Audit = audit.diagnosticSummary()
 	st.Audit = saved.Audit
@@ -251,6 +277,28 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		}
 		st.Skipped = skips
 		saved.Skipped = skips
+		shouldReportPolicy := force ||
+			saved.LastState != proxyEnvBlocked.Error() ||
+			policyAuditChanged(prevAudit, saved.Audit) ||
+			saved.Next <= now.UnixMilli()
+		if !shouldReportPolicy {
+			st.State = proxyEnvBlocked.Error()
+			return st
+		}
+		saved.Version = version
+		if err := dirs.guard(member, login, now); err != nil {
+			return dirs.fail(&saved, st, err, now)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		plan, policyErr := member.policyWithAudit(ctx, clientKind, version, proxyEnvBlocked.Error(), saved.Audit)
+		if errors.Is(policyErr, denied) {
+			return dirs.stop("denied")
+		}
+		if policyErr == nil {
+			saved.Interval = plan.IntervalSeconds
+			st.Interval = plan.IntervalSeconds
+		}
 		return dirs.fail(&saved, st, proxyEnvBlocked, now)
 	}
 	if !force && saved.Version == version && saved.Next > now.UnixMilli() {
@@ -631,10 +679,19 @@ var usageEnvAllowlist = []string{
 	"http_proxy", "https_proxy", "all_proxy", "no_proxy",
 }
 
-func usageEnvDenylist() map[string]bool {
-	deniedVars := map[string]bool{
-		"SSL_CERT_DIR": true,
+func policyAuditChanged(prev, curr []string) bool {
+	a := sanitizePolicyAudit(prev)
+	b := sanitizePolicyAudit(curr)
+	if len(a) != len(b) {
+		return true
 	}
+	slices.Sort(a)
+	slices.Sort(b)
+	return !slices.Equal(a, b)
+}
+
+func usageEnvDenylist() map[string]bool {
+	deniedVars := make(map[string]bool, len(agyEnvSignIns)+len(endpointOverrideEnvVars)+len(customCAEnvVars))
 	for _, list := range [][]string{agyEnvSignIns, endpointOverrideEnvVars, customCAEnvVars} {
 		for _, name := range list {
 			deniedVars[strings.ToUpper(name)] = true

@@ -15,10 +15,23 @@ import (
 )
 
 const (
-	ManifestSchema   = "agy-family-usage/manifest/v1"
+	ManifestSchemaV1 = "agy-family-usage/manifest/v1"
+	ManifestSchemaV2 = "agy-family-usage/manifest/v2"
+	ManifestSchema   = ManifestSchemaV2
+
+	// DefaultManifestV2MinVersion is the minimum release version that strictly
+	// requires manifest/v2. Historical versions strictly below this threshold
+	// remain readable under manifest/v1 during the transition period.
+	DefaultManifestV2MinVersion = "0.4.23"
+
 	maxManifestBytes = 32 << 10
 	maxManifestFiles = 64
 )
+
+// ManifestV2MinVersion defines the cutoff version at and above which manifest/v1
+// is rejected to prevent downgrade attacks. Setting it to "" temporarily disables
+// the cutoff during open transition windows.
+var ManifestV2MinVersion = DefaultManifestV2MinVersion
 
 // fileDigest is indirected for unit tests to verify that disk hashing is never
 // triggered before Ed25519 signature verification succeeds.
@@ -123,9 +136,46 @@ func ComputeManifestHash(files map[string]ManifestFile) (string, error) {
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-func ManifestSignMessage(client, version, binarySHA256, manifestHash string) []byte {
+// ManifestSignMessageV1 builds the legacy 5-field Ed25519 signing payload for manifest/v1.
+func ManifestSignMessageV1(client, version, binarySHA256, manifestHash string) []byte {
 	return fmt.Appendf(nil, "%s\n%s\n%s\n%s\n%s\n",
-		ManifestSchema, client, version, strings.ToLower(binarySHA256), strings.ToLower(manifestHash))
+		ManifestSchemaV1, client, version, strings.ToLower(binarySHA256), strings.ToLower(manifestHash))
+}
+
+// ManifestSignMessage is kept for v1 compatibility; new callers should use
+// ManifestSignMessageV2 which cryptographically binds platform.
+func ManifestSignMessage(client, version, binarySHA256, manifestHash string) []byte {
+	return ManifestSignMessageV1(client, version, binarySHA256, manifestHash)
+}
+
+// ManifestSignMessageV2 builds the 6-field Ed25519 signing payload for manifest/v2,
+// cryptographically binding platform alongside schema, client, version, binary SHA-256,
+// and manifestHash.
+func ManifestSignMessageV2(client, version, platform, binarySHA256, manifestHash string) []byte {
+	return fmt.Appendf(nil, "%s\n%s\n%s\n%s\n%s\n%s\n",
+		ManifestSchemaV2, client, version, platform, strings.ToLower(binarySHA256), strings.ToLower(manifestHash))
+}
+
+func normalizeManifestSchema(schema string) (string, bool) {
+	switch strings.TrimSpace(schema) {
+	case "", "v2", ManifestSchemaV2:
+		return ManifestSchemaV2, true
+	case "v1", ManifestSchemaV1:
+		return ManifestSchemaV1, true
+	default:
+		return "", false
+	}
+}
+
+func allowManifestV1(version, minV2Version string) bool {
+	if _, valid := versionParts(version); !valid {
+		return false
+	}
+	cutoff := strings.TrimSpace(minV2Version)
+	if cutoff == "" {
+		return true
+	}
+	return Newer(cutoff, version)
 }
 
 func SignManifest(dir, client, version string, key ed25519.PrivateKey) (Manifest, error) {
@@ -133,7 +183,12 @@ func SignManifest(dir, client, version string, key ed25519.PrivateKey) (Manifest
 }
 
 func SignManifestFor(dir, client, version, platform string, key ed25519.PrivateKey) (Manifest, error) {
-	if client != "agy" || !validPlatformID(platform) || len(key) != ed25519.PrivateKeySize {
+	return SignManifestForWithSchema(dir, client, version, platform, ManifestSchemaV2, key)
+}
+
+func SignManifestForWithSchema(dir, client, version, platform, schema string, key ed25519.PrivateKey) (Manifest, error) {
+	normalizedSchema, ok := normalizeManifestSchema(schema)
+	if !ok || client != "agy" || !validPlatformID(platform) || len(key) != ed25519.PrivateKeySize {
 		return Manifest{}, errRelease
 	}
 	if _, valid := versionParts(version); !valid {
@@ -154,10 +209,15 @@ func SignManifestFor(dir, client, version, platform string, key ed25519.PrivateK
 		return Manifest{}, err
 	}
 	exe := files[exeName]
-	msg := ManifestSignMessage(client, version, exe.SHA256, mh)
+	var msg []byte
+	if normalizedSchema == ManifestSchemaV2 {
+		msg = ManifestSignMessageV2(client, version, platform, exe.SHA256, mh)
+	} else {
+		msg = ManifestSignMessageV1(client, version, exe.SHA256, mh)
+	}
 	sig := hex.EncodeToString(ed25519.Sign(key, msg))
 	return Manifest{
-		Schema:       ManifestSchema,
+		Schema:       normalizedSchema,
 		Client:       client,
 		Version:      version,
 		Platform:     platform,
@@ -177,11 +237,20 @@ func VerifyManifestFor(dir, client, platform, encodedPublicKey string) (Manifest
 		return Manifest{}, []string{"manifest.json"}
 	}
 	var m Manifest
-	if json.Unmarshal(raw, &m) != nil || m.Schema != ManifestSchema || m.Client != client || !validPlatformID(platform) || m.Platform != platform {
+	if json.Unmarshal(raw, &m) != nil || m.Client != client || !validPlatformID(platform) || m.Platform != platform {
 		return Manifest{}, []string{"manifest.json"}
 	}
 	if _, valid := versionParts(m.Version); !valid {
 		return m, []string{"manifest.json"}
+	}
+	switch m.Schema {
+	case ManifestSchemaV2:
+	case ManifestSchemaV1:
+		if !allowManifestV1(m.Version, ManifestV2MinVersion) {
+			return m, []string{"manifest.json"}
+		}
+	default:
+		return Manifest{}, []string{"manifest.json"}
 	}
 	pub, err := hex.DecodeString(strings.TrimSpace(encodedPublicKey))
 	if err != nil || len(pub) != ed25519.PublicKeySize {
@@ -216,7 +285,12 @@ func VerifyManifestFor(dir, client, platform, encodedPublicKey string) (Manifest
 		return m, []string{"manifest.json"}
 	}
 	exe := m.Files[exeName]
-	msg := ManifestSignMessage(m.Client, m.Version, exe.SHA256, declaredHash)
+	var msg []byte
+	if m.Schema == ManifestSchemaV2 {
+		msg = ManifestSignMessageV2(m.Client, m.Version, platform, exe.SHA256, declaredHash)
+	} else {
+		msg = ManifestSignMessageV1(m.Client, m.Version, exe.SHA256, declaredHash)
+	}
 	if !ed25519.Verify(ed25519.PublicKey(pub), msg, sig) {
 		return m, []string{"manifest.signature"}
 	}

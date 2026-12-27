@@ -87,7 +87,7 @@ with zipfile.ZipFile(dst, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
   assert.equal(res.status, 0, `zip creation failed: ${res.stderr}`);
 }
 
-async function buildSignedTestRelease(version, platform, mutateFn = null) {
+async function buildSignedTestRelease(version, platform, mutateFn = null, schema = 'v2') {
   const stageDir = await fs.mkdtemp(path.join(tmpRoot, `rel-${platform}-`));
   const binName = platform.startsWith('windows-') ? 'agy-usage.exe' : 'agy-usage';
   await fs.writeFile(path.join(stageDir, binName), Buffer.from(`#!/bin/sh\necho "fake-${platform}-${version}"\n`));
@@ -96,7 +96,12 @@ async function buildSignedTestRelease(version, platform, mutateFn = null) {
   await fs.writeFile(path.join(stageDir, 'mcp_config.json'), '{"mcpServers":{}}\n');
 
   const manifestPath = path.join(stageDir, 'manifest.json');
-  const signRes = runCmd('go', ['run', './cmd/agy-release', 'manifest', testKeyFile, 'agy', version, stageDir, manifestPath, platform], {
+  const signArgs = ['run', './cmd/agy-release', 'manifest'];
+  if (schema) {
+    signArgs.push('--schema', schema);
+  }
+  signArgs.push(testKeyFile, 'agy', version, stageDir, manifestPath, platform);
+  const signRes = runCmd('go', signArgs, {
     cwd: REPO_ROOT,
   });
   assert.equal(signRes.status, 0, `agy-release manifest failed: ${signRes.stderr}`);
@@ -496,6 +501,140 @@ describe('All install.sh Ed25519 Verifier Backends', () => {
     );
     assert.notEqual(failRes.status, 0, 'install.sh must fail-closed when no Ed25519 runtime is available');
   });
+
+  test('rejects darwin-arm64 v2 manifest with platform tampered to darwin-amd64 across cli.mjs and all install.sh backends', async () => {
+    const tamperedRel = await buildSignedTestRelease(
+      '9.9.9',
+      'darwin-arm64',
+      async (_dir, _bin, mpath) => {
+        const m = JSON.parse(await fs.readFile(mpath, 'utf8'));
+        assert.equal(m.schema, 'agy-family-usage/manifest/v2');
+        m.platform = 'darwin-amd64';
+        await fs.writeFile(mpath, JSON.stringify(m, null, 2) + '\n');
+      },
+      'v2'
+    );
+
+    serverRoutes.clear();
+    serverRoutes.set('/plat-tamper/agy-usage-9.9.9-darwin-amd64.zip', (_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/zip' });
+      res.end(tamperedRel.zipBytes);
+    });
+
+    const cliRes = await runAsync(
+      'node',
+      [patchedCliPath, '--dry-run', '--platform', 'darwin-amd64', '--version', '9.9.9', '--source', 'mirror', '--mirror', `${httpsBaseUrl}/plat-tamper`],
+      { env: envWithTestCA() }
+    );
+    assert.notEqual(cliRes.status, 0, 'cli.mjs must reject tampered platform');
+    assert.match(cliRes.stderr, /Ed25519 签名验证失败/);
+
+    const baseTools = ['bash', 'curl', 'head', 'wc', 'tr', 'awk', 'sed', 'grep', 'mktemp', 'rm', 'mkdir', 'find', 'unzip', 'shasum', 'sha256sum', 'uname', 'dirname', 'cp', 'chmod', 'cat'];
+    const makeRestrictedBin = async (extraTools) => {
+      const binDir = await fs.mkdtemp(path.join(tmpRoot, 'path-tamper-'));
+      for (const tool of [...baseTools, ...extraTools]) {
+        let target = '';
+        if (tool === 'python3') {
+          const pyRes = runCmd('python3', ['-c', 'import sys; print(sys.executable)']);
+          if (pyRes.status === 0) target = pyRes.stdout.trim();
+        } else {
+          const which = runCmd('bash', ['-c', `command -v ${tool}`]);
+          if (which.status === 0) target = which.stdout.trim();
+        }
+        if (target) {
+          await fs.symlink(target, path.join(binDir, tool)).catch(() => {});
+        }
+      }
+      return binDir;
+    };
+
+    for (const c of [
+      { name: 'openssl3', tools: ['openssl', 'python3'] },
+      { name: 'node', tools: ['node'] },
+      { name: 'python3', tools: ['python3'] },
+      { name: 'perl', tools: ['perl'] },
+    ]) {
+      const binDir = await makeRestrictedBin(c.tools);
+      const res = await runAsync(
+        'bash',
+        [patchedShPath, '--dry-run', '--version', '9.9.9', '--source', 'mirror', '--mirror', `${httpsBaseUrl}/plat-tamper`],
+        { env: envWithTestCA({ PATH: binDir, AGY_USAGE_PLATFORM: 'darwin-amd64' }) }
+      );
+      assert.notEqual(res.status, 0, `install.sh backend ${c.name} must reject tampered platform`);
+      assert.match(res.stderr, /Ed25519 签名验证失败/, `install.sh backend ${c.name} stderr: ${res.stderr}`);
+    }
+  });
+
+  test('accepts historical v1 (<0.4.23) and rejects high-version v1 (>=0.4.23) across cli.mjs and all install.sh backends', async () => {
+    const v1AllowedRel = await buildSignedTestRelease('0.4.22', 'darwin-arm64', null, 'v1');
+    const v1DeniedRel = await buildSignedTestRelease('0.4.23', 'darwin-arm64', null, 'v1');
+
+    serverRoutes.clear();
+    serverRoutes.set('/v1-compat/agy-usage-0.4.22-darwin-arm64.zip', (_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/zip' });
+      res.end(v1AllowedRel.zipBytes);
+    });
+    serverRoutes.set('/v1-compat/agy-usage-0.4.23-darwin-arm64.zip', (_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/zip' });
+      res.end(v1DeniedRel.zipBytes);
+    });
+
+    const cliOk = await runAsync(
+      'node',
+      [patchedCliPath, '--dry-run', '--platform', 'darwin-arm64', '--version', '0.4.22', '--source', 'mirror', '--mirror', `${httpsBaseUrl}/v1-compat`],
+      { env: envWithTestCA() }
+    );
+    assert.equal(cliOk.status, 0, `cli.mjs should accept v1 for 0.4.22: ${cliOk.stderr}`);
+
+    const cliDeny = await runAsync(
+      'node',
+      [patchedCliPath, '--dry-run', '--platform', 'darwin-arm64', '--version', '0.4.23', '--source', 'mirror', '--mirror', `${httpsBaseUrl}/v1-compat`],
+      { env: envWithTestCA() }
+    );
+    assert.notEqual(cliDeny.status, 0, 'cli.mjs must reject v1 for 0.4.23');
+    assert.match(cliDeny.stderr, /已强制要求 agy-family-usage\/manifest\/v2/);
+
+    const baseTools = ['bash', 'curl', 'head', 'wc', 'tr', 'awk', 'sed', 'grep', 'mktemp', 'rm', 'mkdir', 'find', 'unzip', 'shasum', 'sha256sum', 'uname', 'dirname', 'cp', 'chmod', 'cat'];
+    const makeRestrictedBin = async (extraTools) => {
+      const binDir = await fs.mkdtemp(path.join(tmpRoot, 'path-v1-'));
+      for (const tool of [...baseTools, ...extraTools]) {
+        let target = '';
+        if (tool === 'python3') {
+          const pyRes = runCmd('python3', ['-c', 'import sys; print(sys.executable)']);
+          if (pyRes.status === 0) target = pyRes.stdout.trim();
+        } else {
+          const which = runCmd('bash', ['-c', `command -v ${tool}`]);
+          if (which.status === 0) target = which.stdout.trim();
+        }
+        if (target) {
+          await fs.symlink(target, path.join(binDir, tool)).catch(() => {});
+        }
+      }
+      return binDir;
+    };
+
+    for (const c of [
+      { name: 'openssl3', tools: ['openssl', 'python3'] },
+      { name: 'node', tools: ['node'] },
+      { name: 'python3', tools: ['python3'] },
+      { name: 'perl', tools: ['perl'] },
+    ]) {
+      const binDir = await makeRestrictedBin(c.tools);
+      const okRes = await runAsync(
+        'bash',
+        [patchedShPath, '--dry-run', '--version', '0.4.22', '--source', 'mirror', '--mirror', `${httpsBaseUrl}/v1-compat`],
+        { env: envWithTestCA({ PATH: binDir, AGY_USAGE_PLATFORM: 'darwin-arm64' }) }
+      );
+      assert.equal(okRes.status, 0, `install.sh backend ${c.name} should accept v1 for 0.4.22: ${okRes.stderr}`);
+
+      const denyRes = await runAsync(
+        'bash',
+        [patchedShPath, '--dry-run', '--version', '0.4.23', '--source', 'mirror', '--mirror', `${httpsBaseUrl}/v1-compat`],
+        { env: envWithTestCA({ PATH: binDir, AGY_USAGE_PLATFORM: 'darwin-arm64' }) }
+      );
+      assert.notEqual(denyRes.status, 0, `install.sh backend ${c.name} must reject v1 for 0.4.23`);
+    }
+  });
 });
 
 describe('install.ps1 Encoding & Embedded C# RFC 8032 Ed25519 Verifier (compiled via dotnet)', () => {
@@ -519,9 +658,16 @@ describe('install.ps1 Encoding & Embedded C# RFC 8032 Ed25519 Verifier (compiled
     const csMatch = ps1Src.match(/\$ed25519Cs\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@/);
     assert.ok(csMatch, 'Could not extract C# Ed25519 verifier from install.ps1');
 
-    const rel = await buildSignedTestRelease('9.9.9', 'windows-amd64');
+    const rel = await buildSignedTestRelease('9.9.9', 'windows-amd64', null, 'v2');
     const manifest = JSON.parse(await fs.readFile(path.join(rel.stageDir, 'manifest.json'), 'utf8'));
-    const signMsg = `${manifest.schema}\n${manifest.client}\n${manifest.version}\n${manifest.files['agy-usage.exe'].sha256.toLowerCase()}\n${manifest.manifestHash.toLowerCase()}\n`;
+    assert.equal(manifest.schema, 'agy-family-usage/manifest/v2');
+    const signMsg = `${manifest.schema}\n${manifest.client}\n${manifest.version}\n${manifest.platform}\n${manifest.files['agy-usage.exe'].sha256.toLowerCase()}\n${manifest.manifestHash.toLowerCase()}\n`;
+    const tamperedPlatformMsg = `${manifest.schema}\n${manifest.client}\n${manifest.version}\ndarwin-amd64\n${manifest.files['agy-usage.exe'].sha256.toLowerCase()}\n${manifest.manifestHash.toLowerCase()}\n`;
+
+    const relV1 = await buildSignedTestRelease('0.4.21', 'windows-amd64', null, 'v1');
+    const manifestV1 = JSON.parse(await fs.readFile(path.join(relV1.stageDir, 'manifest.json'), 'utf8'));
+    assert.equal(manifestV1.schema, 'agy-family-usage/manifest/v1');
+    const signMsgV1 = `${manifestV1.schema}\n${manifestV1.client}\n${manifestV1.version}\n${manifestV1.files['agy-usage.exe'].sha256.toLowerCase()}\n${manifestV1.manifestHash.toLowerCase()}\n`;
 
     const csProjDir = await fs.mkdtemp(path.join(tmpRoot, 'cs-ed25519-'));
     await fs.writeFile(
@@ -561,11 +707,20 @@ class Program
         byte[] sig2 = Hex("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00");
         if (!AgyEd25519Verifier.Verify(pk2, new byte[] { 0x72 }, sig2)) { Console.Error.WriteLine("RFC8032 TV2 failed"); return 2; }
 
-        // Real cmd/agy-release manifest signature
+        // Real cmd/agy-release manifest/v2 signature (6-field platform-bound)
         byte[] mPk = Hex(args[0]);
         byte[] mMsg = Encoding.UTF8.GetBytes(args[1]);
         byte[] mSig = Hex(args[2]);
-        if (!AgyEd25519Verifier.Verify(mPk, mMsg, mSig)) { Console.Error.WriteLine("Manifest valid sig failed"); return 3; }
+        if (!AgyEd25519Verifier.Verify(mPk, mMsg, mSig)) { Console.Error.WriteLine("Manifest v2 valid sig failed"); return 3; }
+
+        // Tampered platform in v2 message must fail
+        byte[] badPlatMsg = Encoding.UTF8.GetBytes(args[3]);
+        if (AgyEd25519Verifier.Verify(mPk, badPlatMsg, mSig)) { Console.Error.WriteLine("Tampered platform accepted"); return 7; }
+
+        // Historical manifest/v1 signature (5-field)
+        byte[] mMsgV1 = Encoding.UTF8.GetBytes(args[4]);
+        byte[] mSigV1 = Hex(args[5]);
+        if (!AgyEd25519Verifier.Verify(mPk, mMsgV1, mSigV1)) { Console.Error.WriteLine("Manifest v1 valid sig failed"); return 8; }
 
         // Tampered signature (1 bit flipped)
         byte[] badSig = (byte[])mSig.Clone();
@@ -587,7 +742,10 @@ class Program
 `
     );
 
-    const runRes = runCmd('dotnet', ['run', '--project', csProjDir, '--', testPubKey, signMsg, manifest.signature]);
+    const runRes = runCmd('dotnet', [
+      'run', '--project', csProjDir, '--',
+      testPubKey, signMsg, manifest.signature, tamperedPlatformMsg, signMsgV1, manifestV1.signature,
+    ]);
     assert.equal(runRes.status, 0, `dotnet C# Ed25519 test failed:\nstdout: ${runRes.stdout}\nstderr: ${runRes.stderr}`);
     assert.match(runRes.stdout, /passed all vectors/);
   });

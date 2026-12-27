@@ -40,6 +40,7 @@ var endpointOverrideEnvVars = []string{
 // are not blocked while remaining visible for diagnostics.
 var customCAEnvVars = []string{
 	"SSL_CERT_FILE",
+	"SSL_CERT_DIR",
 	"NODE_EXTRA_CA_CERTS",
 	"REQUESTS_CA_BUNDLE",
 }
@@ -100,8 +101,8 @@ var (
 	winINetProxyProbe = readSystemWinINetProxy
 )
 
-func envMapUpper(environ []string) map[string]string {
-	out := make(map[string]string, len(environ))
+func envMapUpper(environ []string) map[string][]string {
+	out := make(map[string][]string, len(environ))
 	for _, entry := range environ {
 		key, val, ok := strings.Cut(entry, "=")
 		if !ok {
@@ -111,7 +112,9 @@ func envMapUpper(environ []string) map[string]string {
 		if upper == "" {
 			continue
 		}
-		out[upper] = val
+		if trimmed := strings.TrimSpace(val); trimmed != "" {
+			out[upper] = append(out[upper], trimmed)
+		}
 	}
 	return out
 }
@@ -122,7 +125,7 @@ func envMapUpper(environ []string) map[string]string {
 func detectEnvSignInOverride(environ []string) string {
 	env := envMapUpper(environ)
 	for _, name := range agyEnvSignIns {
-		if strings.TrimSpace(env[name]) != "" {
+		if len(env[name]) > 0 {
 			return name
 		}
 	}
@@ -169,14 +172,14 @@ func auditEnvironment(in envAuditInput) envAuditResult {
 	env := envMapUpper(in.Environ)
 
 	for _, name := range agyEnvSignIns {
-		if strings.TrimSpace(env[name]) != "" {
+		if len(env[name]) > 0 {
 			res.EnvSignInVars = append(res.EnvSignInVars, name)
 			res.Signals = append(res.Signals, "env-signin:"+name)
 		}
 	}
 
 	for _, name := range endpointOverrideEnvVars {
-		if strings.TrimSpace(env[name]) != "" {
+		if len(env[name]) > 0 {
 			res.EndpointVars = append(res.EndpointVars, name)
 			res.Reasons = append(res.Reasons, "endpoint-override:"+name)
 			res.Blocked = true
@@ -184,7 +187,7 @@ func auditEnvironment(in envAuditInput) envAuditResult {
 	}
 
 	for _, name := range customCAEnvVars {
-		if strings.TrimSpace(env[name]) != "" {
+		if len(env[name]) > 0 {
 			res.CustomCAVars = append(res.CustomCAVars, name)
 			res.Signals = append(res.Signals, "custom-ca:"+name)
 		}
@@ -199,7 +202,7 @@ func auditEnvironment(in envAuditInput) envAuditResult {
 	}
 
 	for _, name := range proxyEnvVars {
-		if strings.TrimSpace(env[name]) != "" {
+		if len(env[name]) > 0 {
 			res.ProxyVars = append(res.ProxyVars, name)
 			res.Signals = append(res.Signals, "proxy-env:"+name)
 		}

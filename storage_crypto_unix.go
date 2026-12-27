@@ -44,6 +44,21 @@ type storageKeyStore interface {
 	deleteKey(dataDir string) error
 }
 
+// lockedStorageKeyStore is an optional interface implemented by keystores that
+// need to know whether acquireStorageKeyLock(dataDir) is already held by the
+// caller (for example, to backfill backend metadata without re-acquiring the
+// non-reentrant storageKeyCreateMu mutex).
+type lockedStorageKeyStore interface {
+	loadKeyLocked(dataDir string) ([]byte, error)
+}
+
+func loadKeyFromStoreLocked(store storageKeyStore, dataDir string) ([]byte, error) {
+	if lockedStore, ok := store.(lockedStorageKeyStore); ok {
+		return lockedStore.loadKeyLocked(dataDir)
+	}
+	return store.loadKey(dataDir)
+}
+
 var (
 	unixKeyStoreMu     sync.RWMutex
 	storageKeyCreateMu sync.Mutex
@@ -266,6 +281,16 @@ func generateRandomKey() ([]byte, error) {
 // outage), it fails closed by returning true so callers never downgrade to
 // plaintext decoding.
 func masterKeyPresent(dataDir string) bool {
+	return masterKeyPresentWithLock(dataDir, false)
+}
+
+// masterKeyPresentLocked is the lock-held variant of masterKeyPresent for
+// callers that already hold acquireStorageKeyLock(dataDir).
+func masterKeyPresentLocked(dataDir string) bool {
+	return masterKeyPresentWithLock(dataDir, true)
+}
+
+func masterKeyPresentWithLock(dataDir string, locked bool) bool {
 	cacheKey := canonicalDataDir(dataDir)
 	unixKeyStoreMu.RLock()
 	if cached, ok := masterKeyCache[cacheKey]; ok && len(cached) == masterKeySize {
@@ -277,7 +302,15 @@ func masterKeyPresent(dataDir string) bool {
 	if store == nil {
 		return true
 	}
-	key, err := store.loadKey(dataDir)
+	var (
+		key []byte
+		err error
+	)
+	if locked {
+		key, err = loadKeyFromStoreLocked(store, dataDir)
+	} else {
+		key, err = store.loadKey(dataDir)
+	}
 	if err == nil {
 		valid := len(key) == masterKeySize
 		zeroBytes(key)
@@ -287,6 +320,16 @@ func masterKeyPresent(dataDir string) bool {
 }
 
 func getMasterKey(dataDir string) ([]byte, error) {
+	return getMasterKeyWithLock(dataDir, false)
+}
+
+// getMasterKeyLocked is the lock-held variant of getMasterKey for callers that
+// already hold acquireStorageKeyLock(dataDir).
+func getMasterKeyLocked(dataDir string) ([]byte, error) {
+	return getMasterKeyWithLock(dataDir, true)
+}
+
+func getMasterKeyWithLock(dataDir string, locked bool) ([]byte, error) {
 	cacheKey := canonicalDataDir(dataDir)
 	unixKeyStoreMu.RLock()
 	if cached, ok := masterKeyCache[cacheKey]; ok && len(cached) == masterKeySize {
@@ -300,7 +343,15 @@ func getMasterKey(dataDir string) ([]byte, error) {
 	if store == nil {
 		return nil, invalidStorage
 	}
-	key, err := store.loadKey(dataDir)
+	var (
+		key []byte
+		err error
+	)
+	if locked {
+		key, err = loadKeyFromStoreLocked(store, dataDir)
+	} else {
+		key, err = store.loadKey(dataDir)
+	}
 	if err != nil {
 		if errors.Is(err, errKeyNotFound) {
 			return nil, invalidStorage
@@ -389,11 +440,11 @@ func getOrCreateMasterKeyLocked(dataDir string) ([]byte, error) {
 	if store == nil {
 		return nil, invalidStorage
 	}
-	key, err := store.loadKey(dataDir)
+	key, err := loadKeyFromStoreLocked(store, dataDir)
 	if errors.Is(err, errKeyNotFound) {
 		key, err = store.createKey(dataDir)
 		if errors.Is(err, errKeyExists) {
-			key, err = store.loadKey(dataDir)
+			key, err = loadKeyFromStoreLocked(store, dataDir)
 		}
 	}
 	if err != nil {

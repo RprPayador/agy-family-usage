@@ -115,6 +115,25 @@ func TestMultiPlatformManifestSigningAndVerification(t *testing.T) {
 		if _, issues := VerifyManifestFor(dir, "agy", other, pubHex); len(issues) == 0 {
 			t.Fatalf("%s manifest erroneously verified on %s", platform, other)
 		}
+		// Tampering plaintext platform between darwin-arm64 and darwin-amd64 must fail Ed25519 signature verification.
+		if platform == "darwin-arm64" || platform == "darwin-amd64" {
+			tampered := m
+			tampered.Platform = other
+			tamperedRaw, err := json.MarshalIndent(tampered, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "manifest.json"), tamperedRaw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, issues := VerifyManifestFor(dir, "agy", other, pubHex); !slices.Equal(issues, []string{"manifest.signature"}) {
+				t.Fatalf("%s->%s tampered platform issues = %v, want [manifest.signature]", platform, other, issues)
+			}
+			// Restore valid manifest before subsequent disk tamper check.
+			if err := os.WriteFile(filepath.Join(dir, "manifest.json"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		// Catch tampered hooks.json.
 		if err := os.WriteFile(filepath.Join(dir, "hooks.json"), []byte(`{}`), 0600); err != nil {
 			t.Fatal(err)

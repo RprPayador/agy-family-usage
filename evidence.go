@@ -2468,31 +2468,31 @@ func (dirs paths) mergeVerifiedCallsReadOnlyContext(ctx context.Context, login s
 	return merged
 }
 
-func (dirs paths) pruneForeignVerifiedCallsUnlocked(login string) {
+func (dirs paths) pruneForeignVerifiedCallsUnlocked(login string) error {
 	login = normalize(login)
 	path := filepath.Join(dirs.data, verifiedCallsFile)
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		return
+		return nil
 	}
 	book, loaded, migrated := dirs.loadVerifiedCallsUnlocked()
 	if login == "" || !loaded || book.Login != verifiedCallsBinding(login) {
-		_ = os.Remove(path)
-		return
+		return removeFileWithRetry(path)
 	}
 	if migrated {
 		_ = dirs.migrateLegacyStorage(verifiedCallsFile, book)
 	}
+	return nil
 }
 
-func (dirs paths) pruneForeignVerifiedCalls(login string) {
+func (dirs paths) pruneForeignVerifiedCalls(login string) error {
 	path := filepath.Join(dirs.data, verifiedCallsFile)
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		return
+		return nil
 	}
 	unlock, err := dirs.lockExclusive(context.Background(), verifiedCallsLockFile, stateLockTimeout)
 	if err != nil {
-		return
+		return err
 	}
 	defer unlock()
-	dirs.pruneForeignVerifiedCallsUnlocked(login)
+	return dirs.pruneForeignVerifiedCallsUnlocked(login)
 }

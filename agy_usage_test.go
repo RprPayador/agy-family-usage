@@ -393,6 +393,7 @@ type fakeFamily struct {
 	upload        string
 	permit        permit
 	uploads       []snapshot
+	policyHellos  []clientHello
 	fail          bool
 	usageStatus   int
 	dropUsage     bool
@@ -430,6 +431,20 @@ func (family *fakeFamily) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			return
 		}
 		json.NewEncoder(rw).Encode(redemption{Permit: family.permit, Upload: family.upload})
+	case "/v1/policy":
+		if token != family.upload {
+			rw.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		body, _ := io.ReadAll(io.LimitReader(req.Body, 8192))
+		var hello clientHello
+		if !strict(body, &hello) {
+			rw.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		family.policyHellos = append(family.policyHellos, hello)
+		rw.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(rw).Encode(clientPolicy{IntervalSeconds: 300, UploadAllowed: true})
 	case "/v1/check":
 		if token != family.upload || req.ContentLength != 0 || req.URL.RawQuery != "" {
 			rw.WriteHeader(http.StatusUnauthorized)

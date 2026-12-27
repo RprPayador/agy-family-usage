@@ -248,6 +248,7 @@ type cachedChallenge struct {
 	Nonce       string
 	ExpiresAt   time.Time
 	SessionSalt string
+	SaltBound   bool
 }
 
 var (
@@ -290,8 +291,18 @@ func parseChallengeHeaders(h http.Header) (nonce string, expiresAt time.Time, se
 }
 
 // storeChallenge caches a one-time server challenge and/or session salt in
-// memory for the given member session key.
+// memory for the given member session key, preserving any previously
+// negotiated in-session salt when sessionSalt is empty.
 func storeChallenge(sessionKey, nonce string, expiresAt time.Time, sessionSalt string, now time.Time) {
+	storeChallengeWithOptions(sessionKey, nonce, expiresAt, sessionSalt, now, false)
+}
+
+// storeChallengeWithOptions caches a one-time server challenge and/or session
+// salt in memory. When resetSalt is true and sessionSalt is empty (e.g. a 409
+// challenge retry or /v1/policy response that explicitly issued a challenge
+// without a salt), any stale in-memory salt is cleared so the new challenge
+// does not inherit an outdated salt.
+func storeChallengeWithOptions(sessionKey, nonce string, expiresAt time.Time, sessionSalt string, now time.Time, resetSalt bool) {
 	sessionKey = strings.TrimSpace(sessionKey)
 	nonce = strings.TrimSpace(nonce)
 	sessionSalt = strings.TrimSpace(sessionSalt)
@@ -320,6 +331,10 @@ func storeChallenge(sessionKey, nonce string, expiresAt time.Time, sessionSalt s
 	entry := challengeCache[sessionKey]
 	if sessionSalt != "" {
 		entry.SessionSalt = sessionSalt
+		entry.SaltBound = true
+	} else if resetSalt && nonce != "" {
+		entry.SessionSalt = ""
+		entry.SaltBound = false
 	}
 	if nonce != "" {
 		if expiresAt.IsZero() {
@@ -330,6 +345,7 @@ func storeChallenge(sessionKey, nonce string, expiresAt time.Time, sessionSalt s
 		if now.Before(expiresAt) {
 			entry.Nonce = nonce
 			entry.ExpiresAt = expiresAt
+			entry.SaltBound = entry.SessionSalt != ""
 		}
 	}
 	challengeCache[sessionKey] = entry
@@ -339,17 +355,26 @@ func storeChallenge(sessionKey, nonce string, expiresAt time.Time, sessionSalt s
 // challenge for sessionKey if it has not expired, while preserving any
 // negotiated session salt.
 func takeChallenge(sessionKey string, now time.Time) (nonce, sessionSalt string) {
+	nonce, sessionSalt, _ = takeChallengeState(sessionKey, now)
+	return nonce, sessionSalt
+}
+
+// takeChallengeState atomically consumes the cached one-time server challenge
+// and reports whether the consumed challenge had an explicitly bound session
+// salt in memory.
+func takeChallengeState(sessionKey string, now time.Time) (nonce, sessionSalt string, saltBound bool) {
 	sessionKey = strings.TrimSpace(sessionKey)
 	if sessionKey == "" {
-		return "", ""
+		return "", "", false
 	}
 	challengeMu.Lock()
 	defer challengeMu.Unlock()
 	entry, ok := challengeCache[sessionKey]
 	if !ok {
-		return "", ""
+		return "", "", false
 	}
 	sessionSalt = entry.SessionSalt
+	saltBound = entry.SaltBound && sessionSalt != ""
 	if entry.Nonce != "" {
 		if entry.ExpiresAt.IsZero() || now.Before(entry.ExpiresAt) {
 			nonce = entry.Nonce
@@ -362,7 +387,7 @@ func takeChallenge(sessionKey string, now time.Time) (nonce, sessionSalt string)
 			challengeCache[sessionKey] = entry
 		}
 	}
-	return nonce, sessionSalt
+	return nonce, sessionSalt, saltBound
 }
 
 // peekChallenge returns the currently cached challenge without consuming it.
