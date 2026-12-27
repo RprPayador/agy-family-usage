@@ -202,16 +202,22 @@ func (engine Engine) InstallBundle(ctx context.Context, pluginRoot string, relea
 	backupExe := filepath.Join(pluginRoot, exeName+".old."+ts)
 	hadExe := false
 	if _, statErr := os.Lstat(targetExe); statErr == nil {
-		if err := os.Rename(targetExe, backupExe); err != nil {
-			return fmt.Errorf("%w: rename exe: %v", errRootUnwritable, err)
+		if err := renameWithRetry(targetExe, backupExe); err != nil {
+			return fmt.Errorf("%w: rename exe: %w", errRootUnwritable, err)
 		}
 		hadExe = true
 	}
-	if err := os.Rename(stagedExe, targetExe); err != nil {
+	if err := renameWithRetry(stagedExe, targetExe); err != nil {
+		var rbErr error
 		if hadExe {
-			_ = os.Rename(backupExe, targetExe)
+			if restoreErr := renameWithRetry(backupExe, targetExe); restoreErr != nil {
+				rbErr = fmt.Errorf("restore exe: %w", restoreErr)
+			}
 		}
-		return fmt.Errorf("%w: install exe: %v", errRootUnwritable, err)
+		if rbErr != nil {
+			return fmt.Errorf("%w: install exe: %w (rollback failed: %w)", errRootUnwritable, err, rbErr)
+		}
+		return fmt.Errorf("%w: install exe: %w", errRootUnwritable, err)
 	}
 
 	type fileBackup struct {
@@ -221,21 +227,31 @@ func (engine Engine) InstallBundle(ctx context.Context, pluginRoot string, relea
 		existed bool
 	}
 	var backups []fileBackup
-	rollback := func() {
+	rollback := func() error {
+		var errs []error
 		for i := len(backups) - 1; i >= 0; i-- {
 			b := backups[i]
 			if b.existed {
-				_ = os.WriteFile(b.path, b.data, b.mode)
+				if err := writeBesideMode(filepath.Dir(b.path), filepath.Base(b.path), b.data, b.mode); err != nil {
+					errs = append(errs, fmt.Errorf("restore %s: %w", filepath.Base(b.path), err))
+				}
 			} else {
-				_ = os.Remove(b.path)
+				if err := os.Remove(b.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+					errs = append(errs, fmt.Errorf("remove %s: %w", filepath.Base(b.path), err))
+				}
 			}
 		}
 		if hadExe {
 			failedExe := targetExe + ".rollback." + ts
-			_ = os.Rename(targetExe, failedExe)
-			_ = os.Rename(backupExe, targetExe)
+			if err := renameWithRetry(targetExe, failedExe); err != nil {
+				errs = append(errs, fmt.Errorf("move failed exe: %w", err))
+			}
+			if err := renameWithRetry(backupExe, targetExe); err != nil {
+				errs = append(errs, fmt.Errorf("restore exe: %w", err))
+			}
 			_ = os.Remove(failedExe)
 		}
+		return errors.Join(errs...)
 	}
 
 	swapOrder := []string{"hooks.json", "mcp_config.json", "plugin.json", "manifest.json", "README.md", "LICENSE"}
@@ -251,15 +267,22 @@ func (engine Engine) InstallBundle(ctx context.Context, pluginRoot string, relea
 		var b fileBackup
 		b.path = dst
 		if info, statErr := os.Lstat(dst); statErr == nil && info.Mode().IsRegular() {
-			if orig, readErr := os.ReadFile(dst); readErr == nil {
-				b.data = orig
-				b.mode = info.Mode().Perm()
-				b.existed = true
+			orig, readErr := os.ReadFile(dst)
+			if readErr != nil {
+				if rbErr := rollback(); rbErr != nil {
+					return fmt.Errorf("%w: backup %s: %w (rollback failed: %w)", errRootUnwritable, name, readErr, rbErr)
+				}
+				return fmt.Errorf("%w: backup %s: %w", errRootUnwritable, name, readErr)
 			}
+			b.data = orig
+			b.mode = info.Mode().Perm()
+			b.existed = true
 		}
-		if err := os.Rename(filepath.Join(stageDir, name), dst); err != nil {
-			rollback()
-			return fmt.Errorf("%w: install %s: %v", errRootUnwritable, name, err)
+		if err := renameWithRetry(filepath.Join(stageDir, name), dst); err != nil {
+			if rbErr := rollback(); rbErr != nil {
+				return fmt.Errorf("%w: install %s: %w (rollback failed: %w)", errRootUnwritable, name, err, rbErr)
+			}
+			return fmt.Errorf("%w: install %s: %w", errRootUnwritable, name, err)
 		}
 		backups = append(backups, b)
 	}
