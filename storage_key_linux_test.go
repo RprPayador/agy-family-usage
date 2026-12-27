@@ -1002,3 +1002,307 @@ func TestLinuxMigrateLegacyStoragePreUpgradeNoDeadlock(t *testing.T) {
 		}
 	})
 }
+
+func TestLinuxMigrateLegacyStorageSecondaryErrorsBlockSeal(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+	t.Setenv(linuxKeystoreEnv, linuxKeystoreMachine)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+
+	t.Run("secondary save failure returns error and skips storage seal", func(t *testing.T) {
+		resetMasterKeyCache()
+		origRename := renameFile
+		t.Cleanup(func() { renameFile = origRename })
+
+		dirs := paths{data: filepath.Join(t.TempDir(), "secondary-save-fail")}
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		member := sampleMembership("tok-secondary-save-fail")
+		st := stateData{LastState: "sent", Sent: 101, Interval: 300, Version: "0.4.17"}
+		plainMember, _ := json.Marshal(member)
+		plainState, _ := json.Marshal(st)
+		if err := os.WriteFile(filepath.Join(dirs.data, authorizationFile), plainMember, 0600); err != nil {
+			t.Fatal(err)
+		}
+		statePath := filepath.Join(dirs.data, stateFile)
+		if err := os.WriteFile(statePath, plainState, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		renameFile = func(oldpath, newpath string) error {
+			if filepath.Base(newpath) == stateFile {
+				return errors.New("simulated secondary save failure")
+			}
+			return os.Rename(oldpath, newpath)
+		}
+
+		err := dirs.migrateLegacyStorage(authorizationFile, member)
+		if !errors.Is(err, invalidStorage) {
+			t.Fatalf("expected invalidStorage on secondary save failure, got %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dirs.data, storageSealFile)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("storage-sealed.dat must not be written on secondary save failure, statErr=%v", statErr)
+		}
+		if dirs.hasValidStorageSeal() {
+			t.Fatal("hasValidStorageSeal() must be false after secondary save failure")
+		}
+		if raw, readErr := os.ReadFile(statePath); readErr != nil || !bytes.Equal(raw, plainState) {
+			t.Fatalf("failed secondary state file should remain unchanged, err=%v", readErr)
+		}
+	})
+
+	t.Run("secondary non-ErrNotExist read failure returns error and skips storage seal", func(t *testing.T) {
+		resetMasterKeyCache()
+		dirs := paths{data: filepath.Join(t.TempDir(), "secondary-read-fail")}
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		member := sampleMembership("tok-secondary-read-fail")
+		plainMember, _ := json.Marshal(member)
+		memberPath := filepath.Join(dirs.data, authorizationFile)
+		if err := os.WriteFile(memberPath, plainMember, 0600); err != nil {
+			t.Fatal(err)
+		}
+		decoy := filepath.Join(t.TempDir(), "decoy-state.dat")
+		if err := os.WriteFile(decoy, []byte(`{"last_state":"sent"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(decoy, filepath.Join(dirs.data, stateFile)); err != nil {
+			t.Fatal(err)
+		}
+
+		err := dirs.migrateLegacyStorage(authorizationFile, member)
+		if !errors.Is(err, invalidStorage) {
+			t.Fatalf("expected invalidStorage on symlink secondary file, got %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dirs.data, storageSealFile)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("storage-sealed.dat must not be written on secondary read failure, statErr=%v", statErr)
+		}
+		if raw, readErr := os.ReadFile(memberPath); readErr != nil || !bytes.Equal(raw, plainMember) {
+			t.Fatalf("primary file should not be modified when secondary pre-check fails, err=%v", readErr)
+		}
+	})
+}
+
+func TestLinuxMigrateLegacyStorageBusinessLockCoordination(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+	t.Setenv(linuxKeystoreEnv, linuxKeystoreMachine)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+
+	t.Run("waits for held business lock and preserves concurrent secondary write", func(t *testing.T) {
+		resetMasterKeyCache()
+		dirs := paths{data: filepath.Join(t.TempDir(), "biz-lock-wait")}
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		member := sampleMembership("tok-biz-lock-wait")
+		oldState := stateData{LastState: "waiting", Sent: 111, Interval: 300, Version: "0.4.17"}
+		newState := stateData{LastState: "sent", Sent: 222, Interval: 300, Version: "0.4.20"}
+		plainMember, _ := json.Marshal(member)
+		oldStateJSON, _ := json.Marshal(oldState)
+		newStateJSON, _ := json.Marshal(newState)
+		if err := os.WriteFile(filepath.Join(dirs.data, authorizationFile), plainMember, 0600); err != nil {
+			t.Fatal(err)
+		}
+		statePath := filepath.Join(dirs.data, stateFile)
+		if err := os.WriteFile(statePath, oldStateJSON, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		unlockSync, err := dirs.tryLockNamed(syncLockFile)
+		if err != nil {
+			t.Fatalf("acquire syncLockFile: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- dirs.migrateLegacyStorage(authorizationFile, member)
+		}()
+
+		time.Sleep(35 * time.Millisecond)
+		if _, statErr := os.Stat(filepath.Join(dirs.data, storageSealFile)); !errors.Is(statErr, os.ErrNotExist) {
+			unlockSync()
+			t.Fatalf("migration must not seal while sync.lock is held, statErr=%v", statErr)
+		}
+
+		// Simulate concurrent business write completing before releasing sync.lock.
+		if err := os.WriteFile(statePath, newStateJSON, 0600); err != nil {
+			unlockSync()
+			t.Fatal(err)
+		}
+		unlockSync()
+
+		select {
+		case migErr := <-done:
+			if migErr != nil {
+				t.Fatalf("migrateLegacyStorage failed after sync.lock release: %v", migErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for migrateLegacyStorage after releasing sync.lock")
+		}
+
+		if !dirs.hasValidStorageSeal() {
+			t.Fatal("expected valid storage-sealed.dat after migration completed")
+		}
+		var gotState stateData
+		if err := dirs.load(stateFile, &gotState); err != nil {
+			t.Fatalf("load migrated stateFile: %v", err)
+		}
+		if gotState.Sent != newState.Sent || gotState.LastState != newState.LastState {
+			t.Fatalf("concurrent write was clobbered: got %+v, want %+v", gotState, newState)
+		}
+	})
+
+	t.Run("returns busy error without sealing when secondary business lock stays held", func(t *testing.T) {
+		resetMasterKeyCache()
+		origTimeout := stateLockTimeout
+		stateLockTimeout = 40 * time.Millisecond
+		t.Cleanup(func() { stateLockTimeout = origTimeout })
+
+		dirs := paths{data: filepath.Join(t.TempDir(), "biz-lock-timeout")}
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		member := sampleMembership("tok-biz-lock-timeout")
+		st := stateData{LastState: "sent", Sent: 333, Interval: 300, Version: "0.4.17"}
+		plainMember, _ := json.Marshal(member)
+		plainState, _ := json.Marshal(st)
+		memberPath := filepath.Join(dirs.data, authorizationFile)
+		if err := os.WriteFile(memberPath, plainMember, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dirs.data, stateFile), plainState, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		unlockSync, err := dirs.tryLockNamed(syncLockFile)
+		if err != nil {
+			t.Fatalf("acquire syncLockFile: %v", err)
+		}
+		defer unlockSync()
+
+		if err := dirs.migrateLegacyStorage(authorizationFile, member); !errors.Is(err, errLockTimeout) {
+			t.Fatalf("expected errLockTimeout when sync.lock stays held, got %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dirs.data, storageSealFile)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("storage-sealed.dat must not be written on lock timeout, statErr=%v", statErr)
+		}
+		if raw, readErr := os.ReadFile(memberPath); readErr != nil || !bytes.Equal(raw, plainMember) {
+			t.Fatalf("primary file should remain plaintext on lock timeout, err=%v", readErr)
+		}
+	})
+
+	t.Run("two callers holding distinct outer business locks do not deadlock", func(t *testing.T) {
+		resetMasterKeyCache()
+		origTimeout := stateLockTimeout
+		stateLockTimeout = 60 * time.Millisecond
+		t.Cleanup(func() { stateLockTimeout = origTimeout })
+
+		dirs := paths{data: filepath.Join(t.TempDir(), "biz-lock-nodeadlock")}
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		member := sampleMembership("tok-biz-lock-nodeadlock")
+		st := stateData{LastState: "sent", Sent: 444, Interval: 300, Version: "0.4.17"}
+		plainMember, _ := json.Marshal(member)
+		plainState, _ := json.Marshal(st)
+		if err := os.WriteFile(filepath.Join(dirs.data, authorizationFile), plainMember, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dirs.data, stateFile), plainState, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		unlockMember, err := dirs.tryLockNamed(membershipLockFile)
+		if err != nil {
+			t.Fatalf("acquire membershipLockFile: %v", err)
+		}
+		defer unlockMember()
+		unlockSync, err := dirs.tryLockNamed(syncLockFile)
+		if err != nil {
+			t.Fatalf("acquire syncLockFile: %v", err)
+		}
+		defer unlockSync()
+
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		go func() {
+			<-start
+			errs <- dirs.migrateLegacyStorage(authorizationFile, member)
+		}()
+		go func() {
+			<-start
+			errs <- dirs.migrateLegacyStorage(stateFile, st)
+		}()
+		close(start)
+
+		for i := 0; i < 2; i++ {
+			select {
+			case err := <-errs:
+				if !errors.Is(err, errLockTimeout) {
+					t.Fatalf("expected errLockTimeout on cross-lock contention, got %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("deadlock detected when two callers hold distinct outer business locks")
+			}
+		}
+		if _, statErr := os.Stat(filepath.Join(dirs.data, storageSealFile)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("storage-sealed.dat must not be written after cross-lock timeout, statErr=%v", statErr)
+		}
+	})
+}
+
+func TestLinuxSealedDirForgedPlaintextStillFailsClosed(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+	t.Setenv(linuxKeystoreEnv, linuxKeystoreMachine)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	resetMasterKeyCache()
+
+	dirs := paths{data: filepath.Join(t.TempDir(), "sealed-forged-plaintext")}
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	member := sampleMembership("tok-sealed-forged")
+	plainMember, _ := json.Marshal(member)
+	if err := os.WriteFile(filepath.Join(dirs.data, authorizationFile), plainMember, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var loadedMember membership
+	if err := dirs.load(authorizationFile, &loadedMember); err != nil || loadedMember != member {
+		t.Fatalf("initial legacy migration load failed: %+v, err=%v", loadedMember, err)
+	}
+	if !dirs.hasValidStorageSeal() {
+		t.Fatal("expected valid storage-sealed.dat after migration")
+	}
+
+	// Inject forged plaintext stateFile and anchorFile into the sealed directory.
+	forgedState, _ := json.Marshal(stateData{LastState: "sent", Sent: 999, Interval: 300, Version: "0.4.20"})
+	statePath := filepath.Join(dirs.data, stateFile)
+	if err := os.WriteFile(statePath, forgedState, 0600); err != nil {
+		t.Fatal(err)
+	}
+	forgedAnchor, _ := json.Marshal(anchorBook{Login: anchorBinding(account)})
+	anchorPath := filepath.Join(dirs.data, anchorFile)
+	if err := os.WriteFile(anchorPath, forgedAnchor, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotState stateData
+	if err := dirs.load(stateFile, &gotState); !errors.Is(err, invalidStorage) {
+		t.Fatalf("dirs.load on forged plaintext in sealed dir = %v, want invalidStorage", err)
+	}
+	if raw, readErr := os.ReadFile(statePath); readErr != nil || !bytes.Equal(raw, forgedState) {
+		t.Fatalf("forged state.dat was modified after rejected load: err=%v", readErr)
+	}
+
+	var gotAnchor anchorBook
+	if migrated, err := dirs.loadMigrating(anchorFile, &gotAnchor); !errors.Is(err, invalidStorage) || migrated {
+		t.Fatalf("dirs.loadMigrating on forged plaintext in sealed dir = (%v, %v), want (false, invalidStorage)", migrated, err)
+	}
+	if raw, readErr := os.ReadFile(anchorPath); readErr != nil || !bytes.Equal(raw, forgedAnchor) {
+		t.Fatalf("forged anchors.json was modified after rejected loadMigrating: err=%v", readErr)
+	}
+}

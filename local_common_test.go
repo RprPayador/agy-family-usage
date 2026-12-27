@@ -178,3 +178,25 @@ func TestRemoveFileWithRetryAndCleanupPropagation(t *testing.T) {
 		}
 	})
 }
+
+func TestProtectedStorageLockMapping(t *testing.T) {
+	want := map[string]string{
+		authorizationFile: membershipLockFile,
+		stateFile:         syncLockFile,
+		historyFile:       syncLockFile,
+		anchorFile:        desktopEvidenceLockFile,
+		verifiedCallsFile: verifiedCallsLockFile,
+		quotaCacheFile:    quotaLockFile,
+		personalFile:      personalViewLockFile,
+		personalViewFile:  personalViewLockFile,
+	}
+	for _, name := range protectedStorageFiles {
+		got := protectedStorageLock(name)
+		if got != want[name] || got == "" {
+			t.Fatalf("protectedStorageLock(%q) = %q, want %q", name, got, want[name])
+		}
+	}
+	if got := protectedStorageLock("unknown.dat"); got != "" {
+		t.Fatalf("protectedStorageLock(unknown.dat) = %q, want empty", got)
+	}
+}

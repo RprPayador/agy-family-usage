@@ -204,29 +204,70 @@ func (dirs paths) isStorageEncrypted() bool {
 // shot under an exclusive leaf lock, encrypting primaryName and any remaining
 // valid legacy plaintext files before writing the one-way storage seal marker.
 func (dirs paths) migrateLegacyStorage(primaryName string, primaryValue any) error {
-	storageMigrationMu.Lock()
-	defer storageMigrationMu.Unlock()
+	isSealed := func(raw []byte) bool {
+		_, err := storageSealer(raw, false)
+		return err == nil
+	}
+	deadline := time.Now().Add(stateLockTimeout)
+	for {
+		storageMigrationMu.Lock()
+		lockTimeout := max(time.Until(deadline), 0)
+		unlock, err := dirs.lockExclusive(context.Background(), storageKeyLockFile, lockTimeout)
+		if err != nil {
+			storageMigrationMu.Unlock()
+			if errors.Is(err, errLockTimeout) {
+				return errLockTimeout
+			}
+			return invalidStorage
+		}
 
-	unlock, err := dirs.lockExclusive(context.Background(), storageKeyLockFile, stateLockTimeout)
-	if err != nil {
-		return invalidStorage
-	}
-	defer unlock()
+		current, readErr := readFile(filepath.Join(dirs.data, primaryName), maxProtectedFileBytes)
+		if errors.Is(readErr, os.ErrNotExist) {
+			unlock()
+			storageMigrationMu.Unlock()
+			return nil
+		}
+		if readErr != nil {
+			unlock()
+			storageMigrationMu.Unlock()
+			return invalidStorage
+		}
+		if isSealed(current) {
+			// Another process already migrated this file while we waited for the lock.
+			unlock()
+			storageMigrationMu.Unlock()
+			return nil
+		}
+		if dirs.isStorageEncrypted() {
+			unlock()
+			storageMigrationMu.Unlock()
+			return invalidStorage
+		}
 
-	current, readErr := readFile(filepath.Join(dirs.data, primaryName), maxProtectedFileBytes)
-	if errors.Is(readErr, os.ErrNotExist) {
-		return nil
+		unlockSecondary, secErr := dirs.tryLockSecondaryMigrationFiles(primaryName, isSealed)
+		if errors.Is(secErr, errLockTimeout) {
+			unlock()
+			storageMigrationMu.Unlock()
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return errLockTimeout
+			}
+			time.Sleep(min(lockPollInterval, remaining))
+			continue
+		}
+		if secErr != nil {
+			unlock()
+			storageMigrationMu.Unlock()
+			return secErr
+		}
+		defer func() {
+			unlockSecondary()
+			unlock()
+			storageMigrationMu.Unlock()
+		}()
+		break
 	}
-	if readErr != nil {
-		return invalidStorage
-	}
-	if _, unsealErr := storageSealer(current, false); unsealErr == nil {
-		// Another process already migrated this file while we waited for the lock.
-		return nil
-	}
-	if dirs.isStorageEncrypted() {
-		return invalidStorage
-	}
+
 	if err := dirs.save(primaryName, primaryValue); err != nil {
 		return err
 	}
@@ -235,14 +276,19 @@ func (dirs paths) migrateLegacyStorage(primaryName string, primaryValue any) err
 			continue
 		}
 		raw, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		if _, unsealErr := storageSealer(raw, false); unsealErr == nil {
+		if err != nil {
+			return err
+		}
+		if isSealed(raw) {
 			continue
 		}
 		if decoded, ok := decodeLegacyProtectedFile(name, raw); ok {
-			_ = dirs.save(name, decoded)
+			if err := dirs.save(name, decoded); err != nil {
+				return err
+			}
 		}
 	}
 	return dirs.writeStorageSeal()
@@ -284,14 +330,12 @@ func (dirs paths) loadMigrating(name string, value any) (migrated bool, err erro
 		return false, nil
 	}
 	if dirs.isStorageEncrypted() {
-		if !dirs.hasValidStorageSeal() {
-			if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil {
-				if plain, unsealErr := storageSealer(refreshed, false); unsealErr == nil {
-					if !dirs.decodeProtected(name, plain, value) {
-						return false, invalidStorage
-					}
-					return false, nil
+		if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil {
+			if plain, unsealErr := storageSealer(refreshed, false); unsealErr == nil {
+				if !dirs.decodeProtected(name, plain, value) {
+					return false, invalidStorage
 				}
+				return false, nil
 			}
 		}
 		return false, invalidStorage

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -273,6 +274,217 @@ func TestWindowsLoadMigratingBlocksPlaintextAfterSealOrEncryptedAuth(t *testing.
 	if migrated, err := dirs.loadMigrating(anchorFile, &ab); !errors.Is(err, invalidStorage) || migrated {
 		t.Fatalf("loadMigrating(anchors.json) without seal = (%v, %v), want (false, invalidStorage)", migrated, err)
 	}
+}
+
+func TestWindowsConcurrentFirstMigrationLoadMigratingSucceeds(t *testing.T) {
+	stubAuthenticatedSealer(t)
+
+	dirs := paths{data: t.TempDir()}
+	wantAnchor := anchorBook{Login: anchorBinding(account)}
+	wantVC := verifiedCallBook{Login: verifiedCallsBinding(account)}
+	anchorJSON, _ := json.Marshal(wantAnchor)
+	vcJSON, _ := json.Marshal(wantVC)
+	if err := os.WriteFile(filepath.Join(dirs.data, anchorFile), anchorJSON, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirs.data, verifiedCallsFile), vcJSON, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*2)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			var ab anchorBook
+			migrated, err := dirs.loadMigrating(anchorFile, &ab)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if migrated {
+				if err := dirs.migrateLegacyStorage(anchorFile, ab); err != nil {
+					errs <- err
+					return
+				}
+			}
+			var vc verifiedCallBook
+			migrated, err = dirs.loadMigrating(verifiedCallsFile, &vc)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if migrated {
+				if err := dirs.migrateLegacyStorage(verifiedCallsFile, vc); err != nil {
+					errs <- err
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Windows migration error: %v", err)
+	}
+	if !dirs.hasValidStorageSeal() {
+		t.Fatal("expected valid storage-sealed.dat after concurrent Windows migration")
+	}
+}
+
+func testWindowsMembership(seed string) membership {
+	now := time.Now().Truncate(time.Second)
+	return membership{
+		Server: "https://example.invalid",
+		Scope:  scope{CLI: true, Desktop: true},
+		redemption: redemption{
+			Permit: testPermit(now),
+			Upload: digest(seed),
+		},
+	}
+}
+
+func TestWindowsMigrateLegacyStorageSecondaryErrorBlocksSeal(t *testing.T) {
+	stubAuthenticatedSealer(t)
+	origRename := renameFile
+	origSleep := sleepRetry
+	t.Cleanup(func() {
+		renameFile = origRename
+		sleepRetry = origSleep
+	})
+	sleepRetry = func(time.Duration) {}
+
+	dirs := paths{data: t.TempDir()}
+	member := testWindowsMembership("tok-win-secondary-fail")
+	st := stateData{LastState: "sent", Sent: 101, Interval: 300, Version: "0.4.17"}
+	plainMember, _ := json.Marshal(member)
+	plainState, _ := json.Marshal(st)
+	if err := os.WriteFile(filepath.Join(dirs.data, authorizationFile), plainMember, 0600); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(dirs.data, stateFile)
+	if err := os.WriteFile(statePath, plainState, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	renameFile = func(oldpath, newpath string) error {
+		if filepath.Base(newpath) == stateFile {
+			return windows.ERROR_SHARING_VIOLATION
+		}
+		return os.Rename(oldpath, newpath)
+	}
+
+	if err := dirs.migrateLegacyStorage(authorizationFile, member); !errors.Is(err, invalidStorage) {
+		t.Fatalf("expected invalidStorage on secondary save failure, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dirs.data, storageSealFile)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("storage-sealed.dat must not be written on secondary save failure, statErr=%v", statErr)
+	}
+	if raw, readErr := os.ReadFile(statePath); readErr != nil || !bytes.Equal(raw, plainState) {
+		t.Fatalf("failed secondary state file should remain unchanged, err=%v", readErr)
+	}
+}
+
+func TestWindowsMigrateLegacyStorageBusinessLockCoordination(t *testing.T) {
+	stubAuthenticatedSealer(t)
+
+	t.Run("waits for held business lock and preserves concurrent secondary write", func(t *testing.T) {
+		dirs := paths{data: t.TempDir()}
+		member := testWindowsMembership("tok-win-biz-wait")
+		oldState := stateData{LastState: "waiting", Sent: 111, Interval: 300, Version: "0.4.17"}
+		newState := stateData{LastState: "sent", Sent: 222, Interval: 300, Version: "0.4.20"}
+		plainMember, _ := json.Marshal(member)
+		oldStateJSON, _ := json.Marshal(oldState)
+		newStateJSON, _ := json.Marshal(newState)
+		if err := os.WriteFile(filepath.Join(dirs.data, authorizationFile), plainMember, 0600); err != nil {
+			t.Fatal(err)
+		}
+		statePath := filepath.Join(dirs.data, stateFile)
+		if err := os.WriteFile(statePath, oldStateJSON, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		unlockSync, err := dirs.tryLockNamed(syncLockFile)
+		if err != nil {
+			t.Fatalf("acquire syncLockFile: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- dirs.migrateLegacyStorage(authorizationFile, member)
+		}()
+
+		time.Sleep(35 * time.Millisecond)
+		if _, statErr := os.Stat(filepath.Join(dirs.data, storageSealFile)); !errors.Is(statErr, os.ErrNotExist) {
+			unlockSync()
+			t.Fatalf("migration must not seal while sync.lock is held, statErr=%v", statErr)
+		}
+
+		if err := os.WriteFile(statePath, newStateJSON, 0600); err != nil {
+			unlockSync()
+			t.Fatal(err)
+		}
+		unlockSync()
+
+		select {
+		case migErr := <-done:
+			if migErr != nil {
+				t.Fatalf("migrateLegacyStorage failed after sync.lock release: %v", migErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for migrateLegacyStorage after releasing sync.lock")
+		}
+
+		if !dirs.hasValidStorageSeal() {
+			t.Fatal("expected valid storage-sealed.dat after migration completed")
+		}
+		var gotState stateData
+		if err := dirs.load(stateFile, &gotState); err != nil {
+			t.Fatalf("load migrated stateFile: %v", err)
+		}
+		if gotState.Sent != newState.Sent || gotState.LastState != newState.LastState {
+			t.Fatalf("concurrent write was clobbered: got %+v, want %+v", gotState, newState)
+		}
+	})
+
+	t.Run("returns busy error without sealing when secondary business lock stays held", func(t *testing.T) {
+		origTimeout := stateLockTimeout
+		stateLockTimeout = 40 * time.Millisecond
+		t.Cleanup(func() { stateLockTimeout = origTimeout })
+
+		dirs := paths{data: t.TempDir()}
+		member := testWindowsMembership("tok-win-biz-timeout")
+		st := stateData{LastState: "sent", Sent: 333, Interval: 300, Version: "0.4.17"}
+		plainMember, _ := json.Marshal(member)
+		plainState, _ := json.Marshal(st)
+		memberPath := filepath.Join(dirs.data, authorizationFile)
+		if err := os.WriteFile(memberPath, plainMember, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dirs.data, stateFile), plainState, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		unlockSync, err := dirs.tryLockNamed(syncLockFile)
+		if err != nil {
+			t.Fatalf("acquire syncLockFile: %v", err)
+		}
+		defer unlockSync()
+
+		if err := dirs.migrateLegacyStorage(authorizationFile, member); !errors.Is(err, errLockTimeout) {
+			t.Fatalf("expected errLockTimeout when sync.lock stays held, got %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dirs.data, storageSealFile)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("storage-sealed.dat must not be written on lock timeout, statErr=%v", statErr)
+		}
+		if raw, readErr := os.ReadFile(memberPath); readErr != nil || !bytes.Equal(raw, plainMember) {
+			t.Fatalf("primary file should remain plaintext on lock timeout, err=%v", readErr)
+		}
+	})
 }
 
 func TestOpenLockHandleTransientConflictRetry(t *testing.T) {
