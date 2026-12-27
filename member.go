@@ -137,7 +137,7 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 		return reportStatus{State: "storage"}, err
 	}
 	defer unlockView()
-	if ensureDataDir(dirs.data) != nil || dirs.save(authorizationFile, member) != nil {
+	if ensureDataDir(dirs.data) != nil || dirs.save(authorizationFile, member) != nil || dirs.writeStorageSeal() != nil {
 		return reportStatus{State: "storage"}, invalidStorage
 	}
 	// A fresh invitation starts a clean schedule; anchors and verified-calls are
@@ -179,7 +179,7 @@ func (dirs paths) stop(reason string) reportStatus {
 	// Remove authorizationFile first so any concurrent writer fails dirs.guard().
 	var firstErr error
 	authRemoved := false
-	for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile} {
+	for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile, storageSealFile} {
 		err := removeFileWithRetry(filepath.Join(dirs.data, name))
 		if name == authorizationFile && err == nil {
 			authRemoved = true
@@ -627,7 +627,11 @@ func (dirs paths) readCachedQuotaContext(ctx context.Context, member membership,
 		if age := time.Now().UnixMilli() - cached.At; cached.At >= member.Permit.From && age >= 0 && age <= maxAge.Milliseconds() {
 			if migrated {
 				if unlock, lockErr := dirs.lockExclusive(ctx, quotaLockFile, lockTimeout); lockErr == nil {
-					_ = dirs.save(quotaCacheFile, cached)
+					var fresh quotaCache
+					if stillMigrated, freshErr := dirs.loadMigrating(quotaCacheFile, &fresh); freshErr == nil && stillMigrated && fresh.Binding == binding && fresh.Raw != "" {
+						_ = dirs.migrateLegacyStorage(quotaCacheFile, fresh)
+						cached = fresh
+					}
 					unlock()
 				}
 			}

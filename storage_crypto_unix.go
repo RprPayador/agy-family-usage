@@ -28,7 +28,6 @@ const (
 	storageKeyLegacyAccount = "storage-master-key"
 	storageKeyAccountPrefix = "storage-master-key:"
 	storageKeyLabel         = "agy-family-usage-master-key"
-	storageKeyLockFile      = ".storage-key.lock"
 )
 
 var (
@@ -276,7 +275,61 @@ func generateRandomKey() ([]byte, error) {
 	return key, nil
 }
 
+// masterKeyPresent reports whether a master key already exists for dataDir in
+// the in-process cache or backing platform keystore. If the keystore returns
+// an error other than errKeyNotFound (for example, a locked keychain or D-Bus
+// outage), it fails closed by returning true so callers never downgrade to
+// plaintext decoding.
+func masterKeyPresent(dataDir string) bool {
+	return masterKeyPresentWithLock(dataDir, false)
+}
+
+// masterKeyPresentLocked is the lock-held variant of masterKeyPresent for
+// callers that already hold acquireStorageKeyLock(dataDir).
+func masterKeyPresentLocked(dataDir string) bool {
+	return masterKeyPresentWithLock(dataDir, true)
+}
+
+func masterKeyPresentWithLock(dataDir string, locked bool) bool {
+	cacheKey := canonicalDataDir(dataDir)
+	unixKeyStoreMu.RLock()
+	if cached, ok := masterKeyCache[cacheKey]; ok && len(cached) == masterKeySize {
+		unixKeyStoreMu.RUnlock()
+		return true
+	}
+	store := unixKeyStore
+	unixKeyStoreMu.RUnlock()
+	if store == nil {
+		return true
+	}
+	var (
+		key []byte
+		err error
+	)
+	if locked {
+		key, err = loadKeyFromStoreLocked(store, dataDir)
+	} else {
+		key, err = store.loadKey(dataDir)
+	}
+	if err == nil {
+		valid := len(key) == masterKeySize
+		zeroBytes(key)
+		return valid
+	}
+	return !errors.Is(err, errKeyNotFound)
+}
+
 func getMasterKey(dataDir string) ([]byte, error) {
+	return getMasterKeyWithLock(dataDir, false)
+}
+
+// getMasterKeyLocked is the lock-held variant of getMasterKey for callers that
+// already hold acquireStorageKeyLock(dataDir).
+func getMasterKeyLocked(dataDir string) ([]byte, error) {
+	return getMasterKeyWithLock(dataDir, true)
+}
+
+func getMasterKeyWithLock(dataDir string, locked bool) ([]byte, error) {
 	cacheKey := canonicalDataDir(dataDir)
 	unixKeyStoreMu.RLock()
 	if cached, ok := masterKeyCache[cacheKey]; ok && len(cached) == masterKeySize {
@@ -290,7 +343,15 @@ func getMasterKey(dataDir string) ([]byte, error) {
 	if store == nil {
 		return nil, invalidStorage
 	}
-	key, err := store.loadKey(dataDir)
+	var (
+		key []byte
+		err error
+	)
+	if locked {
+		key, err = loadKeyFromStoreLocked(store, dataDir)
+	} else {
+		key, err = store.loadKey(dataDir)
+	}
 	if err != nil {
 		if errors.Is(err, errKeyNotFound) {
 			return nil, invalidStorage

@@ -1578,9 +1578,10 @@ func TestPersistDesktopLogProofsEncryptsAnchorsAndFailsClosedOnTamper(t *testing
 	dirs := testPaths(t)
 	stubIdentity(t, account)
 	writeDesktopProfile(t, dirs, account)
-	seedDesktopAuthMember(t, dirs, now)
-
-	// Start from a legacy plaintext anchors.json to also verify automatic migration.
+	// Start from a valid legacy full-plaintext directory on Unix (where both
+	// membership.dat and anchors.json are legacy plaintext before one-shot
+	// migration + sealing), or from sealed storage on Windows (where an already
+	// encrypted membership.dat intentionally blocks plaintext anchors.json).
 	legacyProofID := digest("resp-legacy-plain-000001")
 	legacyBook := anchorBook{
 		Login:   anchorBinding(account),
@@ -1597,8 +1598,26 @@ func TestPersistDesktopLogProofsEncryptsAnchorsAndFailsClosedOnTamper(t *testing
 	if err := os.MkdirAll(dirs.data, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeJSON(filepath.Join(dirs.data, anchorFile), legacyBook); err != nil {
-		t.Fatal(err)
+	if runtime.GOOS == "windows" {
+		seedDesktopAuthMember(t, dirs, now)
+		if err := dirs.save(anchorFile, legacyBook); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		member := membership{
+			Server: "https://example.invalid",
+			Scope:  scope{CLI: true, Desktop: true},
+			redemption: redemption{
+				Permit: testPermit(now),
+				Upload: strings.Repeat("d", 64),
+			},
+		}
+		if err := writeJSON(filepath.Join(dirs.data, authorizationFile), member); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeJSON(filepath.Join(dirs.data, anchorFile), legacyBook); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	newRespID := "resp-encrypted-log-00001"

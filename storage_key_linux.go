@@ -31,17 +31,6 @@ const (
 	linuxMachineKDFDomain    = "agy-family-usage-machine-key-v1"
 )
 
-var linuxProtectedStateFiles = []string{
-	authorizationFile,
-	stateFile,
-	anchorFile,
-	verifiedCallsFile,
-	historyFile,
-	quotaCacheFile,
-	personalFile,
-	personalViewFile,
-}
-
 // Overridable in tests.
 var (
 	linuxSecretToolLookPath = func() (string, error) { return exec.LookPath("secret-tool") }
@@ -160,7 +149,7 @@ func hasMachineSaltFile(dataDir string) (bool, error) {
 
 func hasExistingEncryptedStateFiles(dataDir string) (bool, error) {
 	buf := make([]byte, len(envelopeMagic))
-	for _, name := range linuxProtectedStateFiles {
+	for _, name := range protectedStorageFiles {
 		path := filepath.Join(dataDir, name)
 		info, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {

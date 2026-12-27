@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func extractSecretToolAccount(args []string) string {
@@ -858,4 +859,146 @@ func TestLinuxKeyStoreConcurrentAutoInitAndBackfill(t *testing.T) {
 		t.Fatalf("concurrent backfill error: %v", err)
 	}
 	assertKeystoreBackendFile(t, dirs.data, linuxKeystoreSecretSvc)
+}
+
+func TestLinuxMigrateLegacyStoragePreUpgradeNoDeadlock(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+
+	runWithTimeout := func(t *testing.T, fn func() error) error {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			done <- fn()
+		}()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("migrateLegacyStorage deadlocked re-entering storageKeyCreateMu")
+			return nil
+		}
+	}
+
+	t.Run("pre-upgrade machine salt without backend backfills and fails closed without deadlock", func(t *testing.T) {
+		t.Setenv(linuxKeystoreEnv, "")
+		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+		resetMasterKeyCache()
+
+		dirs := paths{data: filepath.Join(t.TempDir(), "pre-upgrade-machine")}
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate pre-upgrade Linux directory: .master.salt exists, .keystore-backend does not.
+		saltHex := strings.Repeat("a", linuxMachineSaltLen*2)
+		if err := os.WriteFile(filepath.Join(dirs.data, linuxMachineSaltFile), []byte(saltHex), 0600); err != nil {
+			t.Fatal(err)
+		}
+		st := stateData{LastState: "sent", Sent: 12345, Interval: 300, Version: "0.4.17"}
+		plainState, err := json.Marshal(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statePath := filepath.Join(dirs.data, stateFile)
+		if err := os.WriteFile(statePath, plainState, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		err = runWithTimeout(t, func() error {
+			return dirs.migrateLegacyStorage(stateFile, st)
+		})
+		if !errors.Is(err, invalidStorage) {
+			t.Fatalf("migrateLegacyStorage with existing .master.salt = %v, want invalidStorage", err)
+		}
+		assertKeystoreBackendFile(t, dirs.data, linuxKeystoreMachine)
+		if raw, readErr := os.ReadFile(statePath); readErr != nil || !bytes.Equal(raw, plainState) {
+			t.Fatalf("state.dat was modified after rejected migration: err=%v", readErr)
+		}
+	})
+
+	t.Run("pre-upgrade secret-service key without backend backfills and fails closed without deadlock", func(t *testing.T) {
+		setupMockSecretTool(t)
+		t.Setenv(linuxKeystoreEnv, "")
+		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+		resetMasterKeyCache()
+
+		dirs := paths{data: filepath.Join(t.TempDir(), "pre-upgrade-ss")}
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		// Seed Secret Service key via save, then strip .keystore-backend and encrypted files
+		// to simulate a pre-upgrade Secret Service directory encountering a plaintext file.
+		if err := dirs.save(authorizationFile, sampleMembership("tok-pre-upgrade-ss")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(dirs.data, linuxKeystoreBackendFile)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(dirs.data, authorizationFile)); err != nil {
+			t.Fatal(err)
+		}
+		resetMasterKeyCache()
+
+		st := stateData{LastState: "sent", Sent: 23456, Interval: 300, Version: "0.4.17"}
+		plainState, err := json.Marshal(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statePath := filepath.Join(dirs.data, stateFile)
+		if err := os.WriteFile(statePath, plainState, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		err = runWithTimeout(t, func() error {
+			return dirs.migrateLegacyStorage(stateFile, st)
+		})
+		if !errors.Is(err, invalidStorage) {
+			t.Fatalf("migrateLegacyStorage with existing Secret Service key = %v, want invalidStorage", err)
+		}
+		assertKeystoreBackendFile(t, dirs.data, linuxKeystoreSecretSvc)
+		if raw, readErr := os.ReadFile(statePath); readErr != nil || !bytes.Equal(raw, plainState) {
+			t.Fatalf("state.dat was modified after rejected migration: err=%v", readErr)
+		}
+	})
+
+	t.Run("pure legacy plaintext directory migrates, writes backend metadata, and seals without deadlock", func(t *testing.T) {
+		t.Setenv(linuxKeystoreEnv, "")
+		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+		resetMasterKeyCache()
+
+		dirs := paths{data: filepath.Join(t.TempDir(), "pure-legacy-linux")}
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		member := sampleMembership("tok-pure-legacy-linux")
+		st := stateData{LastState: "sent", Sent: 34567, Interval: 300, Version: "0.4.17"}
+		plainMember, _ := json.Marshal(member)
+		plainState, _ := json.Marshal(st)
+		if err := os.WriteFile(filepath.Join(dirs.data, authorizationFile), plainMember, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dirs.data, stateFile), plainState, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		err := runWithTimeout(t, func() error {
+			return dirs.migrateLegacyStorage(authorizationFile, member)
+		})
+		if err != nil {
+			t.Fatalf("migrateLegacyStorage on pure legacy directory failed: %v", err)
+		}
+		assertKeystoreBackendFile(t, dirs.data, linuxKeystoreMachine)
+		if !dirs.hasValidStorageSeal() {
+			t.Fatal("expected valid storage-sealed.dat after pure legacy migration")
+		}
+		for _, name := range []string{authorizationFile, stateFile} {
+			raw, readErr := os.ReadFile(filepath.Join(dirs.data, name))
+			if readErr != nil {
+				t.Fatalf("read %s: %v", name, readErr)
+			}
+			if !hasEnvelopeMagic(raw) {
+				t.Fatalf("expected %s to be encrypted after migration", name)
+			}
+		}
+	})
 }
