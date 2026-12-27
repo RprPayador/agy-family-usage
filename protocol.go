@@ -824,6 +824,7 @@ func (member membership) persistSessionSalt(newSalt string) {
 		return
 	}
 	defer unlock()
+	dirs = dirs.withHeldLock(membershipLockFile)
 	store, _, err := dirs.loadMemberships()
 	if err != nil || len(store.Slots) == 0 {
 		return

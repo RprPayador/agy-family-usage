@@ -91,8 +91,49 @@ func removeStaleTemps(dir, prefix string, maxAge time.Duration) {
 	}
 }
 
+type heldLockMask uint8
+
+const (
+	heldSyncLock heldLockMask = 1 << iota
+	heldDesktopEvidenceLock
+	heldVerifiedCallsLock
+	heldQuotaLock
+	heldPersonalViewLock
+	heldMembershipLock
+)
+
+func businessLockMask(lockFile string) heldLockMask {
+	switch lockFile {
+	case syncLockFile:
+		return heldSyncLock
+	case desktopEvidenceLockFile:
+		return heldDesktopEvidenceLock
+	case verifiedCallsLockFile:
+		return heldVerifiedCallsLock
+	case quotaLockFile:
+		return heldQuotaLock
+	case personalViewLockFile:
+		return heldPersonalViewLock
+	case membershipLockFile:
+		return heldMembershipLock
+	default:
+		return 0
+	}
+}
+
 type paths struct {
 	home, roaming, local, data, defaultData, cache, config string
+	heldLocks                                              heldLockMask
+}
+
+func (dirs paths) withHeldLock(lockFile string) paths {
+	dirs.heldLocks |= businessLockMask(lockFile)
+	return dirs
+}
+
+func (dirs paths) hasHeldLock(lockFile string) bool {
+	mask := businessLockMask(lockFile)
+	return mask != 0 && dirs.heldLocks&mask != 0
 }
 
 func (dirs paths) trustedDataDir() string {
@@ -140,6 +181,70 @@ var protectedStorageFiles = []string{
 	quotaCacheFile,
 	personalFile,
 	personalViewFile,
+}
+
+func protectedStorageLock(name string) string {
+	switch name {
+	case authorizationFile:
+		return membershipLockFile
+	case stateFile, historyFile:
+		return syncLockFile
+	case anchorFile:
+		return desktopEvidenceLockFile
+	case verifiedCallsFile:
+		return verifiedCallsLockFile
+	case quotaCacheFile:
+		return quotaLockFile
+	case personalFile, personalViewFile:
+		return personalViewLockFile
+	default:
+		return ""
+	}
+}
+
+// tryLockSecondaryMigrationFiles acquires non-blocking business locks for all
+// existing plaintext secondary protected files whose lock differs from
+// primaryName's lock and is not already held by the current call chain. If any
+// lock is busy or an error occurs, all acquired locks are released before
+// returning.
+func (dirs paths) tryLockSecondaryMigrationFiles(primaryName string, isEncrypted func(name string, raw []byte) bool) (func(), error) {
+	primaryLock := protectedStorageLock(primaryName)
+	locked := make(map[string]bool)
+	var unlocks []func()
+	releaseAll := func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}
+
+	for _, name := range protectedStorageFiles {
+		if name == primaryName {
+			continue
+		}
+		raw, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			releaseAll()
+			return nil, err
+		}
+		if isEncrypted != nil && isEncrypted(name, raw) {
+			continue
+		}
+		lockFile := protectedStorageLock(name)
+		if lockFile == "" || lockFile == primaryLock || locked[lockFile] || dirs.hasHeldLock(lockFile) {
+			continue
+		}
+		unlock, err := dirs.tryLockNamed(lockFile)
+		if err != nil {
+			releaseAll()
+			return nil, err
+		}
+		locked[lockFile] = true
+		unlocks = append(unlocks, unlock)
+	}
+	return releaseAll, nil
 }
 
 func decodeLegacyProtectedFile(name string, raw []byte) (any, bool) {

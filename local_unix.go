@@ -446,26 +446,55 @@ func (dirs paths) isStorageEncryptedWithLock(locked bool) bool {
 // and any remaining valid legacy plaintext files before writing the one-way
 // storage seal marker.
 func (dirs paths) migrateLegacyStorage(primaryName string, primaryValue any) error {
-	unlock, err := acquireStorageKeyLock(dirs.data)
-	if err != nil {
-		return err
-	}
-	defer unlock()
+	deadline := time.Now().Add(stateLockTimeout)
+	for {
+		unlock, err := acquireStorageKeyLock(dirs.data)
+		if err != nil {
+			return err
+		}
 
-	current, readErr := readFile(filepath.Join(dirs.data, primaryName), maxProtectedFileBytes)
-	if errors.Is(readErr, os.ErrNotExist) {
-		return nil
+		current, readErr := readFile(filepath.Join(dirs.data, primaryName), maxProtectedFileBytes)
+		if errors.Is(readErr, os.ErrNotExist) {
+			unlock()
+			return nil
+		}
+		if readErr != nil {
+			unlock()
+			return invalidStorage
+		}
+		if hasEnvelopeMagic(current) {
+			// Another process already migrated this file while we waited for the lock.
+			unlock()
+			return nil
+		}
+		if dirs.isStorageEncryptedLocked() {
+			unlock()
+			return invalidStorage
+		}
+
+		unlockSecondary, secErr := dirs.tryLockSecondaryMigrationFiles(primaryName, func(_ string, raw []byte) bool {
+			return hasEnvelopeMagic(raw)
+		})
+		if errors.Is(secErr, errLockTimeout) {
+			unlock()
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return errLockTimeout
+			}
+			time.Sleep(min(lockPollInterval, remaining))
+			continue
+		}
+		if secErr != nil {
+			unlock()
+			return secErr
+		}
+		defer func() {
+			unlockSecondary()
+			unlock()
+		}()
+		break
 	}
-	if readErr != nil {
-		return invalidStorage
-	}
-	if hasEnvelopeMagic(current) {
-		// Another process already migrated this file while we waited for the lock.
-		return nil
-	}
-	if dirs.isStorageEncryptedLocked() {
-		return invalidStorage
-	}
+
 	key, err := getOrCreateMasterKeyLocked(dirs.data)
 	if err != nil {
 		return err
@@ -479,11 +508,19 @@ func (dirs paths) migrateLegacyStorage(primaryName string, primaryValue any) err
 			continue
 		}
 		raw, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
-		if err != nil || hasEnvelopeMagic(raw) {
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if hasEnvelopeMagic(raw) {
 			continue
 		}
 		if decoded, ok := decodeLegacyProtectedFile(name, raw); ok {
-			_ = dirs.saveWithKey(name, decoded, key)
+			if err := dirs.saveWithKey(name, decoded, key); err != nil {
+				return err
+			}
 		}
 	}
 	return dirs.saveWithKey(storageSealFile, newStorageSealMarker(), key)
@@ -515,10 +552,8 @@ func (dirs paths) load(name string, value any) error {
 		return invalidStorage
 	}
 	if !hasEnvelopeMagic(raw) && dirs.isStorageEncrypted() {
-		if !dirs.hasValidStorageSeal() {
-			if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil && hasEnvelopeMagic(refreshed) {
-				raw = refreshed
-			}
+		if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil && hasEnvelopeMagic(refreshed) {
+			raw = refreshed
 		}
 		if !hasEnvelopeMagic(raw) {
 			return invalidStorage
@@ -569,10 +604,8 @@ func (dirs paths) loadMigrating(name string, value any) (migrated bool, err erro
 		return false, invalidStorage
 	}
 	if !hasEnvelopeMagic(raw) && dirs.isStorageEncrypted() {
-		if !dirs.hasValidStorageSeal() {
-			if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil && hasEnvelopeMagic(refreshed) {
-				raw = refreshed
-			}
+		if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil && hasEnvelopeMagic(refreshed) {
+			raw = refreshed
 		}
 		if !hasEnvelopeMagic(raw) {
 			return false, invalidStorage
