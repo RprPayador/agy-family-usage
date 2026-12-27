@@ -6,6 +6,7 @@ OUTPUT="${SCRIPT_DIR}/dist"
 UPDATE_PUBLIC_KEY=""
 SIGNING_KEY=""
 ALLOW_UNSIGNED=0
+MANIFEST_SCHEMA="${AGY_MANIFEST_SCHEMA:-v2}"
 PLATFORMS=("windows-amd64" "darwin-arm64" "darwin-amd64")
 
 while [[ $# -gt 0 ]]; do
@@ -13,11 +14,17 @@ while [[ $# -gt 0 ]]; do
     --output) OUTPUT="$2"; shift 2 ;;
     --public-key) UPDATE_PUBLIC_KEY="$2"; shift 2 ;;
     --signing-key) SIGNING_KEY="$2"; shift 2 ;;
+    --manifest-schema) MANIFEST_SCHEMA="$2"; shift 2 ;;
     --platforms) IFS=',' read -r -a PLATFORMS <<< "$2"; shift 2 ;;
     --allow-unsigned) ALLOW_UNSIGNED=1; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
+
+case "$MANIFEST_SCHEMA" in
+  v1|v2|agy-family-usage/manifest/v1|agy-family-usage/manifest/v2) ;;
+  *) echo "Invalid --manifest-schema: ${MANIFEST_SCHEMA} (expected v1 or v2)" >&2; exit 2 ;;
+esac
 
 mkdir -p "$OUTPUT"
 OUTPUT="$(cd "$OUTPUT" && pwd)"
@@ -155,7 +162,7 @@ JSON
   fi
 
   if [[ -n "$SIGNING_KEY" ]]; then
-    go run ./cmd/agy-release manifest "$SIGNING_KEY" agy "$VER" "$STAGE" "${STAGE}/manifest.json" "$PLATFORM_ID"
+    go run ./cmd/agy-release manifest --schema "$MANIFEST_SCHEMA" "$SIGNING_KEY" agy "$VER" "$STAGE" "${STAGE}/manifest.json" "$PLATFORM_ID"
     rm -f "${OUTPUT}/${DESC_NAME}"
     go run ./cmd/agy-release sign "$SIGNING_KEY" agy "$VER" "${STAGE}/${BIN_NAME}" "${OUTPUT}/${DESC_NAME}" "$PLATFORM_ID"
     cp "${STAGE}/${BIN_NAME}" "${OUTPUT}/${REL_BIN_NAME}"
