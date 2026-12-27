@@ -489,3 +489,50 @@ func TestStorageLoadMigratingUnixAEADAndCrossFileSwap(t *testing.T) {
 		t.Fatalf("cross-file swap loadMigrating(history.json) = (%v, %v), want (false, invalidStorage)", migrated, err)
 	}
 }
+
+func TestStorageUnixMasterKeyBlocksPlaintextDowngradeWithoutSealOrEncryptedFiles(t *testing.T) {
+	store := newMemoryKeyStore()
+	defer setUnixKeyStore(store)()
+
+	dirs := paths{data: filepath.Join(t.TempDir(), "sealed-unix")}
+	member := sampleMembership("tok-unix-key-gate")
+	if err := dirs.save(authorizationFile, member); err != nil {
+		t.Fatalf("save authorization: %v", err)
+	}
+	if err := dirs.writeStorageSeal(); err != nil {
+		t.Fatalf("writeStorageSeal: %v", err)
+	}
+
+	// Attacker deletes storage-sealed.dat and replaces EVERY file on disk with
+	// valid plaintext JSON, leaving only the master key in the platform keystore.
+	_ = os.Remove(filepath.Join(dirs.data, storageSealFile))
+	resetMasterKeyCache()
+
+	forgedAuth, _ := json.Marshal(member)
+	authPath := filepath.Join(dirs.data, authorizationFile)
+	if err := os.WriteFile(authPath, forgedAuth, 0600); err != nil {
+		t.Fatal(err)
+	}
+	forgedVC, _ := json.Marshal(verifiedCallBook{Login: verifiedCallsBinding("user@example.invalid")})
+	vcPath := filepath.Join(dirs.data, verifiedCallsFile)
+	if err := os.WriteFile(vcPath, forgedVC, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotMember membership
+	if err := dirs.load(authorizationFile, &gotMember); !errors.Is(err, invalidStorage) {
+		t.Fatalf("load(membership.dat) with master key in keystore = %v, want invalidStorage", err)
+	}
+	var gotVC verifiedCallBook
+	if migrated, err := dirs.loadMigrating(verifiedCallsFile, &gotVC); !errors.Is(err, invalidStorage) || migrated {
+		t.Fatalf("loadMigrating(verified-calls.json) with master key in keystore = (%v, %v), want (false, invalidStorage)", migrated, err)
+	}
+
+	// Neither file may be overwritten or re-signed.
+	if raw, err := os.ReadFile(authPath); err != nil || !bytes.Equal(raw, forgedAuth) {
+		t.Fatalf("membership.dat was modified after rejected plaintext load: err=%v", err)
+	}
+	if raw, err := os.ReadFile(vcPath); err != nil || !bytes.Equal(raw, forgedVC) {
+		t.Fatalf("verified-calls.json was modified after rejected plaintext load: err=%v", err)
+	}
+}

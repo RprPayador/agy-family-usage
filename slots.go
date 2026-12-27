@@ -222,8 +222,7 @@ func (dirs paths) loadStateStore() (stateStore, bool, error) {
 
 func (dirs paths) saveStateStore(store stateStore) error {
 	if len(store.Slots) == 0 && store.Legacy == nil {
-		_ = os.Remove(filepath.Join(dirs.data, stateFile))
-		return nil
+		return removeFileWithRetry(filepath.Join(dirs.data, stateFile))
 	}
 	store.Schema = multiSlotVersion
 	return dirs.save(stateFile, store)
@@ -261,10 +260,13 @@ func (dirs paths) saveSlotState(slotKey string, saved stateData, consumeLegacy b
 	return dirs.saveStateStore(store)
 }
 
-func (dirs paths) deleteSlotState(slotKey string, clearLegacy bool) {
+func (dirs paths) deleteSlotState(slotKey string, clearLegacy bool) error {
 	store, _, err := dirs.loadStateStore()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		return
+		return err
 	}
 	changed := false
 	if _, ok := store.Slots[slotKey]; ok {
@@ -276,8 +278,9 @@ func (dirs paths) deleteSlotState(slotKey string, clearLegacy bool) {
 		changed = true
 	}
 	if changed {
-		_ = dirs.saveStateStore(store)
+		return dirs.saveStateStore(store)
 	}
+	return nil
 }
 
 // --- Multi-slot history.json ---
@@ -304,12 +307,12 @@ func (dirs paths) loadHistoryStore() (historyStore, *bookFile, bool, error) {
 	if err != nil {
 		return historyStore{}, nil, false, err
 	}
-	return historyStore{Schema: multiSlotVersion, Slots: map[string]*bookFile{}}, &legacy, true, nil
+	return historyStore{Schema: multiSlotVersion, Slots: map[string]*bookFile{}}, &legacy, migrated, nil
 }
 
 func (dirs paths) saveHistoryStore(store historyStore) error {
 	if len(store.Slots) == 0 {
-		_ = os.Remove(filepath.Join(dirs.data, historyFile))
+		_ = removeFileWithRetry(filepath.Join(dirs.data, historyFile))
 		return nil
 	}
 	store.Schema = multiSlotVersion
@@ -334,7 +337,7 @@ func (dirs paths) deleteBookForSlot(slotKey, uploadDigest string) {
 	}
 	if legacy != nil {
 		if uploadDigest != "" && legacy.Binding == uploadDigest {
-			_ = os.Remove(filepath.Join(dirs.data, historyFile))
+			_ = removeFileWithRetry(filepath.Join(dirs.data, historyFile))
 			return
 		}
 		return
@@ -368,12 +371,12 @@ func (dirs paths) loadQuotaStore() (quotaStore, *quotaCache, bool, error) {
 	if err != nil {
 		return quotaStore{}, nil, false, err
 	}
-	return quotaStore{Schema: multiSlotVersion, Slots: map[string]quotaCache{}}, &legacy, true, nil
+	return quotaStore{Schema: multiSlotVersion, Slots: map[string]quotaCache{}}, &legacy, migrated, nil
 }
 
 func (dirs paths) saveQuotaStore(store quotaStore) error {
 	if len(store.Slots) == 0 {
-		_ = os.Remove(filepath.Join(dirs.data, quotaCacheFile))
+		_ = removeFileWithRetry(filepath.Join(dirs.data, quotaCacheFile))
 		return nil
 	}
 	store.Schema = multiSlotVersion
@@ -392,7 +395,7 @@ func (dirs paths) deleteSlotQuota(slotKey, localBinding string) {
 	}
 	if legacy != nil {
 		if localBinding == "" || legacy.Binding == localBinding {
-			_ = os.Remove(filepath.Join(dirs.data, quotaCacheFile))
+			_ = removeFileWithRetry(filepath.Join(dirs.data, quotaCacheFile))
 		}
 		return
 	}
@@ -459,10 +462,13 @@ func (dirs paths) savePersonalSlot(file, slotKey string, cache personalCache) er
 	return dirs.save(file, store)
 }
 
-func (dirs paths) deletePersonalSlot(file, slotKey, localBinding string) {
+func (dirs paths) deletePersonalSlot(file, slotKey, localBinding string) error {
 	store, legacy, err := dirs.loadPersonalStore(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		return
+		return err
 	}
 	changed := false
 	if _, ok := store.Slots[slotKey]; ok {
@@ -478,18 +484,18 @@ func (dirs paths) deletePersonalSlot(file, slotKey, localBinding string) {
 	}
 	if legacy != nil {
 		if localBinding == "" || legacy.Binding == localBinding {
-			_ = os.Remove(filepath.Join(dirs.data, file))
+			return removeFileWithRetry(filepath.Join(dirs.data, file))
 		}
-		return
+		return nil
 	}
 	if changed {
 		if len(store.Slots) == 0 {
-			_ = os.Remove(filepath.Join(dirs.data, file))
-		} else {
-			store.Schema = multiSlotVersion
-			_ = dirs.save(file, store)
+			return removeFileWithRetry(filepath.Join(dirs.data, file))
 		}
+		store.Schema = multiSlotVersion
+		return dirs.save(file, store)
 	}
+	return nil
 }
 
 // decodeProtected strictly decodes plain JSON into value. For single-slot

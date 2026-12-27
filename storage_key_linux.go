@@ -21,13 +21,14 @@ import (
 )
 
 const (
-	linuxKeystoreEnv       = "AGY_FAMILY_USAGE_KEYSTORE"
-	linuxKeystoreAuto      = "auto"
-	linuxKeystoreSecretSvc = "secret-service"
-	linuxKeystoreMachine   = "machine"
-	linuxMachineSaltFile   = ".master.salt"
-	linuxMachineSaltLen    = 32
-	linuxMachineKDFDomain  = "agy-family-usage-machine-key-v1"
+	linuxKeystoreEnv         = "AGY_FAMILY_USAGE_KEYSTORE"
+	linuxKeystoreAuto        = "auto"
+	linuxKeystoreSecretSvc   = "secret-service"
+	linuxKeystoreMachine     = "machine"
+	linuxKeystoreBackendFile = ".keystore-backend"
+	linuxMachineSaltFile     = ".master.salt"
+	linuxMachineSaltLen      = 32
+	linuxMachineKDFDomain    = "agy-family-usage-machine-key-v1"
 )
 
 // Overridable in tests.
@@ -77,36 +78,250 @@ func linuxKeystoreMode() (string, error) {
 	}
 }
 
+func readLinuxKeystoreBackend(dataDir string) (string, error) {
+	path := filepath.Join(dataDir, linuxKeystoreBackendFile)
+	if err := rejectSymlinkFile(path); err != nil {
+		return "", err
+	}
+	raw, err := readFile(path, 64)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", invalidStorage
+	}
+	backend := strings.ToLower(strings.TrimSpace(string(raw)))
+	switch backend {
+	case linuxKeystoreSecretSvc, linuxKeystoreMachine:
+		return backend, nil
+	default:
+		return "", fmt.Errorf("%w: invalid keystore backend metadata in %s", invalidStorage, linuxKeystoreBackendFile)
+	}
+}
+
+func writeLinuxKeystoreBackendLocked(dataDir, backend string) error {
+	if backend != linuxKeystoreSecretSvc && backend != linuxKeystoreMachine {
+		return invalidStorage
+	}
+	path := filepath.Join(dataDir, linuxKeystoreBackendFile)
+	if err := rejectSymlinkFile(path); err != nil {
+		return err
+	}
+	existing, err := readLinuxKeystoreBackend(dataDir)
+	if err != nil {
+		return err
+	}
+	if existing != "" {
+		if existing == backend {
+			return nil
+		}
+		return keystoreBackendConflictError(existing, backend)
+	}
+	return writeAtomicMode(path, []byte(backend+"\n"), 0600)
+}
+
+func backfillLinuxKeystoreBackend(dataDir, backend string, locked bool) error {
+	if locked {
+		return writeLinuxKeystoreBackendLocked(dataDir, backend)
+	}
+	unlock, err := acquireStorageKeyLock(dataDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return writeLinuxKeystoreBackendLocked(dataDir, backend)
+}
+
+func hasMachineSaltFile(dataDir string) (bool, error) {
+	saltPath := filepath.Join(dataDir, linuxMachineSaltFile)
+	info, err := os.Lstat(saltPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, invalidStorage
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%w: %s cannot be a symlink or non-regular file", invalidStorage, linuxMachineSaltFile)
+	}
+	return true, nil
+}
+
+func hasExistingEncryptedStateFiles(dataDir string) (bool, error) {
+	buf := make([]byte, len(envelopeMagic))
+	for _, name := range protectedStorageFiles {
+		path := filepath.Join(dataDir, name)
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, invalidStorage
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return false, fmt.Errorf("%w: state file cannot be a symlink or non-regular file", invalidStorage)
+		}
+		f, err := os.Open(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, invalidStorage
+		}
+		n, readErr := io.ReadFull(f, buf)
+		_ = f.Close()
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return false, invalidStorage
+		}
+		if n >= len(envelopeMagic) && hasEnvelopeMagic(buf[:n]) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (linuxKeyStore) loadKey(dataDir string) ([]byte, error) {
+	return loadLinuxKey(dataDir, false)
+}
+
+func (linuxKeyStore) loadKeyLocked(dataDir string) ([]byte, error) {
+	return loadLinuxKey(dataDir, true)
+}
+
+func loadLinuxKey(dataDir string, locked bool) ([]byte, error) {
 	mode, err := linuxKeystoreMode()
+	if err != nil {
+		return nil, err
+	}
+	bound, err := readLinuxKeystoreBackend(dataDir)
 	if err != nil {
 		return nil, err
 	}
 	switch mode {
 	case linuxKeystoreMachine:
-		return loadMachineBoundKey(dataDir)
-	case linuxKeystoreSecretSvc:
-		return loadSecretServiceKey(dataDir)
-	default:
-		// Auto mode: prefer Secret Service when available, and seamlessly fall
-		// back to 0600 machine-bound encryption when headless/SSH/no-D-Bus or
-		// when this dataDir was previously initialized in headless mode.
-		key, ssErr := loadSecretServiceKey(dataDir)
-		if ssErr == nil {
+		if bound != "" && bound != linuxKeystoreMachine {
+			return nil, keystoreBackendConflictError(bound, linuxKeystoreMachine)
+		}
+		key, mErr := loadMachineBoundKey(dataDir)
+		if mErr == nil {
+			if bound == "" {
+				if bfErr := backfillLinuxKeystoreBackend(dataDir, linuxKeystoreMachine, locked); bfErr != nil {
+					zeroBytes(key)
+					return nil, bfErr
+				}
+			}
 			return key, nil
 		}
-		if errors.Is(ssErr, errKeyNotFound) {
-			mKey, mErr := loadMachineBoundKey(dataDir)
-			if mErr == nil {
-				return mKey, nil
+		if errors.Is(mErr, errKeyNotFound) && bound == "" {
+			hasEnc, encErr := hasExistingEncryptedStateFiles(dataDir)
+			if encErr != nil {
+				return nil, encErr
 			}
-			return nil, errKeyNotFound
+			if hasEnc {
+				return nil, keystoreBackendConflictError(linuxKeystoreSecretSvc, linuxKeystoreMachine)
+			}
 		}
-		mKey, mErr := loadMachineBoundKey(dataDir)
-		if mErr == nil || errors.Is(mErr, errKeyNotFound) {
-			return mKey, mErr
+		return nil, mErr
+
+	case linuxKeystoreSecretSvc:
+		if bound != "" && bound != linuxKeystoreSecretSvc {
+			return nil, keystoreBackendConflictError(bound, linuxKeystoreSecretSvc)
+		}
+		if bound == "" {
+			hasSalt, saltErr := hasMachineSaltFile(dataDir)
+			if saltErr != nil {
+				return nil, saltErr
+			}
+			if hasSalt {
+				return nil, keystoreBackendConflictError(linuxKeystoreMachine, linuxKeystoreSecretSvc)
+			}
+		}
+		key, ssErr := loadSecretServiceKey(dataDir)
+		if ssErr == nil {
+			if bound == "" {
+				if bfErr := backfillLinuxKeystoreBackend(dataDir, linuxKeystoreSecretSvc, locked); bfErr != nil {
+					zeroBytes(key)
+					return nil, bfErr
+				}
+			}
+			return key, nil
+		}
+		if bound == linuxKeystoreSecretSvc && !errors.Is(ssErr, errKeyNotFound) {
+			return nil, boundSecretServiceUnavailableError(ssErr)
 		}
 		return nil, ssErr
+
+	default:
+		// Auto mode: honor persisted backend binding strictly to prevent
+		// split-brain dual master keys across desktop and headless sessions.
+		switch bound {
+		case linuxKeystoreSecretSvc:
+			key, ssErr := loadSecretServiceKey(dataDir)
+			if ssErr == nil {
+				return key, nil
+			}
+			if errors.Is(ssErr, errKeyNotFound) {
+				hasEnc, encErr := hasExistingEncryptedStateFiles(dataDir)
+				if encErr != nil {
+					return nil, encErr
+				}
+				if hasEnc {
+					return nil, fmt.Errorf(
+						"%w: Linux Secret Service key missing for data directory bound to %s keystore (restore your desktop keyring or run `agy-usage stop --consent` and re-join)",
+						invalidStorage,
+						linuxKeystoreSecretSvc,
+					)
+				}
+				return nil, errKeyNotFound
+			}
+			return nil, boundSecretServiceUnavailableError(ssErr)
+
+		case linuxKeystoreMachine:
+			return loadMachineBoundKey(dataDir)
+		}
+
+		// Unbound dataDir (fresh, legacy plaintext, or pre-upgrade encrypted):
+		// try Secret Service first, then check existing .master.salt.
+		key, ssErr := loadSecretServiceKey(dataDir)
+		if ssErr == nil {
+			if bfErr := backfillLinuxKeystoreBackend(dataDir, linuxKeystoreSecretSvc, locked); bfErr != nil {
+				zeroBytes(key)
+				return nil, bfErr
+			}
+			return key, nil
+		}
+
+		hasSalt, saltErr := hasMachineSaltFile(dataDir)
+		if saltErr != nil {
+			return nil, saltErr
+		}
+		if hasSalt {
+			mKey, mErr := loadMachineBoundKey(dataDir)
+			if mErr != nil {
+				return nil, mErr
+			}
+			if bfErr := backfillLinuxKeystoreBackend(dataDir, linuxKeystoreMachine, locked); bfErr != nil {
+				zeroBytes(mKey)
+				return nil, bfErr
+			}
+			return mKey, nil
+		}
+
+		if errors.Is(ssErr, errKeyNotFound) {
+			return nil, errKeyNotFound
+		}
+
+		// Secret Service is unavailable and neither .keystore-backend nor
+		// .master.salt exists. Fail closed if any protected AEAD ciphertext
+		// already exists (pre-upgrade desktop directory).
+		hasEnc, encErr := hasExistingEncryptedStateFiles(dataDir)
+		if encErr != nil {
+			return nil, encErr
+		}
+		if hasEnc {
+			return nil, boundSecretServiceUnavailableError(ssErr)
+		}
+		return nil, errKeyNotFound
 	}
 }
 
@@ -115,28 +330,130 @@ func (linuxKeyStore) createKey(dataDir string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	bound, err := readLinuxKeystoreBackend(dataDir)
+	if err != nil {
+		return nil, err
+	}
 	switch mode {
 	case linuxKeystoreMachine:
-		return createMachineBoundKey(dataDir)
+		if bound != "" && bound != linuxKeystoreMachine {
+			return nil, keystoreBackendConflictError(bound, linuxKeystoreMachine)
+		}
+		if bound == "" {
+			hasEnc, encErr := hasExistingEncryptedStateFiles(dataDir)
+			if encErr != nil {
+				return nil, encErr
+			}
+			if hasEnc {
+				hasSalt, saltErr := hasMachineSaltFile(dataDir)
+				if saltErr != nil {
+					return nil, saltErr
+				}
+				if !hasSalt {
+					return nil, keystoreBackendConflictError(linuxKeystoreSecretSvc, linuxKeystoreMachine)
+				}
+			}
+		}
+		key, mErr := createMachineBoundKey(dataDir)
+		if mErr != nil {
+			return nil, mErr
+		}
+		if metaErr := writeLinuxKeystoreBackendLocked(dataDir, linuxKeystoreMachine); metaErr != nil {
+			zeroBytes(key)
+			_ = os.Remove(filepath.Join(dataDir, linuxMachineSaltFile))
+			return nil, metaErr
+		}
+		return key, nil
+
 	case linuxKeystoreSecretSvc:
-		return createSecretServiceKey(dataDir)
-	default:
-		// If a machine-bound salt already exists for this dataDir, keep using
-		// it rather than generating a conflicting Secret Service key.
-		if existing, mErr := loadMachineBoundKey(dataDir); mErr == nil {
-			zeroBytes(existing)
-			return nil, errKeyExists
+		if bound != "" && bound != linuxKeystoreSecretSvc {
+			return nil, keystoreBackendConflictError(bound, linuxKeystoreSecretSvc)
+		}
+		if bound == "" {
+			hasSalt, saltErr := hasMachineSaltFile(dataDir)
+			if saltErr != nil {
+				return nil, saltErr
+			}
+			if hasSalt {
+				return nil, keystoreBackendConflictError(linuxKeystoreMachine, linuxKeystoreSecretSvc)
+			}
 		}
 		key, ssErr := createSecretServiceKey(dataDir)
-		if ssErr == nil || errors.Is(ssErr, errKeyExists) {
-			return key, ssErr
+		if ssErr != nil {
+			if bound == linuxKeystoreSecretSvc && !errors.Is(ssErr, errKeyExists) {
+				return nil, boundSecretServiceUnavailableError(ssErr)
+			}
+			return nil, ssErr
 		}
-		// Headless / SSH / no D-Bus fallback: use 0600 machine-bound AEAD
-		// encryption so existing plaintext users upgrade smoothly without
-		// reporting interruptions or plaintext fallback.
+		if metaErr := writeLinuxKeystoreBackendLocked(dataDir, linuxKeystoreSecretSvc); metaErr != nil {
+			zeroBytes(key)
+			_ = deleteSecretServiceKey(dataDir)
+			return nil, metaErr
+		}
+		return key, nil
+
+	default:
+		switch bound {
+		case linuxKeystoreSecretSvc:
+			key, ssErr := createSecretServiceKey(dataDir)
+			if ssErr != nil {
+				if errors.Is(ssErr, errKeyExists) {
+					return nil, errKeyExists
+				}
+				return nil, boundSecretServiceUnavailableError(ssErr)
+			}
+			return key, nil
+
+		case linuxKeystoreMachine:
+			return createMachineBoundKey(dataDir)
+		}
+
+		// If a machine-bound salt already exists for this dataDir, keep using
+		// it rather than generating a conflicting Secret Service key.
+		hasSalt, saltErr := hasMachineSaltFile(dataDir)
+		if saltErr != nil {
+			return nil, saltErr
+		}
+		if hasSalt {
+			return nil, errKeyExists
+		}
+
+		key, ssErr := createSecretServiceKey(dataDir)
+		if ssErr == nil {
+			if metaErr := writeLinuxKeystoreBackendLocked(dataDir, linuxKeystoreSecretSvc); metaErr != nil {
+				zeroBytes(key)
+				_ = deleteSecretServiceKey(dataDir)
+				return nil, metaErr
+			}
+			return key, nil
+		}
+		if errors.Is(ssErr, errKeyExists) {
+			return nil, errKeyExists
+		}
+
+		// Refuse headless fallback if protected AEAD ciphertext already exists
+		// in this directory without .master.salt (pre-upgrade desktop directory).
+		hasEnc, encErr := hasExistingEncryptedStateFiles(dataDir)
+		if encErr != nil {
+			return nil, encErr
+		}
+		if hasEnc {
+			return nil, boundSecretServiceUnavailableError(ssErr)
+		}
+
+		// Headless / SSH / no D-Bus fallback for fresh or legacy plaintext
+		// directories: use 0600 machine-bound AEAD encryption and pin backend.
 		mKey, mErr := createMachineBoundKey(dataDir)
-		if mErr == nil || errors.Is(mErr, errKeyExists) {
-			return mKey, mErr
+		if mErr == nil {
+			if metaErr := writeLinuxKeystoreBackendLocked(dataDir, linuxKeystoreMachine); metaErr != nil {
+				zeroBytes(mKey)
+				_ = os.Remove(filepath.Join(dataDir, linuxMachineSaltFile))
+				return nil, metaErr
+			}
+			return mKey, nil
+		}
+		if errors.Is(mErr, errKeyExists) {
+			return nil, errKeyExists
 		}
 		return nil, ssErr
 	}
@@ -147,6 +464,7 @@ func (linuxKeyStore) deleteKey(dataDir string) error {
 	if err != nil {
 		return err
 	}
+	_ = os.Remove(filepath.Join(dataDir, linuxKeystoreBackendFile))
 	switch mode {
 	case linuxKeystoreMachine:
 		_ = os.Remove(filepath.Join(dataDir, linuxMachineSaltFile))
@@ -159,13 +477,56 @@ func (linuxKeyStore) deleteKey(dataDir string) error {
 	}
 }
 
-func secretServiceUnavailableError(reason string) error {
-	return fmt.Errorf(
-		"%w: Linux Secret Service unavailable (%s); refusing plaintext fallback (unlock a desktop keyring or configure %s=%s for headless machine-bound encryption)",
-		invalidStorage,
-		reason,
+type errSecretServiceUnavailable struct {
+	reason string
+}
+
+func (e errSecretServiceUnavailable) Error() string {
+	return fmt.Sprintf(
+		"%s: Linux Secret Service unavailable (%s); refusing plaintext fallback (unlock a desktop keyring, run in a D-Bus session, or run `agy-usage stop --consent` and re-join with %s=%s)",
+		invalidStorage.Error(),
+		e.reason,
 		linuxKeystoreEnv,
 		linuxKeystoreMachine,
+	)
+}
+
+func (e errSecretServiceUnavailable) Unwrap() error {
+	return invalidStorage
+}
+
+func secretServiceUnavailableError(reason string) error {
+	return errSecretServiceUnavailable{reason: reason}
+}
+
+func boundSecretServiceUnavailableError(ssErr error) error {
+	var unavail errSecretServiceUnavailable
+	if errors.As(ssErr, &unavail) {
+		return fmt.Errorf(
+			"%w: Linux Secret Service unavailable (%s) for data directory bound to %s keystore; refusing fallback to %s (unlock your desktop keyring, run in a D-Bus session, or run `agy-usage stop --consent` and re-join with %s=%s)",
+			invalidStorage,
+			unavail.reason,
+			linuxKeystoreSecretSvc,
+			linuxKeystoreMachine,
+			linuxKeystoreEnv,
+			linuxKeystoreMachine,
+		)
+	}
+	return ssErr
+}
+
+func keystoreBackendConflictError(bound, requested string) error {
+	return fmt.Errorf(
+		"%w: data directory is bound to %s keystore, conflicting with %s=%s (unset %s, use %s=%s, or run `agy-usage stop --consent` before re-joining with %s=%s)",
+		invalidStorage,
+		bound,
+		linuxKeystoreEnv,
+		requested,
+		linuxKeystoreEnv,
+		linuxKeystoreEnv,
+		bound,
+		linuxKeystoreEnv,
+		requested,
 	)
 }
 

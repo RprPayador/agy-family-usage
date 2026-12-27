@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -380,8 +382,9 @@ func TestLayoutHonorsEnvOverridesWhileIsolatingTrustedDataDir(t *testing.T) {
 	if got.config != filepath.Join(customConfig, "magpie") {
 		t.Fatalf("layout() must honor XDG_CONFIG_HOME: got %q want %q", got.config, filepath.Join(customConfig, "magpie"))
 	}
-	if got.cache != filepath.Join(customCache, "magpie") {
-		t.Fatalf("layout() must honor XDG_CACHE_HOME: got %q want %q", got.cache, filepath.Join(customCache, "magpie"))
+	wantCache := filepath.Join(home, ".cache", "magpie")
+	if got.cache != wantCache {
+		t.Fatalf("layout() must ignore XDG_CACHE_HOME: got %q want %q", got.cache, wantCache)
 	}
 	if got.defaultData != expectedDefaultData || got.trustedDataDir() != expectedDefaultData {
 		t.Fatalf("AGY_FAMILY_USAGE_DATA must not redirect defaultData/trustedDataDir: got (%q, %q) want %q",
@@ -782,6 +785,458 @@ func TestLoadBookRejectsInvalidCachedAmounts(t *testing.T) {
 		loaded := dirs.loadBook(member)
 		if len(loaded.Pools) != 0 {
 			t.Fatalf("loadBook accepted NaN/Infinity JSON: %+v", loaded.Pools)
+		}
+	})
+}
+
+func TestEncryptedDirectoryRejectsPlaintextDowngradeAndPreservesDisk(t *testing.T) {
+	stubAuthenticatedSealer(t)
+
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	writeDesktopProfile(t, dirs, account)
+
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	t.Cleanup(server.Close)
+
+	invite := server.URL + "#" + family.secret + family.permit.Code
+	if st, err := dirs.join(invite, scope{CLI: true, Desktop: true}); err != nil || st.State != "waiting" {
+		t.Fatalf("join failed: %v %+v", err, st)
+	}
+	if !dirs.hasValidStorageSeal() {
+		t.Fatal("expected join() to write a valid encrypted storage seal marker")
+	}
+	sealRaw, err := os.ReadFile(filepath.Join(dirs.data, storageSealFile))
+	if err != nil {
+		t.Fatalf("missing %s after join: %v", storageSealFile, err)
+	}
+	if json.Valid(sealRaw) {
+		t.Fatalf("%s must not be plaintext JSON", storageSealFile)
+	}
+
+	var member membership
+	if err := dirs.load(authorizationFile, &member); err != nil {
+		t.Fatalf("load joined membership failed: %v", err)
+	}
+	if err := dirs.save(stateFile, stateData{LastState: "sent", Sent: now.UnixMilli(), Interval: 300}); err != nil {
+		t.Fatalf("save state failed: %v", err)
+	}
+
+	// Build forged schema-valid plaintext payloads for every protected file.
+	forgedVC, _ := json.Marshal(verifiedCallBook{
+		Login: verifiedCallsBinding(account),
+		Calls: map[string]call{
+			"resp-forged-0001": {
+				ID:     "resp-forged-0001",
+				Model:  "gemini-4-carbon",
+				At:     now.Add(-5 * time.Minute),
+				tokens: tokens{Input: 999999, Output: 111111},
+			},
+		},
+	})
+	forgedAnchor, _ := json.Marshal(anchorBook{
+		Login: anchorBinding(account),
+		Proofs: map[string]desktopProof{
+			digest("resp-forged-0001"): {
+				Owner: digest(digest("resp-forged-0001") + account),
+				From:  now.Add(-6 * time.Minute).UnixNano(),
+				At:    now.Add(-5 * time.Minute).UnixNano(),
+				Until: now.Add(-4 * time.Minute).UnixNano(),
+			},
+		},
+	})
+	forgedHistory, _ := json.Marshal(bookFile{
+		Binding: digest(member.Upload),
+		Pools: map[string][]bookWindow{
+			"Gemini": {{
+				Start:  now.Add(-2 * time.Hour).UnixMilli(),
+				End:    now.Add(-time.Hour).UnixMilli(),
+				amount: amount{Input: 99.0, Output: 199.0},
+			}},
+		},
+	})
+	forgedQuota, _ := json.Marshal(quotaCache{
+		At:      now.Add(-10 * time.Second).UnixMilli(),
+		Raw:     string(quotaDocument(now)),
+		Binding: member.localBinding(account),
+	})
+	forgedState, _ := json.Marshal(stateData{LastState: "sent", Sent: now.UnixMilli(), Interval: 300})
+	forgedAuth, _ := json.Marshal(member)
+
+	ledgerCases := []struct {
+		name    string
+		payload []byte
+		target  func() any
+	}{
+		{verifiedCallsFile, forgedVC, func() any { return &verifiedCallBook{} }},
+		{anchorFile, forgedAnchor, func() any { return &anchorBook{} }},
+		{historyFile, forgedHistory, func() any { return &bookFile{} }},
+		{quotaCacheFile, forgedQuota, func() any { return &quotaCache{} }},
+		{stateFile, forgedState, func() any { return &stateData{} }},
+		{authorizationFile, forgedAuth, func() any { return &membership{} }},
+	}
+
+	for _, tc := range ledgerCases {
+		path := filepath.Join(dirs.data, tc.name)
+		orig, origErr := os.ReadFile(path)
+		if err := os.WriteFile(path, tc.payload, 0600); err != nil {
+			t.Fatalf("write forged %s: %v", tc.name, err)
+		}
+
+		if err := dirs.load(tc.name, tc.target()); !errors.Is(err, invalidStorage) {
+			t.Fatalf("load(%s) on forged plaintext = %v, want invalidStorage", tc.name, err)
+		}
+		if migrated, err := dirs.loadMigrating(tc.name, tc.target()); !errors.Is(err, invalidStorage) || migrated {
+			t.Fatalf("loadMigrating(%s) on forged plaintext = (%v, %v), want (false, invalidStorage)", tc.name, migrated, err)
+		}
+		after, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s after rejected load: %v", tc.name, err)
+		}
+		if !bytes.Equal(after, tc.payload) {
+			t.Fatalf("%s was unexpectedly modified/re-signed after rejected plaintext load", tc.name)
+		}
+
+		// Restore original file (or remove if it did not exist) before next case.
+		if origErr == nil {
+			_ = os.WriteFile(path, orig, 0600)
+		} else {
+			_ = os.Remove(path)
+		}
+	}
+
+	// Verify stopWithConsent(true) cleans up the storage seal marker as well.
+	if st := dirs.stopWithConsent(true); st.State != "off" {
+		t.Fatalf("stopWithConsent failed: %+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(dirs.data, storageSealFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s to be removed by stopWithConsent, err=%v", storageSealFile, err)
+	}
+}
+
+func TestDeletingSealMarkerStillBlocksPlaintextDowngrade(t *testing.T) {
+	stubAuthenticatedSealer(t)
+
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	grant := testPermit(now)
+	member := membership{
+		Server: "https://example.invalid",
+		Scope:  scope{CLI: true, Desktop: true},
+		redemption: redemption{
+			Permit: grant,
+			Upload: strings.Repeat("e", 64),
+		},
+	}
+	if err := dirs.save(authorizationFile, member); err != nil {
+		t.Fatalf("save authorization: %v", err)
+	}
+	if err := dirs.writeStorageSeal(); err != nil {
+		t.Fatalf("writeStorageSeal: %v", err)
+	}
+
+	// Attacker deletes the seal marker while encrypted membership.dat (and Unix master key) remain.
+	if err := os.Remove(filepath.Join(dirs.data, storageSealFile)); err != nil {
+		t.Fatalf("remove seal marker: %v", err)
+	}
+	if dirs.hasValidStorageSeal() {
+		t.Fatal("expected hasValidStorageSeal() == false after deleting seal file")
+	}
+	if !dirs.isStorageEncrypted() {
+		t.Fatal("expected isStorageEncrypted() == true even after deleting seal file")
+	}
+
+	forgedVC, _ := json.Marshal(verifiedCallBook{
+		Login: verifiedCallsBinding(account),
+		Calls: map[string]call{
+			"resp-forged-no-seal": {
+				ID:     "resp-forged-no-seal",
+				Model:  "gemini-4-carbon",
+				At:     now.Add(-5 * time.Minute),
+				tokens: tokens{Input: 50000, Output: 10000},
+			},
+		},
+	})
+	vcPath := filepath.Join(dirs.data, verifiedCallsFile)
+	if err := os.WriteFile(vcPath, forgedVC, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var vc verifiedCallBook
+	if migrated, err := dirs.loadMigrating(verifiedCallsFile, &vc); !errors.Is(err, invalidStorage) || migrated {
+		t.Fatalf("loadMigrating(verified-calls.json) after seal deletion = (%v, %v), want (false, invalidStorage)", migrated, err)
+	}
+	if _, ok := dirs.loadVerifiedCalls(); ok {
+		t.Fatal("loadVerifiedCalls accepted forged plaintext after seal deletion")
+	}
+	after, err := os.ReadFile(vcPath)
+	if err != nil || !bytes.Equal(after, forgedVC) {
+		t.Fatalf("verified-calls.json was unexpectedly overwritten after rejected load: err=%v", err)
+	}
+}
+
+func TestLegacyFullPlaintextDirectoryOneShotMigrationAndSeal(t *testing.T) {
+	stubAuthenticatedSealer(t)
+
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	grant := testPermit(now)
+	member := membership{
+		Server: "https://example.invalid",
+		Scope:  scope{CLI: true, Desktop: true},
+		redemption: redemption{
+			Permit: grant,
+			Upload: strings.Repeat("f", 64),
+		},
+	}
+
+	const legacyCallID = "resp-oneshot-legacy-01"
+	if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), verifiedCallBook{
+		Login: verifiedCallsBinding(account),
+		Calls: map[string]call{
+			legacyCallID: {
+				ID:     legacyCallID,
+				Model:  "gemini-4-carbon",
+				At:     now.Add(-15 * time.Minute),
+				tokens: tokens{Input: 120000, Output: 30000},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(dirs.data, anchorFile), anchorBook{
+		Login: anchorBinding(account),
+		Proofs: map[string]desktopProof{
+			digest(legacyCallID): {
+				Owner: digest(digest(legacyCallID) + account),
+				From:  now.Add(-16 * time.Minute).UnixNano(),
+				At:    now.Add(-15 * time.Minute).UnixNano(),
+				Until: now.Add(-14 * time.Minute).UnixNano(),
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(dirs.data, historyFile), bookFile{
+		Binding: digest(member.Upload),
+		Pools: map[string][]bookWindow{
+			"Gemini": {{
+				Start:  now.Add(-2 * time.Hour).UnixMilli(),
+				End:    now.Add(-time.Hour).UnixMilli(),
+				amount: amount{Input: 2.0, Output: 4.0},
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(dirs.data, quotaCacheFile), quotaCache{
+		At:      now.Add(-20 * time.Second).UnixMilli(),
+		Raw:     string(quotaDocument(now)),
+		Binding: member.localBinding(account),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := writeJSON(filepath.Join(dirs.data, authorizationFile), member); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeJSON(filepath.Join(dirs.data, stateFile), stateData{LastState: "sent", Sent: now.UnixMilli(), Interval: 300}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A single read-only call on one legacy file triggers one-shot migration of
+	// all valid legacy files and writes the seal marker.
+	ro := dirs.mergeVerifiedCallsReadOnly(account, nil, nil, now.Add(-time.Hour), now)
+	if len(ro) != 1 || ro[legacyCallID].Input != 120000 {
+		t.Fatalf("one-shot legacy migration via mergeVerifiedCallsReadOnly failed: %+v", ro)
+	}
+	if !dirs.hasValidStorageSeal() {
+		t.Fatal("expected valid storage seal marker after one-shot legacy migration")
+	}
+
+	migratedFiles := []string{verifiedCallsFile, anchorFile, historyFile, quotaCacheFile}
+	if runtime.GOOS != "windows" {
+		migratedFiles = append(migratedFiles, authorizationFile, stateFile)
+	}
+	for _, name := range migratedFiles {
+		raw, err := os.ReadFile(filepath.Join(dirs.data, name))
+		if err != nil {
+			t.Fatalf("read migrated %s: %v", name, err)
+		}
+		if json.Valid(raw) {
+			t.Fatalf("expected %s to be encrypted after one-shot migration, still plaintext JSON", name)
+		}
+	}
+
+	// All migrated files reload cleanly without re-migrating.
+	if ab := dirs.loadAnchors(); len(ab.Proofs) != 1 {
+		t.Fatalf("anchors.json reload after one-shot migration failed: %+v", ab)
+	}
+	if hb := dirs.loadBook(member); len(hb.Pools["Gemini"]) != 1 {
+		t.Fatalf("history.json reload after one-shot migration failed: %+v", hb)
+	}
+	if qc, ok := dirs.readCachedQuota(member, account, quotaCacheTTL); !ok || qc.Raw == "" {
+		t.Fatalf("quota.json reload after one-shot migration failed: ok=%v", ok)
+	}
+
+	// Injecting plaintext after migration is now permanently rejected.
+	forged := []byte(`{"login":"` + anchorBinding(account) + `","proofs":{}}`)
+	anchorPath := filepath.Join(dirs.data, anchorFile)
+	if err := os.WriteFile(anchorPath, forged, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var ab anchorBook
+	if migrated, err := dirs.loadMigrating(anchorFile, &ab); !errors.Is(err, invalidStorage) || migrated {
+		t.Fatalf("post-seal plaintext injection into anchors.json = (%v, %v), want (false, invalidStorage)", migrated, err)
+	}
+	after, err := os.ReadFile(anchorPath)
+	if err != nil || !bytes.Equal(after, forged) {
+		t.Fatalf("post-seal rejected plaintext anchors.json was overwritten")
+	}
+}
+
+func TestMergeVerifiedCallsReadOnlyNoWriteUnderSharedLockAndConcurrentRace(t *testing.T) {
+	stubAuthenticatedSealer(t)
+
+	t.Run("zero writes while shared lock is held", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		const callID = "resp-shared-lock-guard-1"
+		if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), verifiedCallBook{
+			Login: verifiedCallsBinding(account),
+			Calls: map[string]call{
+				callID: {
+					ID:     callID,
+					Model:  "gemini-4-carbon",
+					At:     now.Add(-10 * time.Minute),
+					tokens: tokens{Input: 80000, Output: 20000},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Hold an independent shared lock on verified-calls.lock to prove
+		// mergeVerifiedCallsReadOnlyContext never writes while any shared lock is held.
+		unlockShared, err := dirs.lockShared(context.Background(), verifiedCallsLockFile, time.Second)
+		if err != nil {
+			t.Fatalf("acquire external shared lock: %v", err)
+		}
+
+		var sharedHeld atomic.Bool
+		sharedHeld.Store(true)
+		var writesDuringShared atomic.Int32
+		origRename := renameFile
+		renameFile = func(oldpath, newpath string) error {
+			if sharedHeld.Load() {
+				writesDuringShared.Add(1)
+			}
+			return origRename(oldpath, newpath)
+		}
+		t.Cleanup(func() { renameFile = origRename })
+
+		done := make(chan map[string]call, 1)
+		go func() {
+			done <- dirs.mergeVerifiedCallsReadOnlyContext(context.Background(), account, nil, nil, now.Add(-time.Hour), now)
+		}()
+
+		// Give the goroutine time to acquire shared lock, read, release shared lock,
+		// and block waiting for the exclusive lock.
+		time.Sleep(60 * time.Millisecond)
+		if writesDuringShared.Load() != 0 {
+			unlockShared()
+			t.Fatalf("detected %d disk write(s) while shared verified-calls.lock was held", writesDuringShared.Load())
+		}
+		select {
+		case <-done:
+			unlockShared()
+			t.Fatal("mergeVerifiedCallsReadOnlyContext completed migration before external shared lock was released")
+		default:
+		}
+
+		sharedHeld.Store(false)
+		unlockShared()
+
+		merged := <-done
+		if len(merged) != 1 || merged[callID].Input != 80000 {
+			t.Fatalf("unexpected merged result after lock upgrade: %+v", merged)
+		}
+		if writesDuringShared.Load() != 0 {
+			t.Fatalf("detected %d disk write(s) while shared lock was held", writesDuringShared.Load())
+		}
+		raw, err := os.ReadFile(filepath.Join(dirs.data, verifiedCallsFile))
+		if err != nil || json.Valid(raw) {
+			t.Fatalf("expected verified-calls.json to be encrypted after exclusive lock upgrade, err=%v", err)
+		}
+		if !dirs.hasValidStorageSeal() {
+			t.Fatal("expected storage seal marker after migration")
+		}
+	})
+
+	t.Run("concurrent readers and migration race-free", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		const callID = "resp-concurrent-ro-0001"
+		if err := writeJSON(filepath.Join(dirs.data, verifiedCallsFile), verifiedCallBook{
+			Login: verifiedCallsBinding(account),
+			Calls: map[string]call{
+				callID: {
+					ID:     callID,
+					Model:  "gemini-4-carbon",
+					At:     now.Add(-10 * time.Minute),
+					tokens: tokens{Input: 60000, Output: 15000},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		const workers = 12
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan string, workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				got := dirs.mergeVerifiedCallsReadOnlyContext(context.Background(), account, nil, nil, now.Add(-time.Hour), now)
+				if len(got) != 1 || got[callID].Input != 60000 {
+					errs <- "missing or corrupted migrated call"
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for msg := range errs {
+			t.Fatal(msg)
+		}
+
+		raw, err := os.ReadFile(filepath.Join(dirs.data, verifiedCallsFile))
+		if err != nil || json.Valid(raw) {
+			t.Fatalf("expected encrypted verified-calls.json after concurrent read-only migration, err=%v", err)
+		}
+		if !dirs.hasValidStorageSeal() {
+			t.Fatal("expected valid storage seal marker after concurrent read-only migration")
 		}
 	})
 }

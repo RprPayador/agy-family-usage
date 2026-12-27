@@ -7,7 +7,10 @@ GITHUB_RELEASE_BASE="https://github.com/RprPayador/agy-family-usage/releases/dow
 
 # Official 32-byte Ed25519 public key (hex) matching build.ps1 UpdatePublicKey.
 OFFICIAL_PUBLIC_KEY="3878f705a8b1f3c95e4b1436de7f3092c5d61b46d2a039bf8011835ef786da2e"
-MANIFEST_SCHEMA="agy-family-usage/manifest/v1"
+MANIFEST_SCHEMA_V1="agy-family-usage/manifest/v1"
+MANIFEST_SCHEMA_V2="agy-family-usage/manifest/v2"
+MANIFEST_SCHEMA="$MANIFEST_SCHEMA_V2"
+MANIFEST_V2_MIN_VERSION="0.4.23"
 MANIFEST_CLIENT="agy"
 MAX_DOWNLOAD_BYTES=67108864   # 64 MiB (aligned with internal/update/release.go Limit)
 MAX_MANIFEST_BYTES=32768      # 32 KiB (aligned with internal/update/manifest.go)
@@ -347,18 +350,43 @@ verify_manifest_with_node() {
   local expected_platform="$3"
   local pub_hex="$4"
   local work_dir="${5:-}"
-  node - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$work_dir" <<'JS'
+  node - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA_V1" "$MANIFEST_SCHEMA_V2" "$MANIFEST_V2_MIN_VERSION" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$work_dir" <<'JS'
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
-const [payloadDir, expectedVersion, expectedPlatform, pubHexRaw, schema, client, maxManifestStr, maxFileStr, workDir] = process.argv.slice(2);
+const [payloadDir, expectedVersion, expectedPlatform, pubHexRaw, schemaV1, schemaV2, v2MinVer, client, maxManifestStr, maxFileStr, workDir] = process.argv.slice(2);
 const maxManifest = Number(maxManifestStr);
 const maxFile = Number(maxFileStr);
 const pubHex = pubHexRaw.trim().toLowerCase();
 if (!/^[a-f0-9]{64}$/.test(pubHex)) {
   console.error('内嵌 Ed25519 公钥格式无效');
   process.exit(1);
+}
+function parseVer(v) {
+  if (typeof v !== 'string') return null;
+  const parts = v.split('.');
+  if (parts.length !== 3) return null;
+  const nums = [];
+  for (const p of parts) {
+    if (!p || p.length > 6 || !/^\d+$/.test(p)) return null;
+    const n = Number.parseInt(p, 10);
+    if (!Number.isSafeInteger(n) || n < 0 || String(n) !== p) return null;
+    nums.push(n);
+  }
+  return nums;
+}
+function v1Allowed(ver, minVer) {
+  const v = parseVer(ver);
+  if (!v) return false;
+  const cutoff = (minVer || '').trim();
+  if (!cutoff) return true;
+  const mv = parseVer(cutoff);
+  if (!mv) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (v[i] !== mv[i]) return v[i] < mv[i];
+  }
+  return false;
 }
 const manifestPath = path.join(payloadDir, 'manifest.json');
 let mst;
@@ -369,8 +397,12 @@ if (!mst.isFile() || mst.isSymbolicLink() || mst.size <= 0 || mst.size > maxMani
 }
 let m;
 try { m = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); } catch { console.error('manifest.json JSON 解析失败'); process.exit(1); }
-if (!m || typeof m !== 'object' || Array.isArray(m) || m.schema !== schema || m.client !== client || m.version !== expectedVersion || m.platform !== expectedPlatform) {
+if (!m || typeof m !== 'object' || Array.isArray(m) || (m.schema !== schemaV2 && m.schema !== schemaV1) || m.client !== client || !parseVer(m.version) || m.version !== expectedVersion || m.platform !== expectedPlatform) {
   console.error('manifest.json 元数据不匹配');
+  process.exit(1);
+}
+if (m.schema === schemaV1 && !v1Allowed(m.version, v2MinVer)) {
+  console.error(`manifest.json 版本 ${m.version} 已强制要求 ${schemaV2}，已拒绝 ${schemaV1} 清单`);
   process.exit(1);
 }
 if (typeof m.manifestHash !== 'string' || !/^[a-fA-F0-9]{64}$/.test(m.manifestHash)) {
@@ -393,19 +425,45 @@ for (const req of required) {
   }
 }
 const names = Object.keys(m.files).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-const resolvedBase = path.resolve(payloadDir);
+if (names.length === 0 || names.length > 64) {
+  console.error('manifest.json files 清单为空或条目数超限');
+  process.exit(1);
+}
 const mh = crypto.createHash('sha256');
-let exeSha = '';
 for (const name of names) {
   if (!name || name.includes('/') || name.includes('\\') || name.includes('..') || name.includes('\0')) {
     console.error(`非法文件名: ${name}`);
     process.exit(1);
   }
   const entry = m.files[name];
-  if (!entry || !Number.isInteger(entry.size) || entry.size <= 0 || typeof entry.sha256 !== 'string' || !/^[a-fA-F0-9]{64}$/.test(entry.sha256)) {
+  if (!entry || !Number.isInteger(entry.size) || entry.size <= 0 || entry.size > maxFile || typeof entry.sha256 !== 'string' || !/^[a-fA-F0-9]{64}$/.test(entry.sha256)) {
     console.error(`文件条目无效: ${name}`);
     process.exit(1);
   }
+  mh.update(`${name}:${entry.size}:${entry.sha256.toLowerCase()}\n`, 'utf8');
+}
+const computed = mh.digest('hex').toLowerCase();
+if (computed !== m.manifestHash.toLowerCase()) {
+  console.error('manifestHash 校验失败');
+  process.exit(1);
+}
+const exeSha = m.files['agy-usage'].sha256.toLowerCase();
+const msgText = m.schema === schemaV2
+  ? `${schemaV2}\n${m.client}\n${m.version}\n${expectedPlatform}\n${exeSha}\n${computed}\n`
+  : `${schemaV1}\n${m.client}\n${m.version}\n${exeSha}\n${computed}\n`;
+const msg = Buffer.from(msgText, 'utf8');
+const pub = crypto.createPublicKey({
+  key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(pubHex, 'hex')]),
+  format: 'der',
+  type: 'spki',
+});
+if (!crypto.verify(null, msg, pub, Buffer.from(m.signature.trim(), 'hex'))) {
+  console.error('Ed25519 签名验证失败');
+  process.exit(1);
+}
+const resolvedBase = path.resolve(payloadDir);
+for (const name of names) {
+  const entry = m.files[name];
   const full = path.resolve(payloadDir, name);
   if (!full.startsWith(resolvedBase + path.sep)) {
     console.error(`文件路径越界: ${name}`);
@@ -423,13 +481,6 @@ for (const name of names) {
     console.error(`文件 SHA-256 不匹配: ${name}`);
     process.exit(1);
   }
-  if (name === 'agy-usage') exeSha = sum;
-  mh.update(`${name}:${st.size}:${sum}\n`, 'utf8');
-}
-const computed = mh.digest('hex').toLowerCase();
-if (computed !== m.manifestHash.toLowerCase()) {
-  console.error('manifestHash 校验失败');
-  process.exit(1);
 }
 const expectedSet = new Set([...names, 'manifest.json']);
 const optionalDocSet = new Set(['README.md', 'LICENSE']);
@@ -462,16 +513,6 @@ if (actualSet.size !== expectedSet.size) {
   console.error(`解压目录文件集合与 manifest.json 不一致，缺少文件: ${missing.join(', ')}`);
   process.exit(1);
 }
-const msg = Buffer.from(`${schema}\n${m.client}\n${m.version}\n${exeSha}\n${computed}\n`, 'utf8');
-const pub = crypto.createPublicKey({
-  key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(pubHex, 'hex')]),
-  format: 'der',
-  type: 'spki',
-});
-if (!crypto.verify(null, msg, pub, Buffer.from(m.signature.trim(), 'hex'))) {
-  console.error('Ed25519 签名验证失败');
-  process.exit(1);
-}
 if (workDir) {
   const verifiedList = [...expectedSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   fs.writeFileSync(path.join(workDir, 'verified-files.txt'), verifiedList.join('\n') + '\n', 'utf8');
@@ -487,15 +528,43 @@ verify_manifest_with_python() {
   local pub_hex="$4"
   local use_openssl="${5:-0}"
   local work_dir="$6"
-  python3 - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$use_openssl" "$work_dir" <<'PY'
+  python3 - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA_V1" "$MANIFEST_SCHEMA_V2" "$MANIFEST_V2_MIN_VERSION" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$use_openssl" "$work_dir" <<'PY'
 import hashlib, json, os, re, stat, sys
 
-payload_dir, expected_ver, expected_plat, pub_hex, schema, client, max_m, max_f, use_openssl, work_dir = sys.argv[1:11]
+payload_dir, expected_ver, expected_plat, pub_hex, schema_v1, schema_v2, v2_min_ver, client, max_m, max_f, use_openssl, work_dir = sys.argv[1:13]
 max_m, max_f = int(max_m), int(max_f)
 pub_hex = pub_hex.strip().lower()
 if not re.fullmatch(r'[a-f0-9]{64}', pub_hex):
     sys.stderr.write('内嵌 Ed25519 公钥格式无效\n')
     sys.exit(1)
+
+def parse_ver(v):
+    if not isinstance(v, str):
+        return None
+    parts = v.split('.')
+    if len(parts) != 3:
+        return None
+    nums = []
+    for p in parts:
+        if not p or len(p) > 6 or not p.isdigit():
+            return None
+        n = int(p)
+        if n < 0 or str(n) != p:
+            return None
+        nums.append(n)
+    return tuple(nums)
+
+def v1_allowed(ver, min_ver):
+    v = parse_ver(ver)
+    if v is None:
+        return False
+    cutoff = (min_ver or '').strip()
+    if not cutoff:
+        return True
+    mv = parse_ver(cutoff)
+    if mv is None:
+        return False
+    return v < mv
 
 mpath = os.path.join(payload_dir, 'manifest.json')
 try:
@@ -514,8 +583,12 @@ except Exception:
     sys.stderr.write('manifest.json JSON 解析失败\n')
     sys.exit(1)
 
-if not isinstance(m, dict) or m.get('schema') != schema or m.get('client') != client or m.get('version') != expected_ver or m.get('platform') != expected_plat:
+m_schema = m.get('schema') if isinstance(m, dict) else None
+if not isinstance(m, dict) or m_schema not in (schema_v2, schema_v1) or m.get('client') != client or parse_ver(m.get('version')) is None or m.get('version') != expected_ver or m.get('platform') != expected_plat:
     sys.stderr.write('manifest.json 元数据不匹配\n')
+    sys.exit(1)
+if m_schema == schema_v1 and not v1_allowed(expected_ver, v2_min_ver):
+    sys.stderr.write(f'manifest.json 版本 {expected_ver} 已强制要求 {schema_v2}，已拒绝 {schema_v1} 清单\n')
     sys.exit(1)
 
 mhash = m.get('manifestHash', '')
@@ -528,8 +601,8 @@ if not isinstance(sig_hex, str) or not re.fullmatch(r'[a-fA-F0-9]{128}', sig_hex
     sys.exit(1)
 
 files = m.get('files')
-if not isinstance(files, dict) or not files:
-    sys.stderr.write('manifest.json files 缺失\n')
+if not isinstance(files, dict) or not files or len(files) > 64:
+    sys.stderr.write('manifest.json files 缺失或条目数超限\n')
     sys.exit(1)
 
 for req in ('agy-usage', 'hooks.json', 'mcp_config.json', 'plugin.json'):
@@ -537,9 +610,7 @@ for req in ('agy-usage', 'hooks.json', 'mcp_config.json', 'plugin.json'):
         sys.stderr.write(f'manifest.json 缺少必选文件: {req}\n')
         sys.exit(1)
 
-base_real = os.path.realpath(payload_dir)
 mh = hashlib.sha256()
-exe_sha = ''
 names = sorted(files.keys())
 for name in names:
     if not name or '/' in name or '\\' in name or '..' in name or '\x00' in name:
@@ -551,80 +622,25 @@ for name in names:
         sys.exit(1)
     exp_size = entry.get('size')
     exp_sha = entry.get('sha256', '')
-    if not isinstance(exp_size, int) or isinstance(exp_size, bool) or exp_size <= 0 or not isinstance(exp_sha, str) or not re.fullmatch(r'[a-fA-F0-9]{64}', exp_sha):
+    if not isinstance(exp_size, int) or isinstance(exp_size, bool) or exp_size <= 0 or exp_size > max_f or not isinstance(exp_sha, str) or not re.fullmatch(r'[a-fA-F0-9]{64}', exp_sha):
         sys.stderr.write(f'文件条目无效: {name}\n')
         sys.exit(1)
-    full = os.path.join(payload_dir, name)
-    try:
-        st = os.lstat(full)
-    except OSError:
-        sys.stderr.write(f'缺少文件: {name}\n')
-        sys.exit(1)
-    if not stat.S_ISREG(st.st_mode) or st.st_size != exp_size or st.st_size > max_f:
-        sys.stderr.write(f'文件类型或大小不匹配: {name}\n')
-        sys.exit(1)
-    if os.path.realpath(full) != os.path.join(base_real, name):
-        sys.stderr.write(f'文件路径越界: {name}\n')
-        sys.exit(1)
-    h = hashlib.sha256()
-    total = 0
-    with open(full, 'rb') as f:
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_f:
-                sys.stderr.write(f'文件大小超限: {name}\n')
-                sys.exit(1)
-            h.update(chunk)
-    actual_sha = h.hexdigest().lower()
-    if total != exp_size or actual_sha != exp_sha.lower():
-        sys.stderr.write(f'文件 SHA-256 不匹配: {name}\n')
-        sys.exit(1)
-    if name == 'agy-usage':
-        exe_sha = actual_sha
-    mh.update(f'{name}:{total}:{actual_sha}\n'.encode('utf-8'))
+    mh.update(f'{name}:{exp_size}:{exp_sha.lower()}\n'.encode('utf-8'))
 
 computed = mh.hexdigest().lower()
 if computed != mhash.lower():
     sys.stderr.write('manifestHash 校验失败\n')
     sys.exit(1)
 
+exe_sha = files['agy-usage']['sha256'].lower()
+if m_schema == schema_v2:
+    msg = f'{schema_v2}\n{client}\n{expected_ver}\n{expected_plat}\n{exe_sha}\n{computed}\n'.encode('utf-8')
+else:
+    msg = f'{schema_v1}\n{client}\n{expected_ver}\n{exe_sha}\n{computed}\n'.encode('utf-8')
+
 expected_set = set(names)
 expected_set.add('manifest.json')
 optional_doc_set = {'README.md', 'LICENSE'}
-try:
-    dir_names = os.listdir(payload_dir)
-except OSError:
-    sys.stderr.write('无法读取解压目录\n')
-    sys.exit(1)
-actual_set = set()
-for dname in dir_names:
-    dfull = os.path.join(payload_dir, dname)
-    try:
-        dst = os.lstat(dfull)
-    except OSError:
-        sys.stderr.write(f'无法检查解压目录条目: {dname}\n')
-        sys.exit(1)
-    if stat.S_ISLNK(dst.st_mode):
-        sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的符号链接: {dname}\n')
-        sys.exit(1)
-    if stat.S_ISDIR(dst.st_mode):
-        sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的额外子目录: {dname}\n')
-        sys.exit(1)
-    if not stat.S_ISREG(dst.st_mode):
-        sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的非普通文件: {dname}\n')
-        sys.exit(1)
-    if dname not in expected_set and dname not in optional_doc_set:
-        sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的额外文件: {dname}\n')
-        sys.exit(1)
-    if dname in expected_set:
-        actual_set.add(dname)
-if actual_set != expected_set:
-    missing = sorted(expected_set - actual_set)
-    sys.stderr.write(f'解压目录文件集合与 manifest.json 不一致，缺少文件: {", ".join(missing)}\n')
-    sys.exit(1)
 
 def write_verified_list():
     if work_dir:
@@ -633,8 +649,74 @@ def write_verified_list():
             for item in sorted(expected_set):
                 lf.write(item + '\n')
 
-msg = f'{schema}\n{client}\n{expected_ver}\n{exe_sha}\n{computed}\n'.encode('utf-8')
+def verify_disk_files():
+    base_real = os.path.realpath(payload_dir)
+    for name in names:
+        entry = files[name]
+        exp_size = entry['size']
+        exp_sha = entry['sha256'].lower()
+        full = os.path.join(payload_dir, name)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            sys.stderr.write(f'缺少文件: {name}\n')
+            sys.exit(1)
+        if not stat.S_ISREG(st.st_mode) or st.st_size != exp_size or st.st_size > max_f:
+            sys.stderr.write(f'文件类型或大小不匹配: {name}\n')
+            sys.exit(1)
+        if os.path.realpath(full) != os.path.join(base_real, name):
+            sys.stderr.write(f'文件路径越界: {name}\n')
+            sys.exit(1)
+        h = hashlib.sha256()
+        total = 0
+        with open(full, 'rb') as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_f:
+                    sys.stderr.write(f'文件大小超限: {name}\n')
+                    sys.exit(1)
+                h.update(chunk)
+        actual_sha = h.hexdigest().lower()
+        if total != exp_size or actual_sha != exp_sha:
+            sys.stderr.write(f'文件 SHA-256 不匹配: {name}\n')
+            sys.exit(1)
+
+    try:
+        dir_names = os.listdir(payload_dir)
+    except OSError:
+        sys.stderr.write('无法读取解压目录\n')
+        sys.exit(1)
+    actual_set = set()
+    for dname in dir_names:
+        dfull = os.path.join(payload_dir, dname)
+        try:
+            dst = os.lstat(dfull)
+        except OSError:
+            sys.stderr.write(f'无法检查解压目录条目: {dname}\n')
+            sys.exit(1)
+        if stat.S_ISLNK(dst.st_mode):
+            sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的符号链接: {dname}\n')
+            sys.exit(1)
+        if stat.S_ISDIR(dst.st_mode):
+            sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的额外子目录: {dname}\n')
+            sys.exit(1)
+        if not stat.S_ISREG(dst.st_mode):
+            sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的非普通文件: {dname}\n')
+            sys.exit(1)
+        if dname not in expected_set and dname not in optional_doc_set:
+            sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的额外文件: {dname}\n')
+            sys.exit(1)
+        if dname in expected_set:
+            actual_set.add(dname)
+    if actual_set != expected_set:
+        missing = sorted(expected_set - actual_set)
+        sys.stderr.write(f'解压目录文件集合与 manifest.json 不一致，缺少文件: {", ".join(missing)}\n')
+        sys.exit(1)
 if use_openssl == '1':
+    verify_disk_files()
     msg_file = os.path.join(work_dir, 'msg.bin')
     with open(msg_file, 'wb') as f:
         f.write(msg)
@@ -649,6 +731,7 @@ sig_bytes = bytes.fromhex(sig_hex)
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     Ed25519PublicKey.from_public_bytes(pub_bytes).verify(sig_bytes, msg)
+    verify_disk_files()
     write_verified_list()
     print(f'{computed} {len(names)} python3-cryptography')
     sys.exit(0)
@@ -732,6 +815,7 @@ rhs = point_add(R, point_mul(k, A))
 if not point_equal(lhs, rhs):
     sys.stderr.write('Ed25519 签名验证失败\n')
     sys.exit(1)
+verify_disk_files()
 write_verified_list()
 print(f'{computed} {len(names)} python3-pure')
 PY
@@ -743,16 +827,46 @@ verify_manifest_with_perl() {
   local expected_platform="$3"
   local pub_hex="$4"
   local work_dir="${5:-}"
-  perl - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$work_dir" <<'PL'
+  perl - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA_V1" "$MANIFEST_SCHEMA_V2" "$MANIFEST_V2_MIN_VERSION" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$work_dir" <<'PL'
 use strict;
 use warnings;
 use Digest::SHA qw(sha256_hex sha512);
 use JSON::PP qw(decode_json);
 use Math::BigInt;
 
-my ($payload_dir, $exp_ver, $exp_plat, $pub_hex, $schema, $client, $max_m, $max_f, $work_dir) = @ARGV;
+my ($payload_dir, $exp_ver, $exp_plat, $pub_hex, $schema_v1, $schema_v2, $v2_min_ver, $client, $max_m, $max_f, $work_dir) = @ARGV;
 $pub_hex = lc($pub_hex);
 die "内嵌 Ed25519 公钥格式无效\n" unless $pub_hex =~ /^[a-f0-9]{64}$/;
+
+sub parse_ver {
+  my ($v) = @_;
+  return undef unless defined $v && !ref($v);
+  my @parts = split(/\./, $v, -1);
+  return undef unless @parts == 3;
+  my @nums;
+  for my $p (@parts) {
+    return undef if length($p) == 0 || length($p) > 6 || $p !~ /^[0-9]+$/;
+    my $n = int($p);
+    return undef if "$n" ne $p;
+    push @nums, $n;
+  }
+  return \@nums;
+}
+
+sub v1_allowed {
+  my ($ver, $min_ver) = @_;
+  my $v = parse_ver($ver);
+  return 0 unless defined $v;
+  $min_ver //= '';
+  $min_ver =~ s/^\s+|\s+$//g;
+  return 1 if $min_ver eq '';
+  my $mv = parse_ver($min_ver);
+  return 0 unless defined $mv;
+  for my $i (0..2) {
+    return ($v->[$i] < $mv->[$i] ? 1 : 0) if $v->[$i] != $mv->[$i];
+  }
+  return 0;
+}
 
 my $mpath = "$payload_dir/manifest.json";
 die "缺少 manifest.json\n" unless -e $mpath && !-l $mpath && -f $mpath;
@@ -766,11 +880,15 @@ close $mfh;
 
 my $m = eval { decode_json($mraw) };
 die "manifest.json JSON 解析失败\n" if $@ || ref($m) ne 'HASH';
+my $m_schema = $m->{schema} // '';
 die "manifest.json 元数据不匹配\n"
-  if ($m->{schema} // '') ne $schema
+  if ($m_schema ne $schema_v2 && $m_schema ne $schema_v1)
   || ($m->{client} // '') ne $client
+  || !defined(parse_ver($m->{version}))
   || ($m->{version} // '') ne $exp_ver
   || ($m->{platform} // '') ne $exp_plat;
+die "manifest.json 版本 $exp_ver 已强制要求 $schema_v2，已拒绝 $schema_v1 清单\n"
+  if $m_schema eq $schema_v1 && !v1_allowed($exp_ver, $v2_min_ver);
 
 my $mhash = lc($m->{manifestHash} // '');
 my $sig_hex = lc($m->{signature} // '');
@@ -779,13 +897,12 @@ die "manifestHash 格式无效\n" unless $mhash =~ /^[a-f0-9]{64}$/;
 die "signature 格式无效\n" unless $sig_hex =~ /^[a-f0-9]{128}$/;
 
 my $files = $m->{files};
-die "manifest.json files 缺失\n" unless ref($files) eq 'HASH' && keys(%$files) > 0;
+die "manifest.json files 缺失或条目数超限\n" unless ref($files) eq 'HASH' && keys(%$files) > 0 && keys(%$files) <= 64;
 for my $req ('agy-usage', 'hooks.json', 'mcp_config.json', 'plugin.json') {
   die "manifest.json 缺少必选文件: $req\n" unless exists $files->{$req};
 }
 
 my $mh_ctx = Digest::SHA->new(256);
-my $exe_sha = '';
 my @names = sort keys %$files;
 for my $name (@names) {
   die "非法文件名: $name\n" if !$name || $name =~ m{[/\\\x00]} || $name =~ /\.\./;
@@ -793,54 +910,17 @@ for my $name (@names) {
   die "文件条目无效: $name\n" unless ref($entry) eq 'HASH';
   my $esize = $entry->{size};
   my $esha = lc($entry->{sha256} // '');
-  die "文件条目无效: $name\n" unless defined($esize) && $esize =~ /^[1-9][0-9]*$/ && $esha =~ /^[a-f0-9]{64}$/;
-  my $full = "$payload_dir/$name";
-  die "缺少或非普通文件: $name\n" unless -e $full && !-l $full && -f $full;
-  my $asize = -s $full;
-  die "文件大小不匹配: $name\n" if $asize != $esize || $asize > $max_f;
-  open my $fh, '<:raw', $full or die "无法读取文件: $name\n";
-  my $fctx = Digest::SHA->new(256);
-  $fctx->addfile($fh);
-  close $fh;
-  my $asha = lc($fctx->hexdigest);
-  die "文件 SHA-256 不匹配: $name\n" if $asha ne $esha;
-  $exe_sha = $asha if $name eq 'agy-usage';
-  $mh_ctx->add("$name:$asize:$asha\n");
+  die "文件条目无效: $name\n" unless defined($esize) && $esize =~ /^[1-9][0-9]*$/ && $esize <= $max_f && $esha =~ /^[a-f0-9]{64}$/;
+  $mh_ctx->add("$name:$esize:$esha\n");
 }
 
 my $computed = lc($mh_ctx->hexdigest);
 die "manifestHash 校验失败\n" if $computed ne $mhash;
 
-my %expected_set = map { $_ => 1 } (@names, 'manifest.json');
-my %optional_doc_set = ('README.md' => 1, 'LICENSE' => 1);
-opendir(my $dh, $payload_dir) or die "无法读取解压目录\n";
-my @dir_entries = readdir($dh);
-closedir($dh);
-my %actual_set;
-for my $dname (@dir_entries) {
-  next if $dname eq '.' || $dname eq '..';
-  my $dfull = "$payload_dir/$dname";
-  lstat($dfull) or die "无法检查解压目录条目: $dname\n";
-  if (-l _) {
-    die "解压目录包含未在 manifest.json 中声明的符号链接: $dname\n";
-  }
-  if (-d _) {
-    die "解压目录包含未在 manifest.json 中声明的额外子目录: $dname\n";
-  }
-  if (!-f _) {
-    die "解压目录包含未在 manifest.json 中声明的非普通文件: $dname\n";
-  }
-  if (!exists $expected_set{$dname} && !exists $optional_doc_set{$dname}) {
-    die "解压目录包含未在 manifest.json 中声明的额外文件: $dname\n";
-  }
-  $actual_set{$dname} = 1 if exists $expected_set{$dname};
-}
-if (scalar(keys %actual_set) != scalar(keys %expected_set)) {
-  my @missing = sort grep { !exists $actual_set{$_} } keys %expected_set;
-  die "解压目录文件集合与 manifest.json 不一致，缺少文件: " . join(', ', @missing) . "\n";
-}
-
-my $msg = "$schema\n$client\n$exp_ver\n$exe_sha\n$computed\n";
+my $exe_sha = lc($files->{'agy-usage'}->{sha256});
+my $msg = $m_schema eq $schema_v2
+  ? "$schema_v2\n$client\n$exp_ver\n$exp_plat\n$exe_sha\n$computed\n"
+  : "$schema_v1\n$client\n$exp_ver\n$exe_sha\n$computed\n";
 my $pub_bytes = pack('H*', $pub_hex);
 my $sig_bytes = pack('H*', $sig_hex);
 
@@ -950,6 +1030,51 @@ my $rhs = point_add($R, point_mul($k, $A));
 my $eq_x = modp($lhs->[0]->copy->bmul($rhs->[2])->bsub($rhs->[0]->copy->bmul($lhs->[2])))->is_zero;
 my $eq_y = modp($lhs->[1]->copy->bmul($rhs->[2])->bsub($rhs->[1]->copy->bmul($lhs->[2])))->is_zero;
 die "Ed25519 签名验证失败\n" unless $eq_x && $eq_y;
+
+for my $name (@names) {
+  my $entry = $files->{$name};
+  my $esize = $entry->{size};
+  my $esha = lc($entry->{sha256});
+  my $full = "$payload_dir/$name";
+  die "缺少或非普通文件: $name\n" unless -e $full && !-l $full && -f $full;
+  my $asize = -s $full;
+  die "文件大小不匹配: $name\n" if $asize != $esize || $asize > $max_f;
+  open my $fh, '<:raw', $full or die "无法读取文件: $name\n";
+  my $fctx = Digest::SHA->new(256);
+  $fctx->addfile($fh);
+  close $fh;
+  my $asha = lc($fctx->hexdigest);
+  die "文件 SHA-256 不匹配: $name\n" if $asha ne $esha;
+}
+
+my %expected_set = map { $_ => 1 } (@names, 'manifest.json');
+my %optional_doc_set = ('README.md' => 1, 'LICENSE' => 1);
+opendir(my $dh, $payload_dir) or die "无法读取解压目录\n";
+my @dir_entries = readdir($dh);
+closedir($dh);
+my %actual_set;
+for my $dname (@dir_entries) {
+  next if $dname eq '.' || $dname eq '..';
+  my $dfull = "$payload_dir/$dname";
+  lstat($dfull) or die "无法检查解压目录条目: $dname\n";
+  if (-l _) {
+    die "解压目录包含未在 manifest.json 中声明的符号链接: $dname\n";
+  }
+  if (-d _) {
+    die "解压目录包含未在 manifest.json 中声明的额外子目录: $dname\n";
+  }
+  if (!-f _) {
+    die "解压目录包含未在 manifest.json 中声明的非普通文件: $dname\n";
+  }
+  if (!exists $expected_set{$dname} && !exists $optional_doc_set{$dname}) {
+    die "解压目录包含未在 manifest.json 中声明的额外文件: $dname\n";
+  }
+  $actual_set{$dname} = 1 if exists $expected_set{$dname};
+}
+if (scalar(keys %actual_set) != scalar(keys %expected_set)) {
+  my @missing = sort grep { !exists $actual_set{$_} } keys %expected_set;
+  die "解压目录文件集合与 manifest.json 不一致，缺少文件: " . join(', ', @missing) . "\n";
+}
 
 if (defined($work_dir) && $work_dir ne '') {
   open my $lfh, '>:raw', "$work_dir/verified-files.txt" or die "无法写入已验签文件清单\n";
@@ -1292,14 +1417,293 @@ inspect_and_extract_zip() {
   local zip_path="$1"
   local stage_dir="$2"
 
-  if command -v unzip >/dev/null 2>&1; then
-    local listing
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$zip_path" "$stage_dir" "$MAX_ZIP_ENTRIES" "$MAX_ZIP_ENTRY_BYTES" "$MAX_ZIP_TOTAL_BYTES" <<'PY' || return 1
+import os, stat, sys, zipfile
+
+zip_path, stage_dir = sys.argv[1], os.path.realpath(sys.argv[2])
+max_entries, max_entry_bytes, max_total_bytes = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+
+with zipfile.ZipFile(zip_path, "r") as zf:
+    infos = zf.infolist()
+    if not infos:
+        sys.stderr.write("[安全护栏] 压缩包为空，已拒绝解压\n")
+        sys.exit(1)
+    if len(infos) > max_entries:
+        sys.stderr.write(f"[安全护栏] 压缩包条目数 ({len(infos)}) 超过上限 ({max_entries})\n")
+        sys.exit(1)
+
+    declared_total = 0
+    validated = []
+    for info in infos:
+        name = info.filename
+        if not name or "\x00" in name or name.startswith("/") or name.startswith("\\") or (len(name) >= 2 and name[1] == ":" and name[0].isalpha()):
+            sys.stderr.write(f"[安全护栏] 压缩包包含非法或绝对路径条目: {name}\n")
+            sys.exit(1)
+        if info.flag_bits & 0x1:
+            sys.stderr.write(f"[安全护栏] 不支持加密 ZIP 条目: {name}\n")
+            sys.exit(1)
+        unix_mode = (info.external_attr >> 16) & 0xFFFF
+        unix_type = stat.S_IFMT(unix_mode)
+        if unix_type == stat.S_IFLNK or unix_type in (stat.S_IFIFO, stat.S_IFCHR, stat.S_IFBLK, stat.S_IFSOCK) or (info.external_attr & 0x400):
+            sys.stderr.write(f"[安全护栏] 压缩包包含符号链接或特殊条目: {name}\n")
+            sys.exit(1)
+        norm = name.replace("\\", "/")
+        if ".." in norm.split("/"):
+            sys.stderr.write(f"[安全护栏] 压缩包包含路径穿越条目: {name}\n")
+            sys.exit(1)
+        dest = os.path.realpath(os.path.join(stage_dir, norm))
+        if dest != stage_dir and not dest.startswith(stage_dir + os.sep):
+            sys.stderr.write(f"[安全护栏] 压缩包条目越界: {name}\n")
+            sys.exit(1)
+        if not info.is_dir():
+            if dest == stage_dir:
+                sys.stderr.write(f"[安全护栏] 压缩包包含非法根目录文件条目: {name}\n")
+                sys.exit(1)
+            if info.file_size > max_entry_bytes:
+                sys.stderr.write(f"[安全护栏] 压缩包单文件超过上限: {name}\n")
+                sys.exit(1)
+            declared_total += info.file_size
+            if declared_total > max_total_bytes:
+                sys.stderr.write(f"[安全护栏] 压缩包总解压大小超过上限: {declared_total}\n")
+                sys.exit(1)
+        validated.append((info, dest, unix_mode))
+
+    total_bytes = 0
+    for info, dest, unix_mode in validated:
+        if info.is_dir():
+            os.makedirs(dest, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        entry_bytes = 0
+        created = False
+        try:
+            try:
+                dst = open(dest, "xb")
+            except FileExistsError:
+                sys.stderr.write(f"[安全护栏] 压缩包包含重复文件条目: {info.filename}\n")
+                sys.exit(1)
+            created = True
+            with dst, zf.open(info, "r") as src:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    entry_bytes += len(chunk)
+                    total_bytes += len(chunk)
+                    if entry_bytes > max_entry_bytes or total_bytes > max_total_bytes:
+                        sys.stderr.write(f"[安全护栏] 压缩包实际解压体积超过上限: {info.filename}\n")
+                        sys.exit(1)
+                    dst.write(chunk)
+        except BaseException:
+            if created:
+                try:
+                    os.unlink(dest)
+                except OSError:
+                    pass
+            raise
+        safe_mode = 0o755 if (unix_mode & 0o111) else 0o644
+        os.chmod(dest, safe_mode)
+PY
+  elif command -v node >/dev/null 2>&1; then
+    node - "$zip_path" "$stage_dir" "$MAX_ZIP_ENTRIES" "$MAX_ZIP_ENTRY_BYTES" "$MAX_ZIP_TOTAL_BYTES" <<'NODEJS' || return 1
+'use strict';
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const { Readable, Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
+const { createInflateRaw } = require('node:zlib');
+
+const zipPath = process.argv[2];
+const stageDir = fs.realpathSync(process.argv[3]);
+const maxEntries = Number.parseInt(process.argv[4], 10);
+const maxEntryBytes = Number.parseInt(process.argv[5], 10);
+const maxTotalBytes = Number.parseInt(process.argv[6], 10);
+
+const CRC32_TABLE = new Uint32Array(256);
+for (let i = 0; i < 256; i += 1) {
+  let c = i;
+  for (let k = 0; k < 8; k += 1) {
+    c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  }
+  CRC32_TABLE[i] = c >>> 0;
+}
+function crc32Update(crc, chunk) {
+  let c = (crc ^ 0xffffffff) >>> 0;
+  for (let i = 0; i < chunk.length; i += 1) {
+    c = CRC32_TABLE[(c ^ chunk[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+function* sliceChunks(buf, size) {
+  for (let off = 0; off < buf.length; off += size) {
+    yield buf.subarray(off, Math.min(off + size, buf.length));
+  }
+}
+
+(async () => {
+  const buf = await fsp.readFile(zipPath);
+  if (buf.length < 22) throw new Error('无效的 ZIP 归档文件');
+  const minEocd = Math.max(0, buf.length - 65557);
+  let eocdOffset = -1;
+  for (let i = buf.length - 22; i >= minEocd; i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      const commentLen = buf.readUInt16LE(i + 20);
+      if (i + 22 + commentLen === buf.length) {
+        eocdOffset = i;
+        break;
+      }
+    }
+  }
+  if (eocdOffset < 0) throw new Error('无效的 ZIP 归档文件（缺少 EOCD）');
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  const cdSize = buf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error('不支持 ZIP64 归档格式');
+  }
+  if (totalEntries === 0) throw new Error('压缩包为空，已拒绝解压');
+  if (totalEntries > maxEntries) throw new Error(`压缩包条目数 (${totalEntries}) 超过上限 (${maxEntries})`);
+  if (cdOffset + cdSize > buf.length) throw new Error('ZIP 中央目录越界');
+
+  const stagePrefix = stageDir.endsWith(path.sep) ? stageDir : `${stageDir}${path.sep}`;
+  const entries = [];
+  let declaredTotal = 0;
+  let offset = cdOffset;
+  for (let idx = 0; idx < totalEntries; idx += 1) {
+    if (offset + 46 > cdOffset + cdSize || buf.readUInt32LE(offset) !== 0x02014b50) {
+      throw new Error('ZIP 中央目录记录损坏');
+    }
+    const flags = buf.readUInt16LE(offset + 8);
+    const method = buf.readUInt16LE(offset + 10);
+    const crc32 = buf.readUInt32LE(offset + 16);
+    const compSize = buf.readUInt32LE(offset + 20);
+    const uncompSize = buf.readUInt32LE(offset + 24);
+    const nameLen = buf.readUInt16LE(offset + 28);
+    const extraLen = buf.readUInt16LE(offset + 30);
+    const commentLen = buf.readUInt16LE(offset + 32);
+    const diskStart = buf.readUInt16LE(offset + 34);
+    const extAttrs = buf.readUInt32LE(offset + 38);
+    const lhOffset = buf.readUInt32LE(offset + 42);
+    const recordEnd = offset + 46 + nameLen + extraLen + commentLen;
+    if (recordEnd > cdOffset + cdSize) throw new Error('ZIP 中央目录条目长度越界');
+
+    const name = buf.subarray(offset + 46, offset + 46 + nameLen).toString('utf8');
+    if (!name || name.includes('\0') || name.startsWith('/') || name.startsWith('\\') || /^[a-zA-Z]:/.test(name)) {
+      throw new Error(`压缩包包含非法或绝对路径条目: ${name}`);
+    }
+    const norm = name.replace(/\\/g, '/');
+    if (norm.split('/').includes('..')) throw new Error(`压缩包包含路径穿越条目: ${name}`);
+    if (compSize === 0xffffffff || uncompSize === 0xffffffff || lhOffset === 0xffffffff || diskStart === 0xffff) {
+      throw new Error(`不支持 ZIP64 条目: ${name}`);
+    }
+    if ((flags & 0x0001) !== 0 || (flags & 0x0040) !== 0) {
+      throw new Error(`不支持加密 ZIP 条目: ${name}`);
+    }
+    if (method !== 0 && method !== 8) throw new Error(`不支持的压缩方式 (${method}): ${name}`);
+    if (method === 0 && compSize !== uncompSize) throw new Error(`Store 条目体积不一致: ${name}`);
+
+    const unixMode = (extAttrs >>> 16) & 0xffff;
+    const unixType = unixMode & 0o170000;
+    if (unixType === 0o120000 || unixType === 0o010000 || unixType === 0o020000 || unixType === 0o060000 || unixType === 0o140000 || (extAttrs & 0x400) !== 0) {
+      throw new Error(`压缩包包含符号链接或特殊条目: ${name}`);
+    }
+    const isDir = norm.endsWith('/') || unixType === 0o040000;
+    const dest = path.resolve(stageDir, norm);
+    if (dest !== stageDir && !dest.startsWith(stagePrefix)) {
+      throw new Error(`压缩包条目越界: ${name}`);
+    }
+    if (!isDir) {
+      if (dest === stageDir) throw new Error(`非法根目录文件条目: ${name}`);
+      if (uncompSize > maxEntryBytes) throw new Error(`压缩包单文件超过上限: ${name}`);
+      declaredTotal += uncompSize;
+      if (declaredTotal > maxTotalBytes) throw new Error(`压缩包总解压大小超过上限: ${declaredTotal}`);
+    }
+    entries.push({ name, isDir, dest, method, crc32, compSize, uncompSize, lhOffset, unixMode });
+    offset = recordEnd;
+  }
+
+  let totalBytes = 0;
+  for (const entry of entries) {
+    const lh = entry.lhOffset;
+    if (lh + 30 > buf.length || buf.readUInt32LE(lh) !== 0x04034b50) {
+      throw new Error(`ZIP 本地文件头损坏: ${entry.name}`);
+    }
+    const lfhFlags = buf.readUInt16LE(lh + 6);
+    const lfhMethod = buf.readUInt16LE(lh + 8);
+    const lfhCrc = buf.readUInt32LE(lh + 14);
+    const lfhComp = buf.readUInt32LE(lh + 18);
+    const lfhUncomp = buf.readUInt32LE(lh + 22);
+    const lfhNameLen = buf.readUInt16LE(lh + 26);
+    const lfhExtraLen = buf.readUInt16LE(lh + 28);
+    if ((lfhFlags & 0x0001) !== 0 || (lfhFlags & 0x0040) !== 0) throw new Error(`不支持加密 ZIP 条目: ${entry.name}`);
+    if (lfhMethod !== entry.method) throw new Error(`本地文件头压缩方式不一致: ${entry.name}`);
+    const dataStart = lh + 30 + lfhNameLen + lfhExtraLen;
+    if (dataStart > buf.length) throw new Error(`本地文件头越界: ${entry.name}`);
+    const lfhName = buf.subarray(lh + 30, lh + 30 + lfhNameLen).toString('utf8');
+    if (lfhName !== entry.name) throw new Error(`本地文件头名称不一致: ${entry.name}`);
+    if ((lfhFlags & 0x0008) === 0 && (lfhCrc !== entry.crc32 || lfhComp !== entry.compSize || lfhUncomp !== entry.uncompSize)) {
+      throw new Error(`本地文件头校验字段不一致: ${entry.name}`);
+    }
+    const dataEnd = dataStart + entry.compSize;
+    if (dataEnd > buf.length) throw new Error(`压缩数据越界: ${entry.name}`);
+
+    if (entry.isDir) {
+      await fsp.mkdir(entry.dest, { recursive: true });
+      continue;
+    }
+    await fsp.mkdir(path.dirname(entry.dest), { recursive: true });
+    let entryBytes = 0;
+    let actualCrc = 0;
+    const source = Readable.from(sliceChunks(buf.subarray(dataStart, dataEnd), 65536));
+    const limiter = new Transform({
+      transform(chunk, _enc, cb) {
+        entryBytes += chunk.length;
+        totalBytes += chunk.length;
+        if (entryBytes > maxEntryBytes || totalBytes > maxTotalBytes) {
+          cb(new Error(`[安全护栏] 压缩包实际解压体积超过上限: ${entry.name}`));
+          return;
+        }
+        actualCrc = crc32Update(actualCrc, chunk);
+        cb(null, chunk);
+      },
+    });
+    let created = false;
+    try {
+      const writer = fs.createWriteStream(entry.dest, { flags: 'wx' });
+      writer.once('open', () => {
+        created = true;
+      });
+      if (entry.method === 8) {
+        await pipeline(source, createInflateRaw({ chunkSize: 16 * 1024 }), limiter, writer);
+      } else {
+        await pipeline(source, limiter, writer);
+      }
+      if (actualCrc !== entry.crc32 || entryBytes !== entry.uncompSize) {
+        throw new Error(`[安全护栏] 压缩包条目完整性校验失败: ${entry.name}`);
+      }
+      await fsp.chmod(entry.dest, (entry.unixMode & 0o111) !== 0 ? 0o755 : 0o644);
+    } catch (err) {
+      if (created) {
+        await fsp.rm(entry.dest, { force: true }).catch(() => {});
+      }
+      throw err;
+    }
+  }
+})().catch((err) => {
+  process.stderr.write(`${err && err.message ? err.message : String(err)}\n`);
+  process.exit(1);
+});
+NODEJS
+  elif command -v unzip >/dev/null 2>&1; then
+    local listing validated_entries
     if ! listing="$(unzip -Z -T "$zip_path" 2>&1)"; then
       echo "[错误] 无法读取压缩包条目清单: ${listing}" >&2
       return 1
     fi
 
-    if ! printf '%s\n' "$listing" | awk \
+    if ! validated_entries="$(printf '%s\n' "$listing" | awk \
       -v max_entries="$MAX_ZIP_ENTRIES" \
       -v max_entry_bytes="$MAX_ZIP_ENTRY_BYTES" \
       -v max_total_bytes="$MAX_ZIP_TOTAL_BYTES" '
@@ -1312,6 +1716,11 @@ inspect_and_extract_zip() {
         }
         mode = $1
         size = $4 + 0
+        flags_col = $5
+        if (substr(flags_col, 1, 1) ~ /^[A-Z]$/) {
+          printf("[安全护栏] 不支持加密 ZIP 条目，已拒绝解压\n") > "/dev/stderr"
+          failed = 1; exit 1
+        }
         first = substr(mode, 1, 1)
         if (first == "l" || first == "b" || first == "c" || first == "p" || first == "s") {
           printf("[安全护栏] 压缩包包含符号链接或特殊文件条目 (%s)，已拒绝解压\n", mode) > "/dev/stderr"
@@ -1341,72 +1750,75 @@ inspect_and_extract_zip() {
           printf("[安全护栏] 压缩包总解压大小 (%d) 超过上限 (%d)\n", total, max_total_bytes) > "/dev/stderr"
           failed = 1; exit 1
         }
+        printf("%s\t%s\n", mode, line)
       }
       END {
         if (!failed && count == 0) {
           printf("[安全护栏] 压缩包为空或格式无效，已拒绝解压\n") > "/dev/stderr"
           exit 1
         }
-      }'; then
+      }')"; then
       return 1
     fi
 
-    unzip -q -o "$zip_path" -d "$stage_dir"
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 - "$zip_path" "$stage_dir" "$MAX_ZIP_ENTRIES" "$MAX_ZIP_ENTRY_BYTES" "$MAX_ZIP_TOTAL_BYTES" <<'PY'
-import os, stat, sys, zipfile
+    local total_extracted=0
+    local entry_mode entry_name norm_name dest_path escaped_name remaining limit read_cap written
+    while IFS=$'\t' read -r entry_mode entry_name; do
+      [[ -z "$entry_name" ]] && continue
+      norm_name="${entry_name//\\//}"
+      dest_path="${stage_dir}/${norm_name}"
 
-zip_path, stage_dir = sys.argv[1], os.path.realpath(sys.argv[2])
-max_entries, max_entry_bytes, max_total_bytes = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+      if [[ "${entry_mode:0:1}" == "d" || "$norm_name" == */ ]]; then
+        mkdir -p "$dest_path" || return 1
+        continue
+      fi
 
-with zipfile.ZipFile(zip_path, "r") as zf:
-    infos = zf.infolist()
-    if not infos:
-        sys.stderr.write("[安全护栏] 压缩包为空，已拒绝解压\n")
-        sys.exit(1)
-    if len(infos) > max_entries:
-        sys.stderr.write(f"[安全护栏] 压缩包条目数 ({len(infos)}) 超过上限 ({max_entries})\n")
-        sys.exit(1)
-    total_bytes = 0
-    for info in infos:
-        name = info.filename
-        if not name or "\x00" in name or name.startswith("/") or name.startswith("\\") or (len(name) >= 2 and name[1] == ":" and name[0].isalpha()):
-            sys.stderr.write(f"[安全护栏] 压缩包包含非法或绝对路径条目: {name}\n")
-            sys.exit(1)
-        unix_type = stat.S_IFMT(info.external_attr >> 16)
-        if unix_type == stat.S_IFLNK or unix_type in (stat.S_IFIFO, stat.S_IFCHR, stat.S_IFBLK, stat.S_IFSOCK) or (info.external_attr & 0x400):
-            sys.stderr.write(f"[安全护栏] 压缩包包含符号链接或特殊条目: {name}\n")
-            sys.exit(1)
-        norm = name.replace("\\", "/")
-        if ".." in norm.split("/"):
-            sys.stderr.write(f"[安全护栏] 压缩包包含路径穿越条目: {name}\n")
-            sys.exit(1)
-        dest = os.path.realpath(os.path.join(stage_dir, norm))
-        if dest != stage_dir and not dest.startswith(stage_dir + os.sep):
-            sys.stderr.write(f"[安全护栏] 压缩包条目越界: {name}\n")
-            sys.exit(1)
-        if info.is_dir():
-            os.makedirs(dest, exist_ok=True)
-            continue
-        if info.file_size > max_entry_bytes:
-            sys.stderr.write(f"[安全护栏] 压缩包单文件超过上限: {name}\n")
-            sys.exit(1)
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        entry_bytes = 0
-        with zf.open(info, "r") as src, open(dest, "wb") as dst:
-            while True:
-                chunk = src.read(65536)
-                if not chunk:
-                    break
-                entry_bytes += len(chunk)
-                total_bytes += len(chunk)
-                if entry_bytes > max_entry_bytes or total_bytes > max_total_bytes:
-                    sys.stderr.write(f"[安全护栏] 压缩包实际解压体积超过上限: {name}\n")
-                    sys.exit(1)
-                dst.write(chunk)
-PY
+      mkdir -p "$(dirname "$dest_path")" || return 1
+      remaining=$((MAX_ZIP_TOTAL_BYTES - total_extracted))
+      if [[ "$remaining" -lt 0 ]]; then
+        remaining=0
+      fi
+      limit="$MAX_ZIP_ENTRY_BYTES"
+      if [[ "$remaining" -lt "$limit" ]]; then
+        limit="$remaining"
+      fi
+      read_cap=$((limit + 1))
+
+      escaped_name="$entry_name"
+      escaped_name="${escaped_name//\\/\\\\}"
+      escaped_name="${escaped_name//\[/\\[}"
+      escaped_name="${escaped_name//\*/\\*}"
+      escaped_name="${escaped_name//\?/\\?}"
+
+      local pipe_ok=0 rc_unzip=0 rc_head=0
+      if unzip -p -- "$zip_path" "$escaped_name" 2>/dev/null | head -c "$read_cap" > "$dest_path"; then
+        pipe_ok=1
+      else
+        rc_unzip=${PIPESTATUS[0]:-1}
+        rc_head=${PIPESTATUS[1]:-1}
+      fi
+
+      written="$(wc -c < "$dest_path" | tr -d '[:space:]')"
+      if [[ "$written" -gt "$limit" ]]; then
+        rm -f "$dest_path"
+        echo "[安全护栏] 压缩包实际解压体积超过上限: ${entry_name}" >&2
+        return 1
+      fi
+      if [[ "$pipe_ok" -ne 1 ]]; then
+        rm -f "$dest_path"
+        echo "[错误] 解压条目失败: ${entry_name} (unzip=${rc_unzip}, head=${rc_head})" >&2
+        return 1
+      fi
+
+      total_extracted=$((total_extracted + written))
+      if [[ "${entry_mode:1:9}" == *x* ]]; then
+        chmod 0755 "$dest_path" || return 1
+      else
+        chmod 0644 "$dest_path" || return 1
+      fi
+    done < <(printf '%s\n' "$validated_entries")
   else
-    echo "[错误] 缺少 unzip 或 python3 安全解压工具" >&2
+    echo "[错误] 缺少 python3、node 或 unzip 安全解压工具" >&2
     return 1
   fi
 

@@ -795,11 +795,54 @@ func (member membership) sessionCacheKey() string {
 	return digest(member.Server + "\x00" + member.Upload + "\x00" + member.Permit.Salt + "\x00" + member.Permit.Code)
 }
 
-func (member membership) effectiveSessionSalt(cachedSalt string) string {
-	if trimmed := strings.TrimSpace(cachedSalt); trimmed != "" {
-		return trimmed
+var (
+	sessionSaltPersistMu sync.Mutex
+	sessionSaltLayout    = layout
+)
+
+func (member membership) sameAuthorization(other membership) bool {
+	member.SessionSalt = ""
+	other.SessionSalt = ""
+	return member == other
+}
+
+func (member membership) persistSessionSalt(newSalt string) {
+	newSalt = strings.TrimSpace(newSalt)
+	if newSalt == "" {
+		return
 	}
-	return strings.TrimSpace(member.SessionSalt)
+	sessionSaltPersistMu.Lock()
+	defer sessionSaltPersistMu.Unlock()
+	dirs, err := sessionSaltLayout()
+	if err != nil {
+		return
+	}
+	store, _, err := dirs.loadMemberships()
+	if err != nil || len(store.Slots) == 0 {
+		return
+	}
+	for key, slot := range store.Slots {
+		if !slot.Member.sameAuthorization(member) {
+			continue
+		}
+		if strings.TrimSpace(slot.Member.SessionSalt) == newSalt {
+			return
+		}
+		slot.Member.SessionSalt = newSalt
+		store.Slots[key] = slot
+		_ = dirs.saveMemberships(store)
+		return
+	}
+}
+
+func (member membership) effectiveSessionSalt(nonce, cachedSalt string, saltBound bool) string {
+	if strings.TrimSpace(nonce) == "" {
+		return ""
+	}
+	if saltBound {
+		return strings.TrimSpace(cachedSalt)
+	}
+	return ""
 }
 
 func isChallengeRetryResponse(resp *http.Response) bool {
@@ -813,10 +856,13 @@ func isChallengeRetryResponse(resp *http.Response) bool {
 	return integrityHdr == integrityChallengeExpired || integrityHdr == integrityChallengeRequired
 }
 
-func (member membership) captureChallengeFromResponse(h http.Header) (nonce string, sessionSalt string) {
+func (member membership) captureChallengeFromResponse(h http.Header, resetSalt bool) (nonce string, sessionSalt string) {
 	nonce, expiresAt, sessionSalt := parseChallengeHeaders(h)
 	if key := member.sessionCacheKey(); key != "" && (nonce != "" || sessionSalt != "") {
-		storeChallenge(key, nonce, expiresAt, sessionSalt, attestNow())
+		storeChallengeWithOptions(key, nonce, expiresAt, sessionSalt, attestNow(), resetSalt)
+	}
+	if sessionSalt != "" {
+		member.persistSessionSalt(sessionSalt)
 	}
 	return nonce, sessionSalt
 }
@@ -845,8 +891,8 @@ func (member membership) rawWithIntegrity(ctx context.Context, method, path, tok
 			rep = currentIntegrity(paths{})
 		}
 		now := attestNow()
-		nonce, cachedSalt := takeChallenge(member.sessionCacheKey(), now)
-		sessionSalt := member.effectiveSessionSalt(cachedSalt)
+		nonce, cachedSalt, saltBound := takeChallengeState(member.sessionCacheKey(), now)
+		sessionSalt := member.effectiveSessionSalt(nonce, cachedSalt, saltBound)
 		integrityHdrs = rep.attestHeaders(method, path, data, token, member.Permit, nonce, sessionSalt, now)
 	}
 	buildReq := func() (*http.Request, error) {
@@ -895,8 +941,9 @@ func (member membership) rawWithIntegrity(ctx context.Context, method, path, tok
 	if err != nil {
 		return nil, offline
 	}
-	respNonce, _ := member.captureChallengeFromResponse(response.Header)
-	if isChallengeRetryResponse(response) {
+	retryChallenge := isChallengeRetryResponse(response)
+	respNonce, _ := member.captureChallengeFromResponse(response.Header, retryChallenge)
+	if retryChallenge {
 		response.Body.Close()
 		if !allowRetry || !isAttestedPath(path) {
 			return nil, integrityRejected
@@ -1077,8 +1124,16 @@ func (member membership) policyOnce(ctx context.Context, client, version, state 
 	if err != nil || !decodeResponse(body, &policy) || policy.IntervalSeconds < 60 || policy.IntervalSeconds > 3600 {
 		return clientPolicy{}, offline
 	}
-	if key := member.sessionCacheKey(); key != "" && (strings.TrimSpace(policy.Challenge) != "" || strings.TrimSpace(policy.ChallengeKeySalt) != "") {
-		storeChallenge(key, policy.Challenge, normalizeChallengeExpiry(policy.ChallengeExpiresAt), policy.ChallengeKeySalt, attestNow())
+	policyNonce := strings.TrimSpace(policy.Challenge)
+	policySalt := strings.TrimSpace(policy.ChallengeKeySalt)
+	if policySalt == "" {
+		policySalt = strings.TrimSpace(response.Header.Get(hdrChallengeSalt))
+	}
+	if key := member.sessionCacheKey(); key != "" && (policyNonce != "" || policySalt != "") {
+		storeChallengeWithOptions(key, policyNonce, normalizeChallengeExpiry(policy.ChallengeExpiresAt), policySalt, attestNow(), policyNonce != "")
+	}
+	if policySalt != "" {
+		member.persistSessionSalt(policySalt)
 	}
 	return policy, nil
 }

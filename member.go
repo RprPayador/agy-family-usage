@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -183,18 +184,28 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 		VerifiedBinding: verifiedCallsBinding(login),
 		Member:          member,
 	}
-	if dirs.saveMemberships(store) != nil {
+	if dirs.saveMemberships(store) != nil || dirs.writeStorageSeal() != nil {
 		return reportStatus{State: "storage"}, invalidStorage
 	}
 	// A fresh invitation starts a clean schedule for this account slot only;
 	// other accounts' slots, anchors, and verified-calls partitions are preserved.
-	dirs.deleteSlotState(slotKey, replacedLegacy)
+	var cleanupErr error
+	if err := dirs.deleteSlotState(slotKey, replacedLegacy); err != nil && cleanupErr == nil {
+		cleanupErr = err
+	}
 	oldLocalBinding := ""
 	if prevMember != (membership{}) {
 		oldLocalBinding = prevMember.localBinding(login)
 	}
-	dirs.deletePersonalSlot(personalFile, slotKey, oldLocalBinding)
-	dirs.deletePersonalSlot(personalViewFile, slotKey, oldLocalBinding)
+	if err := dirs.deletePersonalSlot(personalFile, slotKey, oldLocalBinding); err != nil && cleanupErr == nil {
+		cleanupErr = err
+	}
+	if err := dirs.deletePersonalSlot(personalViewFile, slotKey, oldLocalBinding); err != nil && cleanupErr == nil {
+		cleanupErr = err
+	}
+	if cleanupErr != nil {
+		return reportStatus{State: "storage"}, invalidStorage
+	}
 	return dirs.currentStatus(), nil
 }
 
@@ -219,10 +230,23 @@ func (dirs paths) stopAll(reason string) reportStatus {
 		defer unlock()
 	}
 	// Remove authorizationFile first so any concurrent writer fails dirs.guard().
-	for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile} {
-		_ = os.Remove(filepath.Join(dirs.data, name))
+	var firstErr error
+	authRemoved := false
+	for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile, storageSealFile} {
+		err := removeFileWithRetry(filepath.Join(dirs.data, name))
+		if name == authorizationFile && err == nil {
+			authRemoved = true
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	dirs.clearStorageKey()
+	if authRemoved {
+		dirs.clearStorageKey()
+	}
+	if firstErr != nil {
+		return reportStatus{State: invalidStorage.Error()}
+	}
 	return reportStatus{State: reason}
 }
 
@@ -245,8 +269,8 @@ func (dirs paths) stopSlot(slotKey, login, reason string) reportStatus {
 	}
 	store, _, err := dirs.loadMemberships()
 	if errors.Is(err, os.ErrNotExist) || len(store.Slots) == 0 {
-		for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile} {
-			_ = os.Remove(filepath.Join(dirs.data, name))
+		for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile, storageSealFile} {
+			_ = removeFileWithRetry(filepath.Join(dirs.data, name))
 		}
 		dirs.clearStorageKey()
 		return reportStatus{State: reason}
@@ -265,10 +289,23 @@ func (dirs paths) stopSlot(slotKey, login, reason string) reportStatus {
 	}
 	delete(store.Slots, slotKey)
 	if len(store.Slots) == 0 {
-		for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile} {
-			_ = os.Remove(filepath.Join(dirs.data, name))
+		var firstErr error
+		authRemoved := false
+		for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile, storageSealFile} {
+			rmErr := removeFileWithRetry(filepath.Join(dirs.data, name))
+			if name == authorizationFile && rmErr == nil {
+				authRemoved = true
+			}
+			if rmErr != nil && firstErr == nil {
+				firstErr = rmErr
+			}
 		}
-		dirs.clearStorageKey()
+		if authRemoved {
+			dirs.clearStorageKey()
+		}
+		if firstErr != nil {
+			return reportStatus{State: invalidStorage.Error()}
+		}
 		return reportStatus{State: reason}
 	}
 	// Persist updated membership.dat first so any concurrent writer for the
@@ -359,7 +396,7 @@ func (dirs paths) guard(member membership, login string, now time.Time) error {
 		return invalidStorage
 	}
 	_, slot, ok := store.slotForLogin(login)
-	if !ok || slot.Member != member {
+	if !ok || !slot.Member.sameAuthorization(member) {
 		return invalidStorage
 	}
 	if now.UnixMilli() >= member.Permit.Until {
@@ -441,6 +478,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	if member.Scope.CLI && !member.Scope.Desktop && dirs.cliLogin() == "" {
 		return dirs.failSlot(slotKey, login, &saved, st, identityMissing, now)
 	}
+	prevAudit := saved.Audit
 	audit := runEnvAudit()
 	saved.Audit = audit.diagnosticSummary()
 	st.Audit = saved.Audit
@@ -454,6 +492,28 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		}
 		st.Skipped = skips
 		saved.Skipped = skips
+		shouldReportPolicy := force ||
+			saved.LastState != proxyEnvBlocked.Error() ||
+			policyAuditChanged(prevAudit, saved.Audit) ||
+			saved.Next <= now.UnixMilli()
+		if !shouldReportPolicy {
+			st.State = proxyEnvBlocked.Error()
+			return st
+		}
+		saved.Version = version
+		if err := dirs.guard(member, login, now); err != nil {
+			return dirs.failSlot(slotKey, login, &saved, st, err, now)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		plan, policyErr := member.policyWithAudit(ctx, clientKind, version, proxyEnvBlocked.Error(), saved.Audit)
+		if errors.Is(policyErr, denied) {
+			return dirs.stopSlot(slotKey, login, "denied")
+		}
+		if policyErr == nil {
+			saved.Interval = plan.IntervalSeconds
+			st.Interval = plan.IntervalSeconds
+		}
 		return dirs.failSlot(slotKey, login, &saved, st, proxyEnvBlocked, now)
 	}
 	if !force && saved.Version == version && saved.Next > now.UnixMilli() {
@@ -813,19 +873,40 @@ func (dirs paths) readCachedQuotaContext(ctx context.Context, member membership,
 			cached, found = c, true
 		}
 	}
+	schemaMigrated := false
 	if !found && legacy != nil && legacy.Binding == binding {
-		cached, found, migrated = *legacy, true, true
+		cached, found, schemaMigrated = *legacy, true, true
 	}
 	if found && cached.Binding == binding && cached.Raw != "" {
 		if age := time.Now().UnixMilli() - cached.At; cached.At >= member.Permit.From && age >= 0 && age <= maxAge.Milliseconds() {
-			if migrated && slotKey != "" {
+			if (migrated || schemaMigrated) && slotKey != "" {
 				if unlock, lockErr := dirs.lockExclusive(ctx, quotaLockFile, lockTimeout); lockErr == nil {
-					s, _, _, _ := dirs.loadQuotaStore()
-					if s.Slots == nil {
-						s.Slots = map[string]quotaCache{}
+					s, freshLegacy, stillPlaintext, freshErr := dirs.loadQuotaStore()
+					if freshErr == nil {
+						if s.Slots == nil {
+							s.Slots = map[string]quotaCache{}
+						}
+						if stillPlaintext {
+							freshCached := cached
+							if c, ok := s.Slots[slotKey]; ok && c.Binding == binding && c.Raw != "" {
+								freshCached = c
+							} else if freshLegacy != nil && freshLegacy.Binding == binding && freshLegacy.Raw != "" {
+								freshCached = *freshLegacy
+							}
+							s.Slots[slotKey] = freshCached
+							s.Schema = multiSlotVersion
+							_ = dirs.migrateLegacyStorage(quotaCacheFile, s)
+							cached = freshCached
+						} else if schemaMigrated {
+							if c, ok := s.Slots[slotKey]; ok && c.Binding == binding && c.Raw != "" {
+								cached = c
+							} else if freshLegacy != nil && freshLegacy.Binding == binding && freshLegacy.Raw != "" {
+								s.Slots[slotKey] = *freshLegacy
+								_ = dirs.saveQuotaStore(s)
+								cached = *freshLegacy
+							}
+						}
 					}
-					s.Slots[slotKey] = cached
-					_ = dirs.saveQuotaStore(s)
 					unlock()
 				}
 			}
@@ -890,10 +971,19 @@ var usageEnvAllowlist = []string{
 	"http_proxy", "https_proxy", "all_proxy", "no_proxy",
 }
 
-func usageEnvDenylist() map[string]bool {
-	deniedVars := map[string]bool{
-		"SSL_CERT_DIR": true,
+func policyAuditChanged(prev, curr []string) bool {
+	a := sanitizePolicyAudit(prev)
+	b := sanitizePolicyAudit(curr)
+	if len(a) != len(b) {
+		return true
 	}
+	slices.Sort(a)
+	slices.Sort(b)
+	return !slices.Equal(a, b)
+}
+
+func usageEnvDenylist() map[string]bool {
+	deniedVars := make(map[string]bool, len(agyEnvSignIns)+len(endpointOverrideEnvVars)+len(customCAEnvVars))
 	for _, list := range [][]string{agyEnvSignIns, endpointOverrideEnvVars, customCAEnvVars} {
 		for _, name := range list {
 			deniedVars[strings.ToUpper(name)] = true

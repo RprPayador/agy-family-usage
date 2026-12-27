@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -80,16 +81,144 @@ func (item bucket) deadline() int64 {
 	return num
 }
 
-var modelName = regexp.MustCompile(`(?i)\b(?:(?:gemini|claude|gpt)[ -]+(?:[a-z]+[ -]+)?\d+(?:\.\d+)?b?(?:[ -]+(?:neon|argon|carbon|helium|hydrogen|flash(?:[ -]+lite)?|pro|opus|sonnet|haiku|oss))?|gemini[ -]+(?:neon|argon|carbon|helium|hydrogen))\b`)
+var (
+	modelName = regexp.MustCompile(`(?i)\b(?:` +
+		`claude[ -]+(?:opus|sonnet|haiku|fable|mythos)[ -]+\d+(?:[.-]\d+)?(?:[ -]+(?:\d{8}|\d{4}-\d{2}-\d{2}))?` +
+		`|claude[ -]+\d+(?:[.-]\d+)?[ -]+(?:opus|sonnet|haiku|fable|mythos)(?:[ -]+(?:\d{8}|\d{4}-\d{2}-\d{2}))?` +
+		`|gpt[ -]+daybreak[ -]+(?:blue|red)(?:[ -]+latest)?(?:[ -]+(?:\d{8}|\d{4}-\d{2}-\d{2}))?` +
+		`|gpt[ -]+(?:oss|image)[ -]+\d+(?:\.\d+)?b?(?:[ -]+(?:\d{8}|\d{4}-\d{2}-\d{2}))?` +
+		`|gpt[ -]+(?:4o|\d+(?:\.\d+)?b?)(?:[ -]+(?:pro|mini|nano|codex|astra|sol|terra|luna|healthcare|ultra|preview|latest|image|oss|\d{8}|\d{4}-\d{2}-\d{2}))*` +
+		`|gemini[ -]+\d+(?:\.\d+)?(?:[ -]+(?:neon|argon|carbon|helium|hydrogen|flash|lite|pro|ultra|image|live|tts|translate|preview|customtools|latest|\d{8}|\d{4}-\d{2}-\d{2}))*` +
+		`|gemini[ -]+embedding[ -]+\d+(?:\.\d+)?` +
+		`|gemini[ -]+(?:neon|argon|carbon|helium|hydrogen|(?:pro|flash(?:[ -]+lite)?)[ -]+latest)(?:[ -]+ultra)?` +
+		`)\b`)
+	modelSep = regexp.MustCompile(`[ -]+`)
+
+	knownModelOnce  sync.Once
+	knownModelRegex *regexp.Regexp
+)
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func catalogKeyPattern(key string) string {
+	parts := strings.Split(key, "-")
+	var b strings.Builder
+	for i, part := range parts {
+		if i > 0 {
+			if strings.HasPrefix(key, "claude-") && isDigits(parts[i-1]) && isDigits(part) && len(part) <= 2 {
+				b.WriteString(`(?:[ -]+|\.)`)
+			} else {
+				b.WriteString(`[ -]+`)
+			}
+		}
+		b.WriteString(regexp.QuoteMeta(part))
+	}
+	return b.String()
+}
+
+func knownModelMatcher() *regexp.Regexp {
+	knownModelOnce.Do(func() {
+		seen := map[string]struct{}{}
+		for id := range baseBundledPrices() {
+			if normalized := normalize(id); normalized != "" {
+				seen[normalized] = struct{}{}
+			}
+		}
+		for alias := range agyCanonicalAliases {
+			if normalized := normalize(alias); normalized != "" {
+				seen[normalized] = struct{}{}
+			}
+		}
+		if len(seen) == 0 {
+			return
+		}
+		keys := make([]string, 0, len(seen))
+		for k := range seen {
+			keys = append(keys, k)
+		}
+		slices.SortFunc(keys, func(a, b string) int {
+			if d := cmp.Compare(len(b), len(a)); d != 0 {
+				return d
+			}
+			return cmp.Compare(a, b)
+		})
+		patterns := make([]string, 0, len(keys))
+		for _, k := range keys {
+			patterns = append(patterns, catalogKeyPattern(k))
+		}
+		knownModelRegex = regexp.MustCompile(`(?i)\b(?:` + strings.Join(patterns, "|") + `)\b`)
+	})
+	return knownModelRegex
+}
+
+type textSpan struct {
+	start, end int
+}
+
+func extractModelTokens(text string) []string {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	catalog := knownModelMatcher()
+	var catSpans [][]int
+	if catalog != nil {
+		catSpans = catalog.FindAllStringIndex(text, -1)
+	}
+	fbSpans := modelName.FindAllStringIndex(text, -1)
+
+	masked := []byte(text)
+	var spans []textSpan
+
+	for _, cs := range catSpans {
+		superseded := false
+		for _, fs := range fbSpans {
+			if fs[0] <= cs[0] && fs[1] >= cs[1] && (fs[1]-fs[0]) > (cs[1]-cs[0]) {
+				superseded = true
+				break
+			}
+		}
+		if superseded {
+			continue
+		}
+		spans = append(spans, textSpan{start: cs[0], end: cs[1]})
+		for i := cs[0]; i < cs[1]; i++ {
+			masked[i] = ' '
+		}
+	}
+
+	for _, fs := range modelName.FindAllIndex(masked, -1) {
+		spans = append(spans, textSpan{start: fs[0], end: fs[1]})
+	}
+
+	slices.SortFunc(spans, func(a, b textSpan) int {
+		return cmp.Compare(a.start, b.start)
+	})
+
+	tokens := make([]string, 0, len(spans))
+	for _, sp := range spans {
+		tokens = append(tokens, text[sp.start:sp.end])
+	}
+	return tokens
+}
 
 func extractPoolModels(description, fallback string) []string {
-	rawModels := modelName.FindAllString(description, -1)
+	rawModels := extractModelTokens(description)
 	if len(rawModels) == 0 {
-		rawModels = modelName.FindAllString(fallback, -1)
+		rawModels = extractModelTokens(fallback)
 	}
 	var models []string
 	for _, model := range rawModels {
-		id := familyID(strings.ReplaceAll(normalize(model), " ", "-"))
+		id := familyID(modelSep.ReplaceAllString(normalize(model), "-"))
 		if id != "" && !slices.Contains(models, id) {
 			models = append(models, id)
 		}
@@ -561,7 +690,8 @@ func (dirs paths) loadBookForSlot(member membership, slotKey string) *bookFile {
 	}
 	if book, ok := store.Slots[slotKey]; ok && book != nil && book.Binding == binding && validBookFile(book) {
 		if migrated {
-			_ = dirs.saveHistoryStore(store)
+			store.Schema = multiSlotVersion
+			_ = dirs.migrateLegacyStorage(historyFile, store)
 		}
 		return book
 	}
@@ -569,13 +699,23 @@ func (dirs paths) loadBookForSlot(member membership, slotKey string) *bookFile {
 		if book, ok := store.Slots[binding]; ok && book != nil && book.Binding == binding && validBookFile(book) {
 			store.Slots[slotKey] = book
 			delete(store.Slots, binding)
-			_ = dirs.saveHistoryStore(store)
+			if migrated {
+				store.Schema = multiSlotVersion
+				_ = dirs.migrateLegacyStorage(historyFile, store)
+			} else {
+				_ = dirs.saveHistoryStore(store)
+			}
 			return book
 		}
 	}
 	if legacy != nil && legacy.Binding == binding && validBookFile(legacy) {
 		store.Slots[slotKey] = legacy
-		_ = dirs.saveHistoryStore(store)
+		if migrated {
+			store.Schema = multiSlotVersion
+			_ = dirs.migrateLegacyStorage(historyFile, store)
+		} else {
+			_ = dirs.saveHistoryStore(store)
+		}
 		return legacy
 	}
 	return &bookFile{Binding: binding, Pools: map[string][]bookWindow{}}

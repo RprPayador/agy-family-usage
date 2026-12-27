@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func extractSecretToolAccount(args []string) string {
@@ -419,4 +420,585 @@ func TestLinuxKeyStoreMachineBoundCompatMode(t *testing.T) {
 	if err := dirs.save(stateFile, stateData{}); !errors.Is(err, invalidStorage) {
 		t.Fatalf("expected invalidStorage for unsupported keystore mode, got %v", err)
 	}
+}
+
+func setupMockMachineID(t *testing.T, id string) string {
+	t.Helper()
+	machineIDFile := filepath.Join(t.TempDir(), "machine-id")
+	if err := os.WriteFile(machineIDFile, []byte(id+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	origPaths := linuxMachineIDPaths
+	linuxMachineIDPaths = []string{machineIDFile}
+	t.Cleanup(func() { linuxMachineIDPaths = origPaths })
+	return machineIDFile
+}
+
+func setupMockSecretTool(t *testing.T) (stored map[string][]byte, storeCalls *atomic.Int32, lookupCalls *atomic.Int32, clearCalls *atomic.Int32) {
+	t.Helper()
+	origLookPath := linuxSecretToolLookPath
+	origRunner := linuxSecretToolRunner
+	t.Cleanup(func() {
+		linuxSecretToolLookPath = origLookPath
+		linuxSecretToolRunner = origRunner
+	})
+	linuxSecretToolLookPath = func() (string, error) { return "/usr/bin/secret-tool", nil }
+
+	var mu sync.Mutex
+	stored = map[string][]byte{}
+	storeCalls = &atomic.Int32{}
+	lookupCalls = &atomic.Int32{}
+	clearCalls = &atomic.Int32{}
+
+	linuxSecretToolRunner = func(_ context.Context, _ string, stdin []byte, args ...string) ([]byte, []byte, int, error) {
+		if len(args) == 0 {
+			return nil, nil, 1, errors.New("missing args")
+		}
+		account := extractSecretToolAccount(args)
+		mu.Lock()
+		defer mu.Unlock()
+		switch args[0] {
+		case "lookup":
+			lookupCalls.Add(1)
+			val, ok := stored[account]
+			if !ok || len(val) == 0 {
+				return nil, nil, 1, errors.New("not found")
+			}
+			return bytes.Clone(val), nil, 0, nil
+		case "store":
+			storeCalls.Add(1)
+			stored[account] = bytes.Clone(bytes.TrimSpace(stdin))
+			return nil, nil, 0, nil
+		case "clear":
+			clearCalls.Add(1)
+			delete(stored, account)
+			return nil, nil, 0, nil
+		default:
+			return nil, nil, 1, errors.New("unexpected subcommand")
+		}
+	}
+	return stored, storeCalls, lookupCalls, clearCalls
+}
+
+func assertKeystoreBackendFile(t *testing.T, dataDir, want string) {
+	t.Helper()
+	path := filepath.Join(dataDir, linuxKeystoreBackendFile)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("expected %s to exist: %v", linuxKeystoreBackendFile, err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("%s mode = %o, want 0600", linuxKeystoreBackendFile, info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(raw)); got != want {
+		t.Fatalf("%s content = %q, want %q", linuxKeystoreBackendFile, got, want)
+	}
+}
+
+func TestLinuxKeyStoreDesktopToHeadlessFailClosed(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+	setupMockSecretTool(t)
+	t.Setenv(linuxKeystoreEnv, "")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+
+	dirs := paths{data: t.TempDir()}
+	want := sampleMembership("tok-desktop-pinned")
+	if err := dirs.save(authorizationFile, want); err != nil {
+		t.Fatalf("desktop save failed: %v", err)
+	}
+	assertKeystoreBackendFile(t, dirs.data, linuxKeystoreSecretSvc)
+	if _, err := os.Stat(filepath.Join(dirs.data, linuxMachineSaltFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("did not expect %s after desktop init, got err=%v", linuxMachineSaltFile, err)
+	}
+
+	// Switch to headless environment (no D-Bus) and clear in-process key cache.
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	resetMasterKeyCache()
+
+	var loaded membership
+	loadErr := dirs.load(authorizationFile, &loaded)
+	if !errors.Is(loadErr, invalidStorage) {
+		t.Fatalf("headless load on desktop-bound dir expected invalidStorage, got %v", loadErr)
+	}
+	for _, wantSubstr := range []string{"Secret Service", "agy-usage stop --consent", linuxKeystoreEnv + "=" + linuxKeystoreMachine} {
+		if !strings.Contains(loadErr.Error(), wantSubstr) {
+			t.Fatalf("headless load error %q missing %q", loadErr.Error(), wantSubstr)
+		}
+	}
+
+	saveErr := dirs.save(stateFile, stateData{LastState: "sent"})
+	if !errors.Is(saveErr, invalidStorage) {
+		t.Fatalf("headless save on desktop-bound dir expected invalidStorage, got %v", saveErr)
+	}
+	for _, wantSubstr := range []string{"Secret Service", "agy-usage stop --consent", linuxKeystoreEnv + "=" + linuxKeystoreMachine} {
+		if !strings.Contains(saveErr.Error(), wantSubstr) {
+			t.Fatalf("headless save error %q missing %q", saveErr.Error(), wantSubstr)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dirs.data, linuxMachineSaltFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("must not create %s when desktop-bound dir fails closed, err=%v", linuxMachineSaltFile, err)
+	}
+	if _, err := os.Stat(filepath.Join(dirs.data, stateFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("must not write %s when desktop-bound dir fails closed, err=%v", stateFile, err)
+	}
+
+	// Restoring D-Bus recovers cleanly without corruption.
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+	resetMasterKeyCache()
+	var recovered membership
+	if err := dirs.load(authorizationFile, &recovered); err != nil || recovered != want {
+		t.Fatalf("load after restoring D-Bus failed: %+v, err=%v", recovered, err)
+	}
+	if err := dirs.save(stateFile, stateData{LastState: "sent"}); err != nil {
+		t.Fatalf("save after restoring D-Bus failed: %v", err)
+	}
+}
+
+func TestLinuxKeyStoreLegacyDesktopDirUpgradeFailClosedAndBackfill(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+	setupMockSecretTool(t)
+	t.Setenv(linuxKeystoreEnv, "")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+
+	dirs := paths{data: t.TempDir()}
+	want := sampleMembership("tok-pre-upgrade-desktop")
+	if err := dirs.save(authorizationFile, want); err != nil {
+		t.Fatalf("initial desktop save failed: %v", err)
+	}
+	// Remove .keystore-backend to simulate a pre-upgrade desktop directory
+	// (AEAD-encrypted membership.dat, no .keystore-backend, no .master.salt).
+	if err := os.Remove(filepath.Join(dirs.data, linuxKeystoreBackendFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	// In headless mode, both save(stateFile) and load(authorizationFile) must fail closed.
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	resetMasterKeyCache()
+
+	if err := dirs.save(stateFile, stateData{LastState: "waiting"}); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), "Secret Service") {
+		t.Fatalf("pre-upgrade desktop dir headless save expected Secret Service invalidStorage, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dirs.data, linuxMachineSaltFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pre-upgrade desktop dir must not create %s on headless save, err=%v", linuxMachineSaltFile, err)
+	}
+	var loaded membership
+	if err := dirs.load(authorizationFile, &loaded); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), "Secret Service") {
+		t.Fatalf("pre-upgrade desktop dir headless load expected Secret Service invalidStorage, got %v", err)
+	}
+
+	// Restoring D-Bus decrypts the existing file and auto-backfills .keystore-backend.
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+	resetMasterKeyCache()
+	if err := dirs.load(authorizationFile, &loaded); err != nil || loaded != want {
+		t.Fatalf("pre-upgrade desktop dir load after restoring D-Bus failed: %+v, err=%v", loaded, err)
+	}
+	assertKeystoreBackendFile(t, dirs.data, linuxKeystoreSecretSvc)
+}
+
+func TestLinuxKeyStoreHeadlessAutoPinsMachineAcrossDesktopReturnAndBackfill(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+	_, storeCalls, lookupCalls, _ := setupMockSecretTool(t)
+	t.Setenv(linuxKeystoreEnv, "")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+
+	dirs := paths{data: t.TempDir()}
+	want := sampleMembership("tok-headless-fresh")
+	if err := dirs.save(authorizationFile, want); err != nil {
+		t.Fatalf("fresh headless save failed: %v", err)
+	}
+	assertKeystoreBackendFile(t, dirs.data, linuxKeystoreMachine)
+	if _, err := os.Stat(filepath.Join(dirs.data, linuxMachineSaltFile)); err != nil {
+		t.Fatalf("expected %s after fresh headless init: %v", linuxMachineSaltFile, err)
+	}
+
+	// Switching to a desktop session must keep using machine backend without
+	// invoking secret-tool lookup or store.
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+	resetMasterKeyCache()
+	var got membership
+	if err := dirs.load(authorizationFile, &got); err != nil || got != want {
+		t.Fatalf("load in desktop session after headless init failed: %+v, err=%v", got, err)
+	}
+	if err := dirs.save(stateFile, stateData{LastState: "sent"}); err != nil {
+		t.Fatalf("save in desktop session after headless init failed: %v", err)
+	}
+	if storeCalls.Load() != 0 || lookupCalls.Load() != 0 {
+		t.Fatalf("expected zero secret-tool calls for machine-bound dir, got store=%d lookup=%d", storeCalls.Load(), lookupCalls.Load())
+	}
+
+	// Simulate pre-upgrade headless dir (has .master.salt, missing .keystore-backend):
+	// load must backfill .keystore-backend = machine.
+	if err := os.Remove(filepath.Join(dirs.data, linuxKeystoreBackendFile)); err != nil {
+		t.Fatal(err)
+	}
+	resetMasterKeyCache()
+	var backfilled membership
+	if err := dirs.load(authorizationFile, &backfilled); err != nil || backfilled != want {
+		t.Fatalf("pre-upgrade headless load failed: %+v, err=%v", backfilled, err)
+	}
+	assertKeystoreBackendFile(t, dirs.data, linuxKeystoreMachine)
+}
+
+func TestLinuxKeyStoreStopClearsBackendMetadataAndAllowsReinit(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+	stored, _, _, clearCalls := setupMockSecretTool(t)
+	t.Setenv(linuxKeystoreEnv, "")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+
+	dirs := paths{data: t.TempDir()}
+	if err := dirs.save(authorizationFile, sampleMembership("tok-desktop-before-stop")); err != nil {
+		t.Fatal(err)
+	}
+	assertKeystoreBackendFile(t, dirs.data, linuxKeystoreSecretSvc)
+
+	dirs.stop("off")
+	if clearCalls.Load() == 0 || len(stored) != 0 {
+		t.Fatalf("expected stop() to clear Secret Service key")
+	}
+	if _, err := os.Stat(filepath.Join(dirs.data, linuxKeystoreBackendFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s removed on stop(), got err=%v", linuxKeystoreBackendFile, err)
+	}
+
+	// Re-initialize cleanly in headless mode after stop().
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	resetMasterKeyCache()
+	if err := dirs.save(authorizationFile, sampleMembership("tok-headless-after-stop")); err != nil {
+		t.Fatalf("headless re-init after stop() failed: %v", err)
+	}
+	assertKeystoreBackendFile(t, dirs.data, linuxKeystoreMachine)
+
+	dirs.stop("off")
+	if _, err := os.Stat(filepath.Join(dirs.data, linuxKeystoreBackendFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s removed on second stop(), got err=%v", linuxKeystoreBackendFile, err)
+	}
+	if _, err := os.Stat(filepath.Join(dirs.data, linuxMachineSaltFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s removed on second stop(), got err=%v", linuxMachineSaltFile, err)
+	}
+}
+
+func TestLinuxKeyStoreExplicitModeConflictRejected(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+	_, storeCalls, _, _ := setupMockSecretTool(t)
+
+	// 1. Secret-service-bound dir rejects explicit machine mode.
+	t.Setenv(linuxKeystoreEnv, linuxKeystoreSecretSvc)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+	ssDir := paths{data: t.TempDir()}
+	if err := ssDir.save(authorizationFile, sampleMembership("tok-ss-conflict")); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(linuxKeystoreEnv, linuxKeystoreMachine)
+	resetMasterKeyCache()
+	var m membership
+	if err := ssDir.load(authorizationFile, &m); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("expected conflict invalidStorage on load, got %v", err)
+	}
+	if err := ssDir.save(stateFile, stateData{LastState: "sent"}); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), "agy-usage stop --consent") {
+		t.Fatalf("expected conflict invalidStorage with stop guidance on save, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ssDir.data, linuxMachineSaltFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("must not create %s on explicit mode conflict, err=%v", linuxMachineSaltFile, err)
+	}
+	assertKeystoreBackendFile(t, ssDir.data, linuxKeystoreSecretSvc)
+
+	// Also verify pre-upgrade desktop dir (missing .keystore-backend) rejects explicit machine mode.
+	if err := os.Remove(filepath.Join(ssDir.data, linuxKeystoreBackendFile)); err != nil {
+		t.Fatal(err)
+	}
+	resetMasterKeyCache()
+	if err := ssDir.save(stateFile, stateData{LastState: "sent"}); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("expected pre-upgrade desktop dir to reject explicit machine mode, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ssDir.data, linuxMachineSaltFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("must not create %s on pre-upgrade mode conflict, err=%v", linuxMachineSaltFile, err)
+	}
+
+	// 2. Machine-bound dir rejects explicit secret-service mode.
+	t.Setenv(linuxKeystoreEnv, linuxKeystoreMachine)
+	mDir := paths{data: t.TempDir()}
+	if err := mDir.save(authorizationFile, sampleMembership("tok-machine-conflict")); err != nil {
+		t.Fatal(err)
+	}
+	storesBefore := storeCalls.Load()
+
+	t.Setenv(linuxKeystoreEnv, linuxKeystoreSecretSvc)
+	resetMasterKeyCache()
+	if err := mDir.load(authorizationFile, &m); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("expected conflict invalidStorage on machine dir with secret-service mode, got %v", err)
+	}
+	if err := mDir.save(stateFile, stateData{LastState: "sent"}); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("expected conflict invalidStorage on machine dir save with secret-service mode, got %v", err)
+	}
+	if storeCalls.Load() != storesBefore {
+		t.Fatalf("must not call secret-tool store on explicit mode conflict")
+	}
+
+	// Pre-upgrade machine dir (missing .keystore-backend, has .master.salt) also rejects explicit secret-service mode.
+	if err := os.Remove(filepath.Join(mDir.data, linuxKeystoreBackendFile)); err != nil {
+		t.Fatal(err)
+	}
+	resetMasterKeyCache()
+	if err := mDir.save(stateFile, stateData{LastState: "sent"}); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("expected pre-upgrade machine dir to reject explicit secret-service mode, got %v", err)
+	}
+	if storeCalls.Load() != storesBefore {
+		t.Fatalf("must not call secret-tool store on pre-upgrade machine dir conflict")
+	}
+}
+
+func TestLinuxKeyStoreBackendMetadataHardening(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+	setupMockSecretTool(t)
+	t.Setenv(linuxKeystoreEnv, "")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+
+	// 1. Symlink .keystore-backend must be rejected fail-closed.
+	symDir := paths{data: t.TempDir()}
+	decoy := filepath.Join(t.TempDir(), "decoy-backend")
+	if err := os.WriteFile(decoy, []byte(linuxKeystoreMachine+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(decoy, filepath.Join(symDir.data, linuxKeystoreBackendFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := symDir.save(authorizationFile, sampleMembership("tok-sym-backend")); !errors.Is(err, invalidStorage) {
+		t.Fatalf("expected invalidStorage for symlink %s, got %v", linuxKeystoreBackendFile, err)
+	}
+
+	// 2. Corrupted .keystore-backend content must be rejected fail-closed.
+	badDir := paths{data: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(badDir.data, linuxKeystoreBackendFile), []byte("plaintext\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := badDir.save(authorizationFile, sampleMembership("tok-bad-backend")); !errors.Is(err, invalidStorage) {
+		t.Fatalf("expected invalidStorage for corrupted %s, got %v", linuxKeystoreBackendFile, err)
+	}
+}
+
+func TestLinuxKeyStoreConcurrentAutoInitAndBackfill(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+	_, storeCalls, _, _ := setupMockSecretTool(t)
+	t.Setenv(linuxKeystoreEnv, "")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+
+	dirs := paths{data: t.TempDir()}
+	wantMember := sampleMembership("tok-concurrent-auto")
+	if err := dirs.save(authorizationFile, wantMember); err != nil {
+		t.Fatal(err)
+	}
+	if storeCalls.Load() != 1 {
+		t.Fatalf("expected 1 store call, got %d", storeCalls.Load())
+	}
+
+	// Concurrent auto-init on a fresh directory creates exactly 1 key and 1 backend file.
+	freshDirs := paths{data: t.TempDir()}
+	const workers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	storesBefore := storeCalls.Load()
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := freshDirs.save(stateFile, stateData{LastState: "sent"}); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent auto init error: %v", err)
+	}
+	if got := storeCalls.Load() - storesBefore; got != 1 {
+		t.Fatalf("expected exactly 1 secret-tool store call during concurrent auto init, got %d", got)
+	}
+	assertKeystoreBackendFile(t, freshDirs.data, linuxKeystoreSecretSvc)
+
+	// Concurrent backfill on a pre-upgrade desktop directory (no .keystore-backend).
+	if err := os.Remove(filepath.Join(dirs.data, linuxKeystoreBackendFile)); err != nil {
+		t.Fatal(err)
+	}
+	resetMasterKeyCache()
+	startBackfill := make(chan struct{})
+	backfillErrs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startBackfill
+			var m membership
+			if err := dirs.load(authorizationFile, &m); err != nil {
+				backfillErrs <- err
+				return
+			}
+			if m != wantMember {
+				backfillErrs <- errors.New("membership mismatch during concurrent backfill")
+			}
+		}()
+	}
+	close(startBackfill)
+	wg.Wait()
+	close(backfillErrs)
+	for err := range backfillErrs {
+		t.Fatalf("concurrent backfill error: %v", err)
+	}
+	assertKeystoreBackendFile(t, dirs.data, linuxKeystoreSecretSvc)
+}
+
+func TestLinuxMigrateLegacyStoragePreUpgradeNoDeadlock(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+
+	runWithTimeout := func(t *testing.T, fn func() error) error {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			done <- fn()
+		}()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("migrateLegacyStorage deadlocked re-entering storageKeyCreateMu")
+			return nil
+		}
+	}
+
+	t.Run("pre-upgrade machine salt without backend backfills and fails closed without deadlock", func(t *testing.T) {
+		t.Setenv(linuxKeystoreEnv, "")
+		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+		resetMasterKeyCache()
+
+		dirs := paths{data: filepath.Join(t.TempDir(), "pre-upgrade-machine")}
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate pre-upgrade Linux directory: .master.salt exists, .keystore-backend does not.
+		saltHex := strings.Repeat("a", linuxMachineSaltLen*2)
+		if err := os.WriteFile(filepath.Join(dirs.data, linuxMachineSaltFile), []byte(saltHex), 0600); err != nil {
+			t.Fatal(err)
+		}
+		st := stateData{LastState: "sent", Sent: 12345, Interval: 300, Version: "0.4.17"}
+		plainState, err := json.Marshal(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statePath := filepath.Join(dirs.data, stateFile)
+		if err := os.WriteFile(statePath, plainState, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		err = runWithTimeout(t, func() error {
+			return dirs.migrateLegacyStorage(stateFile, st)
+		})
+		if !errors.Is(err, invalidStorage) {
+			t.Fatalf("migrateLegacyStorage with existing .master.salt = %v, want invalidStorage", err)
+		}
+		assertKeystoreBackendFile(t, dirs.data, linuxKeystoreMachine)
+		if raw, readErr := os.ReadFile(statePath); readErr != nil || !bytes.Equal(raw, plainState) {
+			t.Fatalf("state.dat was modified after rejected migration: err=%v", readErr)
+		}
+	})
+
+	t.Run("pre-upgrade secret-service key without backend backfills and fails closed without deadlock", func(t *testing.T) {
+		setupMockSecretTool(t)
+		t.Setenv(linuxKeystoreEnv, "")
+		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+		resetMasterKeyCache()
+
+		dirs := paths{data: filepath.Join(t.TempDir(), "pre-upgrade-ss")}
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		// Seed Secret Service key via save, then strip .keystore-backend and encrypted files
+		// to simulate a pre-upgrade Secret Service directory encountering a plaintext file.
+		if err := dirs.save(authorizationFile, sampleMembership("tok-pre-upgrade-ss")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(dirs.data, linuxKeystoreBackendFile)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(dirs.data, authorizationFile)); err != nil {
+			t.Fatal(err)
+		}
+		resetMasterKeyCache()
+
+		st := stateData{LastState: "sent", Sent: 23456, Interval: 300, Version: "0.4.17"}
+		plainState, err := json.Marshal(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statePath := filepath.Join(dirs.data, stateFile)
+		if err := os.WriteFile(statePath, plainState, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		err = runWithTimeout(t, func() error {
+			return dirs.migrateLegacyStorage(stateFile, st)
+		})
+		if !errors.Is(err, invalidStorage) {
+			t.Fatalf("migrateLegacyStorage with existing Secret Service key = %v, want invalidStorage", err)
+		}
+		assertKeystoreBackendFile(t, dirs.data, linuxKeystoreSecretSvc)
+		if raw, readErr := os.ReadFile(statePath); readErr != nil || !bytes.Equal(raw, plainState) {
+			t.Fatalf("state.dat was modified after rejected migration: err=%v", readErr)
+		}
+	})
+
+	t.Run("pure legacy plaintext directory migrates, writes backend metadata, and seals without deadlock", func(t *testing.T) {
+		t.Setenv(linuxKeystoreEnv, "")
+		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+		resetMasterKeyCache()
+
+		dirs := paths{data: filepath.Join(t.TempDir(), "pure-legacy-linux")}
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		member := sampleMembership("tok-pure-legacy-linux")
+		st := stateData{LastState: "sent", Sent: 34567, Interval: 300, Version: "0.4.17"}
+		plainMember, _ := json.Marshal(member)
+		plainState, _ := json.Marshal(st)
+		if err := os.WriteFile(filepath.Join(dirs.data, authorizationFile), plainMember, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dirs.data, stateFile), plainState, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		err := runWithTimeout(t, func() error {
+			return dirs.migrateLegacyStorage(authorizationFile, member)
+		})
+		if err != nil {
+			t.Fatalf("migrateLegacyStorage on pure legacy directory failed: %v", err)
+		}
+		assertKeystoreBackendFile(t, dirs.data, linuxKeystoreMachine)
+		if !dirs.hasValidStorageSeal() {
+			t.Fatal("expected valid storage-sealed.dat after pure legacy migration")
+		}
+		for _, name := range []string{authorizationFile, stateFile} {
+			raw, readErr := os.ReadFile(filepath.Join(dirs.data, name))
+			if readErr != nil {
+				t.Fatalf("read %s: %v", name, readErr)
+			}
+			if !hasEnvelopeMagic(raw) {
+				t.Fatalf("expected %s to be encrypted after migration", name)
+			}
+		}
+	})
 }

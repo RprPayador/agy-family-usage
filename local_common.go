@@ -31,6 +31,8 @@ const (
 	quotaLockFile           = "quota.lock"
 	personalViewLockFile    = "personal-view.lock"
 	watchLockFile           = "watch.lock"
+	storageKeyLockFile      = ".storage-key.lock"
+	storageSealFile         = "storage-sealed.dat"
 )
 
 var (
@@ -40,6 +42,7 @@ var (
 	renameFile = os.Rename
 	lstatFile  = os.Lstat
 	openFile   = os.Open
+	removeFile = os.Remove
 	sleepRetry = time.Sleep
 	ioNow      = time.Now
 )
@@ -49,6 +52,14 @@ func retryIOConflict(fn func() error) error {
 	for i := 0; err != nil && isTransientIOConflict(err) && i < ioRetryTries; i++ {
 		sleepRetry(ioRetryPause)
 		err = fn()
+	}
+	return err
+}
+
+func removeFileWithRetry(path string) error {
+	err := retryIOConflict(func() error { return removeFile(path) })
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
 	return err
 }
@@ -102,6 +113,82 @@ var (
 )
 
 const maxProtectedFileBytes = 32 << 20
+
+const storageSealVersion = 1
+
+type storageSealMarker struct {
+	Version int   `json:"v"`
+	Sealed  bool  `json:"sealed"`
+	At      int64 `json:"at,omitempty"`
+}
+
+func newStorageSealMarker() storageSealMarker {
+	return storageSealMarker{
+		Version: storageSealVersion,
+		Sealed:  true,
+		At:      time.Now().UnixMilli(),
+	}
+}
+
+var protectedStorageFiles = []string{
+	authorizationFile,
+	stateFile,
+	anchorFile,
+	verifiedCallsFile,
+	historyFile,
+	quotaCacheFile,
+	personalFile,
+	personalViewFile,
+}
+
+func decodeLegacyProtectedFile(name string, raw []byte) (any, bool) {
+	switch name {
+	case authorizationFile:
+		var v membership
+		if !strict(raw, &v) {
+			return nil, false
+		}
+		return v, true
+	case stateFile:
+		var v stateData
+		if !strict(raw, &v) {
+			return nil, false
+		}
+		return v, true
+	case personalFile, personalViewFile:
+		var v personalCache
+		if !strict(raw, &v) {
+			return nil, false
+		}
+		return v, true
+	case anchorFile:
+		var v anchorBook
+		if !decodeLegacyJSON(raw, &v) || (v.Login == "" && len(v.Accounts) == 0) {
+			return nil, false
+		}
+		return v, true
+	case verifiedCallsFile:
+		var v verifiedCallBook
+		if !decodeLegacyJSON(raw, &v) || (v.Login == "" && len(v.Accounts) == 0) {
+			return nil, false
+		}
+		return v, true
+	case historyFile:
+		var v bookFile
+		if !decodeLegacyJSON(raw, &v) || v.Binding == "" || !validBookFile(&v) {
+			return nil, false
+		}
+		return v, true
+	case quotaCacheFile:
+		var v quotaCache
+		if !decodeLegacyJSON(raw, &v) || v.Binding == "" || v.Raw == "" {
+			return nil, false
+		}
+		return v, true
+	default:
+		return nil, false
+	}
+}
 
 func decodeLegacyJSON(data []byte, target any) bool {
 	trimmed := bytes.TrimSpace(data)

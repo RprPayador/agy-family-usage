@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -15,6 +16,8 @@ import (
 )
 
 type lockHandle = windows.Handle
+
+var storageMigrationMu sync.Mutex
 
 func isTransientIOConflict(err error) bool {
 	if err == nil || errors.Is(err, os.ErrNotExist) {
@@ -51,9 +54,6 @@ func layout() (paths, error) {
 		data = custom
 	}
 	cache := filepath.Join(home, ".cache", "magpie")
-	if custom := os.Getenv("XDG_CACHE_HOME"); localPath(custom) {
-		cache = filepath.Join(custom, "magpie")
-	}
 	config := filepath.Join(home, ".config", "magpie")
 	if custom := os.Getenv("XDG_CONFIG_HOME"); localPath(custom) {
 		config = filepath.Join(custom, "magpie")
@@ -165,12 +165,110 @@ func (dirs paths) load(name string, value any) error {
 	return nil
 }
 
-// loadMigrating loads a protected JSON ledger file via storageSealer. When
-// unsealing fails (for example, an existing Windows user upgrading from an
-// earlier release that wrote plaintext JSON), it falls back to decoding a
-// well-formed legacy JSON object and returns migrated=true so the caller can
-// validate domain invariants and atomically re-encrypt the file via dirs.save().
-// Files that are neither valid sealed ciphertext nor valid legacy JSON fail closed.
+func (dirs paths) writeStorageSeal() error {
+	return dirs.save(storageSealFile, newStorageSealMarker())
+}
+
+func (dirs paths) hasValidStorageSeal() bool {
+	raw, err := readFile(filepath.Join(dirs.data, storageSealFile), maxProtectedFileBytes)
+	if err != nil {
+		return false
+	}
+	plain, err := storageSealer(raw, false)
+	if err != nil {
+		return false
+	}
+	var marker storageSealMarker
+	return strict(plain, &marker) && marker.Version == storageSealVersion && marker.Sealed
+}
+
+// isStorageEncrypted reports whether dataDir has already entered encrypted mode.
+// Once true, plaintext fallback and legacy migration are permanently disabled.
+func (dirs paths) isStorageEncrypted() bool {
+	if dirs.hasValidStorageSeal() {
+		return true
+	}
+	for _, name := range protectedStorageFiles {
+		raw, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
+		if err != nil {
+			continue
+		}
+		if _, unsealErr := storageSealer(raw, false); unsealErr == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// migrateLegacyStorage upgrades a validated legacy plaintext directory in one
+// shot under an exclusive leaf lock, encrypting primaryName and any remaining
+// valid legacy plaintext files before writing the one-way storage seal marker.
+func (dirs paths) migrateLegacyStorage(primaryName string, primaryValue any) error {
+	storageMigrationMu.Lock()
+	defer storageMigrationMu.Unlock()
+
+	unlock, err := dirs.lockExclusive(context.Background(), storageKeyLockFile, stateLockTimeout)
+	if err != nil {
+		return invalidStorage
+	}
+	defer unlock()
+
+	current, readErr := readFile(filepath.Join(dirs.data, primaryName), maxProtectedFileBytes)
+	if errors.Is(readErr, os.ErrNotExist) {
+		return nil
+	}
+	if readErr != nil {
+		return invalidStorage
+	}
+	if _, unsealErr := storageSealer(current, false); unsealErr == nil {
+		// Another process already migrated this file while we waited for the lock.
+		return nil
+	}
+	if dirs.isStorageEncrypted() {
+		return invalidStorage
+	}
+	if err := dirs.save(primaryName, primaryValue); err != nil {
+		return err
+	}
+	for _, name := range protectedStorageFiles {
+		if name == primaryName {
+			continue
+		}
+		raw, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
+		if err != nil {
+			continue
+		}
+		if _, unsealErr := storageSealer(raw, false); unsealErr == nil {
+			continue
+		}
+		if decoded, ok := decodeLegacyProtectedFile(name, raw); ok {
+			_ = dirs.save(name, decoded)
+		}
+	}
+	return dirs.writeStorageSeal()
+}
+
+// waitForPendingMigration blocks until any in-flight one-shot legacy migration
+// completes, then re-reads name so concurrent readers do not fail mid-migration.
+func (dirs paths) waitForPendingMigration(name string) ([]byte, error) {
+	storageMigrationMu.Lock()
+	unlock, err := dirs.lockExclusive(context.Background(), storageKeyLockFile, stateLockTimeout)
+	if err != nil {
+		storageMigrationMu.Unlock()
+		return nil, invalidStorage
+	}
+	unlock()
+	storageMigrationMu.Unlock()
+	return readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
+}
+
+// loadMigrating loads a protected JSON ledger file via storageSealer. Only when
+// the directory has not yet entered encrypted mode (for example, an existing
+// Windows user upgrading from an earlier release that wrote plaintext JSON), it
+// falls back to decoding a well-formed legacy JSON object and returns
+// migrated=true so the caller can validate domain invariants and atomically
+// re-encrypt and seal the directory. Once encrypted, plaintext files and
+// corrupted files fail closed.
 func (dirs paths) loadMigrating(name string, value any) (migrated bool, err error) {
 	sealed, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
 	if errors.Is(err, os.ErrNotExist) {
@@ -185,6 +283,17 @@ func (dirs paths) loadMigrating(name string, value any) (migrated bool, err erro
 		}
 		return false, nil
 	}
+	if dirs.isStorageEncrypted() {
+		if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil {
+			if plain, unsealErr := storageSealer(refreshed, false); unsealErr == nil {
+				if !dirs.decodeProtected(name, plain, value) {
+					return false, invalidStorage
+				}
+				return false, nil
+			}
+		}
+		return false, invalidStorage
+	}
 	if !decodeLegacyJSON(sealed, value) {
 		return false, invalidStorage
 	}
@@ -194,6 +303,8 @@ func (dirs paths) loadMigrating(name string, value any) (migrated bool, err erro
 func (dirs paths) unseal(_ string, raw []byte) ([]byte, error) {
 	return storageSealer(raw, false)
 }
+
+var createLockFile = windows.CreateFile
 
 func (dirs paths) openLockHandle(file string) (windows.Handle, error) {
 	if ensureDataDir(dirs.data) != nil {
@@ -205,15 +316,21 @@ func (dirs paths) openLockHandle(file string) (windows.Handle, error) {
 		return 0, invalidStorage
 	}
 	open := func() (windows.Handle, error) {
-		return windows.CreateFile(
-			name,
-			windows.GENERIC_READ|windows.GENERIC_WRITE,
-			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
-			nil,
-			windows.OPEN_ALWAYS,
-			windows.FILE_ATTRIBUTE_NORMAL,
-			0,
-		)
+		var handle windows.Handle
+		err := retryIOConflict(func() error {
+			var openErr error
+			handle, openErr = createLockFile(
+				name,
+				windows.GENERIC_READ|windows.GENERIC_WRITE,
+				windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+				nil,
+				windows.OPEN_ALWAYS,
+				windows.FILE_ATTRIBUTE_NORMAL,
+				0,
+			)
+			return openErr
+		})
+		return handle, err
 	}
 	handle, err := open()
 	if errors.Is(err, windows.ERROR_PATH_NOT_FOUND) || errors.Is(err, os.ErrNotExist) {

@@ -24,6 +24,7 @@ import { createInterface } from 'node:readline/promises';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import { createInflateRaw } from 'node:zlib';
 
 const INSTALLER_VERSION = '0.4.21';
 const DEFAULT_VERSION = '0.4.21';
@@ -35,7 +36,10 @@ const GITHUB_RELEASE_BASE =
 const OFFICIAL_PUBLIC_KEY =
   '3878f705a8b1f3c95e4b1436de7f3092c5d61b46d2a039bf8011835ef786da2e';
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
-const MANIFEST_SCHEMA = 'agy-family-usage/manifest/v1';
+const MANIFEST_SCHEMA_V1 = 'agy-family-usage/manifest/v1';
+const MANIFEST_SCHEMA_V2 = 'agy-family-usage/manifest/v2';
+const MANIFEST_SCHEMA = MANIFEST_SCHEMA_V2;
+const MANIFEST_V2_MIN_VERSION = '0.4.23';
 const MANIFEST_CLIENT = 'agy';
 const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB (aligned with internal/update/release.go Limit)
 const MAX_METADATA_BYTES = 1 * 1024 * 1024; // 1 MiB
@@ -690,6 +694,32 @@ function validateZipEntryPath(entryName) {
   return normalized;
 }
 
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32Update(crc, chunk) {
+  let c = (crc ^ 0xffffffff) >>> 0;
+  for (let i = 0; i < chunk.length; i += 1) {
+    c = CRC32_TABLE[(c ^ chunk[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function* sliceBufferChunks(buf, chunkSize = 65536) {
+  for (let off = 0; off < buf.length; off += chunkSize) {
+    yield buf.subarray(off, Math.min(off + chunkSize, buf.length));
+  }
+}
+
 function inspectZipBuffer(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 22) {
     throw new Error('无效的 ZIP 归档文件');
@@ -728,15 +758,22 @@ function inspectZipBuffer(buf) {
 
   let offset = cdOffset;
   let totalBytes = 0;
+  const entries = [];
   for (let idx = 0; idx < totalEntries; idx += 1) {
     if (offset + 46 > cdOffset + cdSize || buf.readUInt32LE(offset) !== 0x02014b50) {
       throw new Error('ZIP 中央目录记录损坏，已拒绝解压');
     }
+    const flags = buf.readUInt16LE(offset + 8);
+    const compressionMethod = buf.readUInt16LE(offset + 10);
+    const crc32 = buf.readUInt32LE(offset + 16);
+    const compressedSize = buf.readUInt32LE(offset + 20);
     const uncompressedSize = buf.readUInt32LE(offset + 24);
     const nameLen = buf.readUInt16LE(offset + 28);
     const extraLen = buf.readUInt16LE(offset + 30);
     const commentLen = buf.readUInt16LE(offset + 32);
+    const diskNumberStart = buf.readUInt16LE(offset + 34);
     const externalAttrs = buf.readUInt32LE(offset + 38);
+    const localHeaderOffset = buf.readUInt32LE(offset + 42);
 
     const recordEnd = offset + 46 + nameLen + extraLen + commentLen;
     if (recordEnd > cdOffset + cdSize) {
@@ -744,9 +781,28 @@ function inspectZipBuffer(buf) {
     }
 
     const name = buf.subarray(offset + 46, offset + 46 + nameLen).toString('utf8');
-    validateZipEntryPath(name);
+    const normalizedName = validateZipEntryPath(name);
 
-    const unixType = (externalAttrs >>> 16) & 0o170000;
+    if (
+      compressedSize === 0xffffffff ||
+      uncompressedSize === 0xffffffff ||
+      localHeaderOffset === 0xffffffff ||
+      diskNumberStart === 0xffff
+    ) {
+      throw new Error(`不支持 ZIP64 条目，已拒绝解压: ${name}`);
+    }
+    if ((flags & 0x0001) !== 0 || (flags & 0x0040) !== 0) {
+      throw new Error(`不支持加密 ZIP 条目，已拒绝解压: ${name}`);
+    }
+    if (compressionMethod !== 0 && compressionMethod !== 8) {
+      throw new Error(`不支持的 ZIP 压缩方式 (${compressionMethod})，已拒绝解压: ${name}`);
+    }
+    if (compressionMethod === 0 && compressedSize !== uncompressedSize) {
+      throw new Error(`ZIP Store 条目压缩与未压缩体积不一致，已拒绝解压: ${name}`);
+    }
+
+    const unixMode = (externalAttrs >>> 16) & 0xffff;
+    const unixType = unixMode & 0o170000;
     if (unixType === 0o120000) {
       throw new Error(`压缩包包含符号链接条目，已拒绝解压: ${name}`);
     }
@@ -774,10 +830,25 @@ function inspectZipBuffer(buf) {
       );
     }
 
+    const isDirectory = normalizedName.endsWith('/') || unixType === 0o040000;
+    entries.push({
+      name,
+      normalizedName,
+      isDirectory,
+      flags,
+      compressionMethod,
+      crc32,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+      externalAttrs,
+      unixMode,
+    });
+
     offset = recordEnd;
   }
 
-  return { entryCount: totalEntries, totalBytes };
+  return { entryCount: totalEntries, totalBytes, entries };
 }
 
 async function verifyExtractedTree(rootDir) {
@@ -1055,20 +1126,124 @@ try {
     }
   } else {
     const zipBuf = await readFile(zipPath);
-    inspectZipBuffer(zipBuf);
+    const { entries } = inspectZipBuffer(zipBuf);
 
-    let res = spawnSync('unzip', ['-q', '-o', zipPath, '-d', stagingRoot], {
-      encoding: 'utf8',
-    });
-    if (res.error || res.status !== 0) {
-      res = spawnSync('ditto', ['-x', '-k', zipPath, stagingRoot], {
-        encoding: 'utf8',
+    const stageFull = path.resolve(stagingRoot);
+    const stagePrefix = stageFull.endsWith(path.sep) ? stageFull : `${stageFull}${path.sep}`;
+    let totalExtractedBytes = 0;
+
+    for (const entry of entries) {
+      const lhOffset = entry.localHeaderOffset;
+      if (lhOffset + 30 > zipBuf.length || zipBuf.readUInt32LE(lhOffset) !== 0x04034b50) {
+        throw new Error(`ZIP 本地文件头损坏或越界，已拒绝解压: ${entry.name}`);
+      }
+
+      const lfhFlags = zipBuf.readUInt16LE(lhOffset + 6);
+      const lfhMethod = zipBuf.readUInt16LE(lhOffset + 8);
+      const lfhCrc32 = zipBuf.readUInt32LE(lhOffset + 14);
+      const lfhCompSize = zipBuf.readUInt32LE(lhOffset + 18);
+      const lfhUncompSize = zipBuf.readUInt32LE(lhOffset + 22);
+      const lfhNameLen = zipBuf.readUInt16LE(lhOffset + 26);
+      const lfhExtraLen = zipBuf.readUInt16LE(lhOffset + 28);
+
+      if ((lfhFlags & 0x0001) !== 0 || (lfhFlags & 0x0040) !== 0) {
+        throw new Error(`不支持加密 ZIP 条目，已拒绝解压: ${entry.name}`);
+      }
+      if (lfhMethod !== entry.compressionMethod) {
+        throw new Error(`ZIP 本地文件头压缩方式与中央目录不一致，已拒绝解压: ${entry.name}`);
+      }
+      const dataStart = lhOffset + 30 + lfhNameLen + lfhExtraLen;
+      if (dataStart > zipBuf.length) {
+        throw new Error(`ZIP 本地文件头长度越界，已拒绝解压: ${entry.name}`);
+      }
+      const lfhName = zipBuf.subarray(lhOffset + 30, lhOffset + 30 + lfhNameLen).toString('utf8');
+      if (lfhName !== entry.name) {
+        throw new Error(`ZIP 本地文件头名称与中央目录不一致，已拒绝解压: ${entry.name}`);
+      }
+      if ((lfhFlags & 0x0008) === 0) {
+        if (
+          lfhCrc32 !== entry.crc32 ||
+          lfhCompSize !== entry.compressedSize ||
+          lfhUncompSize !== entry.uncompressedSize
+        ) {
+          throw new Error(`ZIP 本地文件头校验字段与中央目录不一致，已拒绝解压: ${entry.name}`);
+        }
+      }
+
+      const dataEnd = dataStart + entry.compressedSize;
+      if (dataEnd > zipBuf.length) {
+        throw new Error(`ZIP 条目压缩数据越界，已拒绝解压: ${entry.name}`);
+      }
+
+      const destPath = path.resolve(stageFull, entry.normalizedName);
+      if (destPath !== stageFull && !destPath.startsWith(stagePrefix)) {
+        throw new Error(`压缩包条目越界，已拒绝解压: ${entry.name}`);
+      }
+
+      if (entry.isDirectory) {
+        await mkdir(destPath, { recursive: true });
+        continue;
+      }
+
+      if (destPath === stageFull) {
+        throw new Error(`压缩包包含非法根目录文件条目，已拒绝解压: ${entry.name}`);
+      }
+
+      await mkdir(path.dirname(destPath), { recursive: true });
+
+      const compressedSlice = zipBuf.subarray(dataStart, dataEnd);
+      let entryBytes = 0;
+      let actualCrc = 0;
+
+      const source = Readable.from(sliceBufferChunks(compressedSlice, 65536));
+      const limiter = new Transform({
+        transform(chunk, _encoding, callback) {
+          entryBytes += chunk.length;
+          totalExtractedBytes += chunk.length;
+          if (entryBytes > MAX_ZIP_ENTRY_BYTES) {
+            callback(
+              new Error(
+                `[安全护栏] 压缩包条目 ${entry.name} 实际解压大小超过单文件上限 (${MAX_ZIP_ENTRY_BYTES} 字节)，已中止解压`
+              )
+            );
+            return;
+          }
+          if (totalExtractedBytes > MAX_ZIP_TOTAL_BYTES) {
+            callback(
+              new Error(
+                `[安全护栏] 压缩包实际总解压大小超过上限 (${MAX_ZIP_TOTAL_BYTES} 字节)，已中止解压`
+              )
+            );
+            return;
+          }
+          actualCrc = crc32Update(actualCrc, chunk);
+          callback(null, chunk);
+        },
       });
+      const writer = createWriteStream(destPath, { flags: 'wx' });
+
+      if (entry.compressionMethod === 8) {
+        const inflate = createInflateRaw({ chunkSize: 16 * 1024 });
+        await pipeline(source, inflate, limiter, writer);
+      } else {
+        await pipeline(source, limiter, writer);
+      }
+
+      if (actualCrc !== entry.crc32) {
+        throw new Error(
+          `[安全护栏] 压缩包条目 ${entry.name} CRC-32 校验失败（期望 0x${entry.crc32.toString(16)}，实际 0x${actualCrc.toString(16)}），已中止解压`
+        );
+      }
+      if (entryBytes !== entry.uncompressedSize) {
+        throw new Error(
+          `[安全护栏] 压缩包条目 ${entry.name} 实际解压大小 (${entryBytes}) 与中央目录声明 (${entry.uncompressedSize}) 不一致，已中止解压`
+        );
+      }
+
+      const safeMode = (entry.unixMode & 0o111) !== 0 ? 0o755 : 0o644;
+      await chmod(destPath, safeMode);
     }
-    if (res.status !== 0) {
-      const detail = (res.stderr || res.stdout || res.error?.message || '').trim();
-      throw new Error(`解压 zip 失败: ${detail || `exit ${res.status}`}`);
-    }
+
     await verifyExtractedTree(stagingRoot);
   }
 }
@@ -1116,16 +1291,39 @@ async function extractZipToDir(zipPath, targetDir, target) {
   }
 }
 
-function isValidVersionParts(version) {
-  if (typeof version !== 'string') return false;
+function parseVersionParts(version) {
+  if (typeof version !== 'string') return null;
   const parts = version.split('.');
-  if (parts.length !== 3) return false;
+  if (parts.length !== 3) return null;
+  const nums = [];
   for (const part of parts) {
-    if (!part || part.length > 6 || !/^\d+$/.test(part)) return false;
+    if (!part || part.length > 6 || !/^\d+$/.test(part)) return null;
     const num = Number.parseInt(part, 10);
-    if (!Number.isSafeInteger(num) || num < 0 || String(num) !== part) return false;
+    if (!Number.isSafeInteger(num) || num < 0 || String(num) !== part) return null;
+    nums.push(num);
   }
-  return true;
+  return nums;
+}
+
+function isValidVersionParts(version) {
+  return parseVersionParts(version) !== null;
+}
+
+function compareVersionParts(a, b) {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+function isManifestV1Allowed(version, minV2Version = MANIFEST_V2_MIN_VERSION) {
+  const v = parseVersionParts(version);
+  if (!v) return false;
+  const cutoff = String(minV2Version || '').trim();
+  if (!cutoff) return true;
+  const minV = parseVersionParts(cutoff);
+  if (!minV) return false;
+  return compareVersionParts(v, minV) < 0;
 }
 
 async function computeRegularFileDigest(filePath) {
@@ -1185,7 +1383,7 @@ async function verifyStagedManifest(payloadDir, expectedVersion, target, publicK
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
     throw new Error('manifest.json 格式无效');
   }
-  if (manifest.schema !== MANIFEST_SCHEMA) {
+  if (manifest.schema !== MANIFEST_SCHEMA_V2 && manifest.schema !== MANIFEST_SCHEMA_V1) {
     throw new Error(`manifest.json schema 不匹配: ${manifest.schema}`);
   }
   if (manifest.client !== MANIFEST_CLIENT) {
@@ -1193,6 +1391,11 @@ async function verifyStagedManifest(payloadDir, expectedVersion, target, publicK
   }
   if (!isValidVersionParts(manifest.version) || manifest.version !== expectedVersion) {
     throw new Error(`manifest.json 版本不匹配: 期望 ${expectedVersion}，实际 ${manifest.version}`);
+  }
+  if (manifest.schema === MANIFEST_SCHEMA_V1 && !isManifestV1Allowed(manifest.version)) {
+    throw new Error(
+      `manifest.json 版本 ${manifest.version} 已强制要求 ${MANIFEST_SCHEMA_V2}，已拒绝 ${MANIFEST_SCHEMA_V1} 清单`
+    );
   }
   if (manifest.platform !== target.id) {
     throw new Error(`manifest.json 平台不匹配: 期望 ${target.id}，实际 ${manifest.platform}`);
@@ -1216,14 +1419,12 @@ async function verifyStagedManifest(payloadDir, expectedVersion, target, publicK
 
   // Canonical byte/ASCII lexicographical sort matching Go slices.Sort.
   const names = Object.keys(manifest.files).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  if (names.length === 0) {
-    throw new Error('manifest.json files 清单为空');
+  if (names.length === 0 || names.length > 64) {
+    throw new Error('manifest.json files 清单为空或条目数超限');
   }
 
-  const resolvedBase = path.resolve(payloadDir);
+  // Verify manifestHash and Ed25519 signature BEFORE hashing any files on disk.
   const manifestHasher = createHash('sha256');
-  const actualFiles = new Map();
-
   for (const name of names) {
     if (!isSafeArchiveEntryPath(name) || name.includes('/')) {
       throw new Error(`manifest.json 包含非法文件名: ${name}`);
@@ -1234,11 +1435,39 @@ async function verifyStagedManifest(payloadDir, expectedVersion, target, publicK
       typeof expected !== 'object' ||
       !Number.isInteger(expected.size) ||
       expected.size <= 0 ||
+      expected.size > MAX_DOWNLOAD_BYTES ||
       typeof expected.sha256 !== 'string' ||
       !/^[a-fA-F0-9]{64}$/.test(expected.sha256)
     ) {
       throw new Error(`manifest.json 文件条目无效: ${name}`);
     }
+    manifestHasher.update(`${name}:${expected.size}:${expected.sha256.toLowerCase()}\n`, 'utf8');
+  }
+
+  const computedHash = manifestHasher.digest('hex').toLowerCase();
+  if (computedHash !== manifest.manifestHash.toLowerCase()) {
+    throw new Error('manifest.json manifestHash 校验失败');
+  }
+
+  const exeSha = manifest.files[target.binaryName].sha256.toLowerCase();
+  const signPayload =
+    manifest.schema === MANIFEST_SCHEMA_V2
+      ? `${MANIFEST_SCHEMA_V2}\n${manifest.client}\n${manifest.version}\n${target.id}\n${exeSha}\n${computedHash}\n`
+      : `${MANIFEST_SCHEMA_V1}\n${manifest.client}\n${manifest.version}\n${exeSha}\n${computedHash}\n`;
+  const signMessage = Buffer.from(signPayload, 'utf8');
+  const pubKey = createPublicKey({
+    key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(pubHex, 'hex')]),
+    format: 'der',
+    type: 'spki',
+  });
+  const sigBuf = Buffer.from(manifest.signature.trim(), 'hex');
+  if (!cryptoVerify(null, signMessage, pubKey, sigBuf)) {
+    throw new Error('Ed25519 签名验证失败（安装包可能已被篡改或非官方签名构建）');
+  }
+
+  const resolvedBase = path.resolve(payloadDir);
+  for (const name of names) {
+    const expected = manifest.files[name];
     const fullPath = path.resolve(payloadDir, name);
     if (!fullPath.startsWith(`${resolvedBase}${path.sep}`)) {
       throw new Error(`manifest.json 文件路径越界: ${name}`);
@@ -1255,13 +1484,6 @@ async function verifyStagedManifest(payloadDir, expectedVersion, target, publicK
     if (digest.sha256 !== expected.sha256.toLowerCase()) {
       throw new Error(`文件 SHA-256 不匹配 (${name})`);
     }
-    actualFiles.set(name, digest);
-    manifestHasher.update(`${name}:${digest.size}:${digest.sha256}\n`, 'utf8');
-  }
-
-  const computedHash = manifestHasher.digest('hex').toLowerCase();
-  if (computedHash !== manifest.manifestHash.toLowerCase()) {
-    throw new Error('manifest.json manifestHash 校验失败');
   }
 
   const expectedSet = new Set([...names, 'manifest.json']);
@@ -1290,21 +1512,6 @@ async function verifyStagedManifest(payloadDir, expectedVersion, target, publicK
     throw new Error(`解压目录文件集合与 manifest.json 不一致，缺少文件: ${missing.join(', ')}`);
   }
 
-  const exeDigest = actualFiles.get(target.binaryName);
-  const signMessage = Buffer.from(
-    `${MANIFEST_SCHEMA}\n${manifest.client}\n${manifest.version}\n${exeDigest.sha256}\n${computedHash}\n`,
-    'utf8'
-  );
-  const pubKey = createPublicKey({
-    key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(pubHex, 'hex')]),
-    format: 'der',
-    type: 'spki',
-  });
-  const sigBuf = Buffer.from(manifest.signature.trim(), 'hex');
-  if (!cryptoVerify(null, signMessage, pubKey, sigBuf)) {
-    throw new Error('Ed25519 签名验证失败（安装包可能已被篡改或非官方签名构建）');
-  }
-
   const verifiedFiles = [...expectedSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
   return {
@@ -1312,7 +1519,7 @@ async function verifyStagedManifest(payloadDir, expectedVersion, target, publicK
     platform: manifest.platform,
     manifestHash: computedHash,
     fileCount: names.length,
-    binarySha256: exeDigest.sha256,
+    binarySha256: exeSha,
     verifiedFiles,
   };
 }
@@ -1731,6 +1938,7 @@ export {
   MAX_ZIP_TOTAL_BYTES,
   deployVerifiedPayload,
   extractAndVerifyArchive,
+  extractZipSafelyToStaging,
   extractZipToDir,
   findAgyExe,
   findAgyInFilteredPath,
