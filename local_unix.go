@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -351,17 +352,76 @@ func (dirs paths) saveWithKey(name string, value any, key []byte) error {
 	return writeAtomicMode(target, sealed, 0600)
 }
 
-// migrateLegacyFile upgrades a validated legacy v0.4.17 plaintext file in place
-// under a cross-process exclusive lock, double-checking that another process
-// has not already migrated it before creating or using the master key.
-func (dirs paths) migrateLegacyFile(name string, value any) error {
+func fileHasEnvelopeMagic(path string) bool {
+	info, err := lstatFile(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() < int64(len(envelopeMagic)) {
+		return false
+	}
+	f, err := openFile(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, len(envelopeMagic))
+	n, err := io.ReadFull(f, buf)
+	if err != nil || n != len(envelopeMagic) {
+		return false
+	}
+	return hasEnvelopeMagic(buf)
+}
+
+func (dirs paths) writeStorageSeal() error {
+	return dirs.save(storageSealFile, newStorageSealMarker())
+}
+
+func (dirs paths) hasValidStorageSeal() bool {
+	raw, err := readFile(filepath.Join(dirs.data, storageSealFile), maxProtectedFileBytes)
+	if err != nil || !hasEnvelopeMagic(raw) {
+		return false
+	}
+	key, err := getMasterKey(dirs.data)
+	if err != nil {
+		return false
+	}
+	defer zeroBytes(key)
+	plain, err := openEnvelope(key, storageSealFile, raw)
+	if err != nil {
+		return false
+	}
+	defer zeroBytes(plain)
+	var marker storageSealMarker
+	return strict(plain, &marker) && marker.Version == storageSealVersion && marker.Sealed
+}
+
+// isStorageEncrypted reports whether dataDir has already entered encrypted mode.
+// Once true, plaintext fallback and legacy migration are permanently disabled.
+func (dirs paths) isStorageEncrypted() bool {
+	if dirs.hasValidStorageSeal() || fileHasEnvelopeMagic(filepath.Join(dirs.data, storageSealFile)) {
+		return true
+	}
+	if masterKeyPresent(dirs.data) {
+		return true
+	}
+	for _, name := range protectedStorageFiles {
+		if fileHasEnvelopeMagic(filepath.Join(dirs.data, name)) {
+			return true
+		}
+	}
+	return false
+}
+
+// migrateLegacyStorage upgrades a validated legacy v0.4.17 plaintext directory
+// in one shot under a cross-process exclusive leaf lock, encrypting primaryName
+// and any remaining valid legacy plaintext files before writing the one-way
+// storage seal marker.
+func (dirs paths) migrateLegacyStorage(primaryName string, primaryValue any) error {
 	unlock, err := acquireStorageKeyLock(dirs.data)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	current, readErr := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
+	current, readErr := readFile(filepath.Join(dirs.data, primaryName), maxProtectedFileBytes)
 	if errors.Is(readErr, os.ErrNotExist) {
 		return nil
 	}
@@ -372,16 +432,46 @@ func (dirs paths) migrateLegacyFile(name string, value any) error {
 		// Another process already migrated this file while we waited for the lock.
 		return nil
 	}
+	if dirs.isStorageEncrypted() {
+		return invalidStorage
+	}
 	key, err := getOrCreateMasterKeyLocked(dirs.data)
 	if err != nil {
 		return err
 	}
 	defer zeroBytes(key)
-	return dirs.saveWithKey(name, value, key)
+	if err := dirs.saveWithKey(primaryName, primaryValue, key); err != nil {
+		return err
+	}
+	for _, name := range protectedStorageFiles {
+		if name == primaryName {
+			continue
+		}
+		raw, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
+		if err != nil || hasEnvelopeMagic(raw) {
+			continue
+		}
+		if decoded, ok := decodeLegacyProtectedFile(name, raw); ok {
+			_ = dirs.saveWithKey(name, decoded, key)
+		}
+	}
+	return dirs.saveWithKey(storageSealFile, newStorageSealMarker(), key)
 }
 
-// load decrypts AEAD-protected state files and transparently upgrades legacy
-// v0.4.17 plaintext JSON files in place upon successful strict validation.
+// waitForPendingMigration blocks until any in-flight one-shot legacy migration
+// completes, then re-reads name so concurrent readers do not fail mid-migration.
+func (dirs paths) waitForPendingMigration(name string) ([]byte, error) {
+	unlock, err := acquireStorageKeyLock(dirs.data)
+	if err != nil {
+		return nil, invalidStorage
+	}
+	unlock()
+	return readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
+}
+
+// load decrypts AEAD-protected state files and, only when the directory has not
+// yet entered encrypted mode, transparently upgrades legacy v0.4.17 plaintext
+// JSON files in place upon successful strict validation.
 func (dirs paths) load(name string, value any) error {
 	if err := validateExistingDataDir(dirs.data); err != nil {
 		return err
@@ -392,6 +482,16 @@ func (dirs paths) load(name string, value any) error {
 	}
 	if err != nil {
 		return invalidStorage
+	}
+	if !hasEnvelopeMagic(raw) && dirs.isStorageEncrypted() {
+		if !dirs.hasValidStorageSeal() {
+			if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil && hasEnvelopeMagic(refreshed) {
+				raw = refreshed
+			}
+		}
+		if !hasEnvelopeMagic(raw) {
+			return invalidStorage
+		}
 	}
 	if hasEnvelopeMagic(raw) {
 		key, err := getMasterKey(dirs.data)
@@ -412,20 +512,20 @@ func (dirs paths) load(name string, value any) error {
 		return nil
 	}
 	// Legacy v0.4.17 plaintext JSON: strictly validate, then atomically migrate
-	// to an AEAD envelope on disk under a cross-process exclusive lock.
+	// the legacy directory to AEAD envelopes and seal it under an exclusive lock.
 	if !strict(raw, value) {
 		return invalidStorage
 	}
-	return dirs.migrateLegacyFile(name, value)
+	return dirs.migrateLegacyStorage(name, value)
 }
 
 // loadMigrating loads a protected JSON ledger file using Unix AEAD envelopes.
-// When the file does not have an AEAD envelope header (for example, an existing
-// user upgrading from an earlier release that wrote plaintext JSON ledgers), it
-// falls back to decoding a well-formed legacy JSON object and returns
-// migrated=true so the caller can validate domain invariants and atomically
-// re-encrypt the file via dirs.save(). Tampered envelopes and corrupted files
-// fail closed.
+// Only when the directory has not yet entered encrypted mode (for example, an
+// existing user upgrading from an earlier release that wrote plaintext JSON
+// ledgers), it falls back to decoding a well-formed legacy JSON object and
+// returns migrated=true so the caller can validate domain invariants and
+// atomically re-encrypt and seal the directory. Once encrypted, plaintext files,
+// tampered envelopes, and corrupted files all fail closed.
 func (dirs paths) loadMigrating(name string, value any) (migrated bool, err error) {
 	if err := validateExistingDataDir(dirs.data); err != nil {
 		return false, err
@@ -436,6 +536,16 @@ func (dirs paths) loadMigrating(name string, value any) (migrated bool, err erro
 	}
 	if err != nil {
 		return false, invalidStorage
+	}
+	if !hasEnvelopeMagic(raw) && dirs.isStorageEncrypted() {
+		if !dirs.hasValidStorageSeal() {
+			if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil && hasEnvelopeMagic(refreshed) {
+				raw = refreshed
+			}
+		}
+		if !hasEnvelopeMagic(raw) {
+			return false, invalidStorage
+		}
 	}
 	if hasEnvelopeMagic(raw) {
 		key, err := getMasterKey(dirs.data)

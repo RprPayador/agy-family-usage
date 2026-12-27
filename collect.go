@@ -548,7 +548,7 @@ func (dirs paths) loadBook(member membership) *bookFile {
 		return &bookFile{Binding: binding, Pools: map[string][]bookWindow{}}
 	}
 	if migrated {
-		_ = dirs.save(historyFile, book)
+		_ = dirs.migrateLegacyStorage(historyFile, book)
 	}
 	return book
 }

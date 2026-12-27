@@ -1123,7 +1123,12 @@ func (dirs paths) loadAnchorsContext(ctx context.Context) anchorBook {
 	unlock()
 	if migrated {
 		if exUnlock, exErr := dirs.lockExclusive(ctx, desktopEvidenceLockFile, stateLockTimeout); exErr == nil {
-			_ = dirs.save(anchorFile, book)
+			if fresh, stillMigrated := dirs.loadAnchorsUnlocked(); stillMigrated {
+				_ = dirs.migrateLegacyStorage(anchorFile, fresh)
+				book = fresh
+			} else if fresh.Login != "" {
+				book = fresh
+			}
 			exUnlock()
 		}
 	}
@@ -1578,7 +1583,7 @@ func (dirs paths) persistDesktopLogEntries(root, login, binding string, verified
 	if dirs.login() != login || desktopProfileEmail(root) != login {
 		return identityMissing
 	}
-	book := dirs.loadAnchors()
+	book, _ := dirs.loadAnchorsUnlocked()
 	dirty := false
 	if book.Login != binding {
 		book = anchorBook{Login: binding}
@@ -1634,10 +1639,7 @@ func (dirs paths) persistDesktopLogEntries(root, login, binding string, verified
 	if dirs.login() != login || desktopProfileEmail(root) != login {
 		return identityMissing
 	}
-	if os.MkdirAll(dirs.data, 0700) != nil {
-		return invalidStorage
-	}
-	return writeJSON(filepath.Join(dirs.data, anchorFile), book)
+	return dirs.save(anchorFile, book)
 }
 
 type desktopAuthEvent int
@@ -2218,14 +2220,25 @@ func verifiedCallsBinding(login string) string {
 	return digest("agy-verified-calls\x00" + normalize(login))
 }
 
-func (dirs paths) loadVerifiedCalls() (verifiedCallBook, bool) {
+// loadVerifiedCallsUnlocked reads verified-calls.json without performing any
+// disk writes. Callers holding a shared lock must release it and acquire an
+// exclusive verified-calls.lock before persisting a legacy migration.
+func (dirs paths) loadVerifiedCallsUnlocked() (verifiedCallBook, bool, bool) {
 	var book verifiedCallBook
 	migrated, err := dirs.loadMigrating(verifiedCallsFile, &book)
 	if err != nil || (migrated && book.Login == "") {
+		return verifiedCallBook{}, false, false
+	}
+	return book, true, migrated
+}
+
+func (dirs paths) loadVerifiedCalls() (verifiedCallBook, bool) {
+	book, loaded, migrated := dirs.loadVerifiedCallsUnlocked()
+	if !loaded {
 		return verifiedCallBook{}, false
 	}
 	if migrated {
-		_ = dirs.save(verifiedCallsFile, book)
+		_ = dirs.migrateLegacyStorage(verifiedCallsFile, book)
 	}
 	return book, true
 }
@@ -2397,9 +2410,25 @@ func (dirs paths) mergeVerifiedCallsReadOnlyContext(ctx context.Context, login s
 	if err != nil {
 		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
-	defer unlock()
-	book, loaded := dirs.loadVerifiedCalls()
-	if !loaded || book.Login != verifiedCallsBinding(login) || len(book.Calls) == 0 {
+	book, loaded, migrated := dirs.loadVerifiedCallsUnlocked()
+	unlock()
+	if !loaded || book.Login != verifiedCallsBinding(login) {
+		return filterRejectedLiveCalls(live, rejectedIDs)
+	}
+	if migrated {
+		if exUnlock, exErr := dirs.lockExclusive(ctx, verifiedCallsLockFile, stateLockTimeout); exErr == nil {
+			if dirs.login() == login {
+				if fresh, ok, stillMigrated := dirs.loadVerifiedCallsUnlocked(); ok && stillMigrated && fresh.Login == verifiedCallsBinding(login) {
+					_ = dirs.migrateLegacyStorage(verifiedCallsFile, fresh)
+					book = fresh
+				} else if ok && fresh.Login == verifiedCallsBinding(login) {
+					book = fresh
+				}
+			}
+			exUnlock()
+		}
+	}
+	if len(book.Calls) == 0 {
 		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
 	merged := make(map[string]call, len(live))
@@ -2433,9 +2462,13 @@ func (dirs paths) pruneForeignVerifiedCallsUnlocked(login string) {
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	book, loaded := dirs.loadVerifiedCalls()
+	book, loaded, migrated := dirs.loadVerifiedCallsUnlocked()
 	if login == "" || !loaded || book.Login != verifiedCallsBinding(login) {
 		_ = os.Remove(path)
+		return
+	}
+	if migrated {
+		_ = dirs.migrateLegacyStorage(verifiedCallsFile, book)
 	}
 }
 

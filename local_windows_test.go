@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -219,4 +221,55 @@ func TestReadFileReplacementWindowRetryAndGrowingFile(t *testing.T) {
 			t.Fatalf("expected invalidStorage when file grows past limit, got %v", err)
 		}
 	})
+}
+
+func TestWindowsLoadMigratingBlocksPlaintextAfterSealOrEncryptedAuth(t *testing.T) {
+	stubAuthenticatedSealer(t)
+
+	dirs := paths{data: t.TempDir()}
+	now := time.Now().Truncate(time.Second)
+	member := membership{
+		Server: "https://example.invalid",
+		Scope:  scope{CLI: true, Desktop: true},
+		redemption: redemption{
+			Permit: testPermit(now),
+			Upload: strings.Repeat("w", 64),
+		},
+	}
+	if err := dirs.save(authorizationFile, member); err != nil {
+		t.Fatalf("save authorization: %v", err)
+	}
+	if err := dirs.writeStorageSeal(); err != nil {
+		t.Fatalf("writeStorageSeal: %v", err)
+	}
+	if !dirs.hasValidStorageSeal() || !dirs.isStorageEncrypted() {
+		t.Fatal("expected sealed Windows directory to report encrypted")
+	}
+
+	forgedAnchor, _ := json.Marshal(anchorBook{Login: anchorBinding(account)})
+	anchorPath := filepath.Join(dirs.data, anchorFile)
+	if err := os.WriteFile(anchorPath, forgedAnchor, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var ab anchorBook
+	if migrated, err := dirs.loadMigrating(anchorFile, &ab); !errors.Is(err, invalidStorage) || migrated {
+		t.Fatalf("loadMigrating(anchors.json) with seal = (%v, %v), want (false, invalidStorage)", migrated, err)
+	}
+	if raw, err := os.ReadFile(anchorPath); err != nil || !bytes.Equal(raw, forgedAnchor) {
+		t.Fatalf("anchors.json was modified after rejected load: err=%v", err)
+	}
+
+	// Deleting seal marker while encrypted membership.dat remains still blocks downgrade.
+	if err := os.Remove(filepath.Join(dirs.data, storageSealFile)); err != nil {
+		t.Fatal(err)
+	}
+	if dirs.hasValidStorageSeal() {
+		t.Fatal("expected hasValidStorageSeal() == false after deletion")
+	}
+	if !dirs.isStorageEncrypted() {
+		t.Fatal("expected encrypted membership.dat to keep isStorageEncrypted() == true")
+	}
+	if migrated, err := dirs.loadMigrating(anchorFile, &ab); !errors.Is(err, invalidStorage) || migrated {
+		t.Fatalf("loadMigrating(anchors.json) without seal = (%v, %v), want (false, invalidStorage)", migrated, err)
+	}
 }

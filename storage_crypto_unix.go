@@ -28,7 +28,6 @@ const (
 	storageKeyLegacyAccount = "storage-master-key"
 	storageKeyAccountPrefix = "storage-master-key:"
 	storageKeyLabel         = "agy-family-usage-master-key"
-	storageKeyLockFile      = ".storage-key.lock"
 )
 
 var (
@@ -259,6 +258,32 @@ func generateRandomKey() ([]byte, error) {
 		return nil, fmt.Errorf("%w: failed to generate random key", invalidStorage)
 	}
 	return key, nil
+}
+
+// masterKeyPresent reports whether a master key already exists for dataDir in
+// the in-process cache or backing platform keystore. If the keystore returns
+// an error other than errKeyNotFound (for example, a locked keychain or D-Bus
+// outage), it fails closed by returning true so callers never downgrade to
+// plaintext decoding.
+func masterKeyPresent(dataDir string) bool {
+	cacheKey := canonicalDataDir(dataDir)
+	unixKeyStoreMu.RLock()
+	if cached, ok := masterKeyCache[cacheKey]; ok && len(cached) == masterKeySize {
+		unixKeyStoreMu.RUnlock()
+		return true
+	}
+	store := unixKeyStore
+	unixKeyStoreMu.RUnlock()
+	if store == nil {
+		return true
+	}
+	key, err := store.loadKey(dataDir)
+	if err == nil {
+		valid := len(key) == masterKeySize
+		zeroBytes(key)
+		return valid
+	}
+	return !errors.Is(err, errKeyNotFound)
 }
 
 func getMasterKey(dataDir string) ([]byte, error) {
