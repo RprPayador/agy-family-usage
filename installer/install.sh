@@ -1418,7 +1418,7 @@ inspect_and_extract_zip() {
   local stage_dir="$2"
 
   if command -v python3 >/dev/null 2>&1; then
-    python3 - "$zip_path" "$stage_dir" "$MAX_ZIP_ENTRIES" "$MAX_ZIP_ENTRY_BYTES" "$MAX_ZIP_TOTAL_BYTES" <<'PY'
+    python3 - "$zip_path" "$stage_dir" "$MAX_ZIP_ENTRIES" "$MAX_ZIP_ENTRY_BYTES" "$MAX_ZIP_TOTAL_BYTES" <<'PY' || return 1
 import os, stat, sys, zipfile
 
 zip_path, stage_dir = sys.argv[1], os.path.realpath(sys.argv[2])
@@ -1476,22 +1476,37 @@ with zipfile.ZipFile(zip_path, "r") as zf:
             continue
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         entry_bytes = 0
-        with zf.open(info, "r") as src, open(dest, "wb") as dst:
-            while True:
-                chunk = src.read(65536)
-                if not chunk:
-                    break
-                entry_bytes += len(chunk)
-                total_bytes += len(chunk)
-                if entry_bytes > max_entry_bytes or total_bytes > max_total_bytes:
-                    sys.stderr.write(f"[安全护栏] 压缩包实际解压体积超过上限: {info.filename}\n")
-                    sys.exit(1)
-                dst.write(chunk)
+        created = False
+        try:
+            try:
+                dst = open(dest, "xb")
+            except FileExistsError:
+                sys.stderr.write(f"[安全护栏] 压缩包包含重复文件条目: {info.filename}\n")
+                sys.exit(1)
+            created = True
+            with dst, zf.open(info, "r") as src:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    entry_bytes += len(chunk)
+                    total_bytes += len(chunk)
+                    if entry_bytes > max_entry_bytes or total_bytes > max_total_bytes:
+                        sys.stderr.write(f"[安全护栏] 压缩包实际解压体积超过上限: {info.filename}\n")
+                        sys.exit(1)
+                    dst.write(chunk)
+        except BaseException:
+            if created:
+                try:
+                    os.unlink(dest)
+                except OSError:
+                    pass
+            raise
         safe_mode = 0o755 if (unix_mode & 0o111) else 0o644
         os.chmod(dest, safe_mode)
 PY
   elif command -v node >/dev/null 2>&1; then
-    node - "$zip_path" "$stage_dir" "$MAX_ZIP_ENTRIES" "$MAX_ZIP_ENTRY_BYTES" "$MAX_ZIP_TOTAL_BYTES" <<'NODEJS'
+    node - "$zip_path" "$stage_dir" "$MAX_ZIP_ENTRIES" "$MAX_ZIP_ENTRY_BYTES" "$MAX_ZIP_TOTAL_BYTES" <<'NODEJS' || return 1
 'use strict';
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -1654,16 +1669,27 @@ function* sliceChunks(buf, size) {
         cb(null, chunk);
       },
     });
-    const writer = fs.createWriteStream(entry.dest, { flags: 'wx' });
-    if (entry.method === 8) {
-      await pipeline(source, createInflateRaw({ chunkSize: 16 * 1024 }), limiter, writer);
-    } else {
-      await pipeline(source, limiter, writer);
+    let created = false;
+    try {
+      const writer = fs.createWriteStream(entry.dest, { flags: 'wx' });
+      writer.once('open', () => {
+        created = true;
+      });
+      if (entry.method === 8) {
+        await pipeline(source, createInflateRaw({ chunkSize: 16 * 1024 }), limiter, writer);
+      } else {
+        await pipeline(source, limiter, writer);
+      }
+      if (actualCrc !== entry.crc32 || entryBytes !== entry.uncompSize) {
+        throw new Error(`[安全护栏] 压缩包条目完整性校验失败: ${entry.name}`);
+      }
+      await fsp.chmod(entry.dest, (entry.unixMode & 0o111) !== 0 ? 0o755 : 0o644);
+    } catch (err) {
+      if (created) {
+        await fsp.rm(entry.dest, { force: true }).catch(() => {});
+      }
+      throw err;
     }
-    if (actualCrc !== entry.crc32 || entryBytes !== entry.uncompSize) {
-      throw new Error(`[安全护栏] 压缩包条目完整性校验失败: ${entry.name}`);
-    }
-    await fsp.chmod(entry.dest, (entry.unixMode & 0o111) !== 0 ? 0o755 : 0o644);
   }
 })().catch((err) => {
   process.stderr.write(`${err && err.message ? err.message : String(err)}\n`);
@@ -1743,11 +1769,11 @@ NODEJS
       dest_path="${stage_dir}/${norm_name}"
 
       if [[ "${entry_mode:0:1}" == "d" || "$norm_name" == */ ]]; then
-        mkdir -p "$dest_path"
+        mkdir -p "$dest_path" || return 1
         continue
       fi
 
-      mkdir -p "$(dirname "$dest_path")"
+      mkdir -p "$(dirname "$dest_path")" || return 1
       remaining=$((MAX_ZIP_TOTAL_BYTES - total_extracted))
       if [[ "$remaining" -lt 0 ]]; then
         remaining=0
@@ -1786,9 +1812,9 @@ NODEJS
 
       total_extracted=$((total_extracted + written))
       if [[ "${entry_mode:1:9}" == *x* ]]; then
-        chmod 0755 "$dest_path"
+        chmod 0755 "$dest_path" || return 1
       else
-        chmod 0644 "$dest_path"
+        chmod 0644 "$dest_path" || return 1
       fi
     done < <(printf '%s\n' "$validated_entries")
   else

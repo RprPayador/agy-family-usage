@@ -562,20 +562,55 @@ with zipfile.ZipFile(sys.argv[1], "w", compression=zipfile.ZIP_DEFLATED) as zf:
     // Backend 3: bounded unzip -p fallback when both python3 and node are absent
     const unzipBinDir = await makeBinDir([...coreTools, 'unzip']);
 
+    const corruptZip = path.join(tmp, 'corrupt-crc.zip');
+    const pyCorrupt = `
+import struct, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("plugin.json", b'{"name":"agy-usage"}')
+with open(sys.argv[1], "rb") as f:
+    data = bytearray(f.read())
+# Corrupt CRC-32 in both LFH (offset 14) and CD entry
+sig_cd = data.rfind(b"PK\\x01\\x02")
+assert sig_cd > 0
+orig_crc = struct.unpack_from("<I", data, 14)[0]
+bad_crc = orig_crc ^ 0xFFFFFFFF
+struct.pack_into("<I", data, 14, bad_crc)
+struct.pack_into("<I", data, sig_cd + 16, bad_crc)
+with open(sys.argv[1], "wb") as f:
+    f.write(data)
+`;
+    const pyCorruptRes = spawnSync('python3', ['-c', pyCorrupt, corruptZip], { encoding: 'utf8' });
+    assert.equal(pyCorruptRes.status, 0, pyCorruptRes.stderr);
+
+    const dupZip = path.join(tmp, 'dup-entry.zip');
+    const pyDup = `
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("plugin.json", b'{"v":1}')
+    zf.writestr("plugin.json", b'{"v":2}')
+`;
+    const pyDupRes = spawnSync('python3', ['-c', pyDup, dupZip], { encoding: 'utf8' });
+    assert.equal(pyDupRes.status, 0, pyDupRes.stderr);
+
     const backends = [
       { name: 'python3', pathEnv: pyBinDir },
       { name: 'node', pathEnv: nodeBinDir },
       { name: 'unzip-bounded', pathEnv: unzipBinDir },
     ];
 
+    // Invoke strictly via `if ! inspect_and_extract_zip ...; then ... fi` so errexit (set -e)
+    // is disabled inside the function body, matching the real call site in installer/install.sh.
+    const runUnderIfNot = (zipFile, stageDir, pathEnv) =>
+      runInstallShSnippet(
+        `if ! inspect_and_extract_zip "${zipFile}" "${stageDir}"; then exit 42; fi; exit 0`,
+        { PATH: pathEnv }
+      );
+
     for (const backend of backends) {
       // Valid zip succeeds & preserves safe permissions (0644 / 0755, no setuid)
       const validStage = path.join(tmp, `stage-valid-${backend.name}`);
       await mkdir(validStage, { recursive: true });
-      const okRes = runInstallShSnippet(
-        `inspect_and_extract_zip "${validZip}" "${validStage}"`,
-        { PATH: backend.pathEnv }
-      );
+      const okRes = runUnderIfNot(validZip, validStage, backend.pathEnv);
       assert.equal(okRes.status, 0, `${backend.name} valid zip failed: ${okRes.stderr}`);
       assert.equal(await readFile(path.join(validStage, 'plugin.json'), 'utf8'), '{"name":"agy-usage"}');
       const pjMode = (await lstat(path.join(validStage, 'plugin.json'))).mode & 0o7777;
@@ -583,33 +618,64 @@ with zipfile.ZipFile(sys.argv[1], "w", compression=zipfile.ZIP_DEFLATED) as zf:
       assert.equal(pjMode, 0o644, `${backend.name} plugin.json mode should be 0644`);
       assert.equal(binMode, 0o755, `${backend.name} agy-usage mode should be 0755 without setuid`);
 
-      // Single-file forged-CD Zip Bomb (55 MiB)
+      // Single-file forged-CD Zip Bomb (55 MiB) under `if !`
       const singleStage = path.join(tmp, `stage-single-${backend.name}`);
       await mkdir(singleStage, { recursive: true });
-      const singleRes = runInstallShSnippet(
-        `inspect_and_extract_zip "${singleBombZip}" "${singleStage}"`,
-        { PATH: backend.pathEnv }
+      const singleRes = runUnderIfNot(singleBombZip, singleStage, backend.pathEnv);
+      assert.equal(
+        singleRes.status,
+        42,
+        `${backend.name} must return non-zero under \`if !\` for 55 MiB forged-CD Zip Bomb (got ${singleRes.status}, stderr=${singleRes.stderr})`
       );
-      assert.notEqual(singleRes.status, 0, `${backend.name} must reject 55 MiB forged-CD Zip Bomb`);
       const singleWritten = await measureDirBytes(singleStage);
-      assert.ok(
-        singleWritten <= MAX_ZIP_ENTRY_BYTES + 65536,
-        `${backend.name} single-file bomb wrote too many bytes: ${singleWritten}`
+      assert.equal(
+        singleWritten,
+        0,
+        `${backend.name} single-file bomb must clean up partial file, wrote ${singleWritten} bytes`
       );
 
-      // Multi-file forged-CD Zip Bomb (120 MiB)
+      // Multi-file forged-CD Zip Bomb (120 MiB) under `if !`
       const multiStage = path.join(tmp, `stage-multi-${backend.name}`);
       await mkdir(multiStage, { recursive: true });
-      const multiRes = runInstallShSnippet(
-        `inspect_and_extract_zip "${multiBombZip}" "${multiStage}"`,
-        { PATH: backend.pathEnv }
+      const multiRes = runUnderIfNot(multiBombZip, multiStage, backend.pathEnv);
+      assert.equal(
+        multiRes.status,
+        42,
+        `${backend.name} must return non-zero under \`if !\` for 120 MiB multi-file forged-CD Zip Bomb (got ${multiRes.status}, stderr=${multiRes.stderr})`
       );
-      assert.notEqual(multiRes.status, 0, `${backend.name} must reject 120 MiB multi-file forged-CD Zip Bomb`);
       const multiWritten = await measureDirBytes(multiStage);
       assert.ok(
         multiWritten <= MAX_ZIP_TOTAL_BYTES + 65536,
         `${backend.name} multi-file bomb wrote too many bytes: ${multiWritten}`
       );
+
+      // Corrupt CRC-32 archive under `if !`
+      const corruptStage = path.join(tmp, `stage-corrupt-${backend.name}`);
+      await mkdir(corruptStage, { recursive: true });
+      const corruptRes = runUnderIfNot(corruptZip, corruptStage, backend.pathEnv);
+      assert.equal(
+        corruptRes.status,
+        42,
+        `${backend.name} must return non-zero under \`if !\` for corrupt CRC archive (got ${corruptRes.status}, stderr=${corruptRes.stderr})`
+      );
+      const corruptWritten = await measureDirBytes(corruptStage);
+      assert.equal(
+        corruptWritten,
+        0,
+        `${backend.name} corrupt CRC archive must clean up partial file, wrote ${corruptWritten} bytes`
+      );
+
+      // Duplicate entry archive rejected by exclusive creation in python3 & node backends
+      if (backend.name === 'python3' || backend.name === 'node') {
+        const dupStage = path.join(tmp, `stage-dup-${backend.name}`);
+        await mkdir(dupStage, { recursive: true });
+        const dupRes = runUnderIfNot(dupZip, dupStage, backend.pathEnv);
+        assert.equal(
+          dupRes.status,
+          42,
+          `${backend.name} must reject duplicate entries under \`if !\` (got ${dupRes.status}, stderr=${dupRes.stderr})`
+        );
+      }
     }
 
     // Static check: install.sh must not contain unbounded unzip -q -o
