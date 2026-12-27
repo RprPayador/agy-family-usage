@@ -3,6 +3,8 @@ param(
     [ValidatePattern('^$|^[a-f0-9]{64}$')][string]$UpdatePublicKey = '',
     [string]$SigningKey = '',
     [ValidateSet('v1', 'v2', 'agy-family-usage/manifest/v1', 'agy-family-usage/manifest/v2')][string]$ManifestSchema = 'v2',
+    [switch]$ServerManifestV2Ready,
+    [string]$ServerRepo = $env:AGY_MAGPIE_SERVER_REPO,
     [string[]]$Platforms = @('windows-amd64', 'darwin-arm64', 'darwin-amd64'),
     [switch]$AllowUnsigned
 )
@@ -104,6 +106,18 @@ try {
 
     if (-not $SigningKey -and -not $AllowUnsigned) {
         throw 'Release builds require -SigningKey to generate signed manifest.json artifacts (pass -AllowUnsigned only for local development builds).'
+    }
+
+    if ($SigningKey) {
+        $gateArgs = @('run', './cmd/agy-release', 'gate', '--version', $ver, '--manifest-schema', $ManifestSchema)
+        if ($ServerManifestV2Ready -or $env:AGY_SERVER_MANIFEST_V2_READY -in @('1', 'true', 'TRUE')) {
+            $gateArgs += '--server-manifest-v2-ready'
+        }
+        if ($ServerRepo) {
+            $gateArgs += @('--server-repo', $ServerRepo)
+        }
+        & go @gateArgs
+        if ($LASTEXITCODE) { throw "Release gate failed for version $ver" }
     }
 
     if ($SigningKey -and -not $UpdatePublicKey) {
