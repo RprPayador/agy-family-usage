@@ -23,6 +23,7 @@ import { createInterface } from 'node:readline/promises';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import { createInflateRaw } from 'node:zlib';
 
 const INSTALLER_VERSION = '0.4.21';
 const DEFAULT_VERSION = '0.4.21';
@@ -689,6 +690,32 @@ function validateZipEntryPath(entryName) {
   return normalized;
 }
 
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32Update(crc, chunk) {
+  let c = (crc ^ 0xffffffff) >>> 0;
+  for (let i = 0; i < chunk.length; i += 1) {
+    c = CRC32_TABLE[(c ^ chunk[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function* sliceBufferChunks(buf, chunkSize = 65536) {
+  for (let off = 0; off < buf.length; off += chunkSize) {
+    yield buf.subarray(off, Math.min(off + chunkSize, buf.length));
+  }
+}
+
 function inspectZipBuffer(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 22) {
     throw new Error('无效的 ZIP 归档文件');
@@ -727,15 +754,22 @@ function inspectZipBuffer(buf) {
 
   let offset = cdOffset;
   let totalBytes = 0;
+  const entries = [];
   for (let idx = 0; idx < totalEntries; idx += 1) {
     if (offset + 46 > cdOffset + cdSize || buf.readUInt32LE(offset) !== 0x02014b50) {
       throw new Error('ZIP 中央目录记录损坏，已拒绝解压');
     }
+    const flags = buf.readUInt16LE(offset + 8);
+    const compressionMethod = buf.readUInt16LE(offset + 10);
+    const crc32 = buf.readUInt32LE(offset + 16);
+    const compressedSize = buf.readUInt32LE(offset + 20);
     const uncompressedSize = buf.readUInt32LE(offset + 24);
     const nameLen = buf.readUInt16LE(offset + 28);
     const extraLen = buf.readUInt16LE(offset + 30);
     const commentLen = buf.readUInt16LE(offset + 32);
+    const diskNumberStart = buf.readUInt16LE(offset + 34);
     const externalAttrs = buf.readUInt32LE(offset + 38);
+    const localHeaderOffset = buf.readUInt32LE(offset + 42);
 
     const recordEnd = offset + 46 + nameLen + extraLen + commentLen;
     if (recordEnd > cdOffset + cdSize) {
@@ -743,9 +777,28 @@ function inspectZipBuffer(buf) {
     }
 
     const name = buf.subarray(offset + 46, offset + 46 + nameLen).toString('utf8');
-    validateZipEntryPath(name);
+    const normalizedName = validateZipEntryPath(name);
 
-    const unixType = (externalAttrs >>> 16) & 0o170000;
+    if (
+      compressedSize === 0xffffffff ||
+      uncompressedSize === 0xffffffff ||
+      localHeaderOffset === 0xffffffff ||
+      diskNumberStart === 0xffff
+    ) {
+      throw new Error(`不支持 ZIP64 条目，已拒绝解压: ${name}`);
+    }
+    if ((flags & 0x0001) !== 0 || (flags & 0x0040) !== 0) {
+      throw new Error(`不支持加密 ZIP 条目，已拒绝解压: ${name}`);
+    }
+    if (compressionMethod !== 0 && compressionMethod !== 8) {
+      throw new Error(`不支持的 ZIP 压缩方式 (${compressionMethod})，已拒绝解压: ${name}`);
+    }
+    if (compressionMethod === 0 && compressedSize !== uncompressedSize) {
+      throw new Error(`ZIP Store 条目压缩与未压缩体积不一致，已拒绝解压: ${name}`);
+    }
+
+    const unixMode = (externalAttrs >>> 16) & 0xffff;
+    const unixType = unixMode & 0o170000;
     if (unixType === 0o120000) {
       throw new Error(`压缩包包含符号链接条目，已拒绝解压: ${name}`);
     }
@@ -773,10 +826,25 @@ function inspectZipBuffer(buf) {
       );
     }
 
+    const isDirectory = normalizedName.endsWith('/') || unixType === 0o040000;
+    entries.push({
+      name,
+      normalizedName,
+      isDirectory,
+      flags,
+      compressionMethod,
+      crc32,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+      externalAttrs,
+      unixMode,
+    });
+
     offset = recordEnd;
   }
 
-  return { entryCount: totalEntries, totalBytes };
+  return { entryCount: totalEntries, totalBytes, entries };
 }
 
 async function verifyExtractedTree(rootDir) {
@@ -1054,20 +1122,124 @@ try {
     }
   } else {
     const zipBuf = await readFile(zipPath);
-    inspectZipBuffer(zipBuf);
+    const { entries } = inspectZipBuffer(zipBuf);
 
-    let res = spawnSync('unzip', ['-q', '-o', zipPath, '-d', stagingRoot], {
-      encoding: 'utf8',
-    });
-    if (res.error || res.status !== 0) {
-      res = spawnSync('ditto', ['-x', '-k', zipPath, stagingRoot], {
-        encoding: 'utf8',
+    const stageFull = path.resolve(stagingRoot);
+    const stagePrefix = stageFull.endsWith(path.sep) ? stageFull : `${stageFull}${path.sep}`;
+    let totalExtractedBytes = 0;
+
+    for (const entry of entries) {
+      const lhOffset = entry.localHeaderOffset;
+      if (lhOffset + 30 > zipBuf.length || zipBuf.readUInt32LE(lhOffset) !== 0x04034b50) {
+        throw new Error(`ZIP 本地文件头损坏或越界，已拒绝解压: ${entry.name}`);
+      }
+
+      const lfhFlags = zipBuf.readUInt16LE(lhOffset + 6);
+      const lfhMethod = zipBuf.readUInt16LE(lhOffset + 8);
+      const lfhCrc32 = zipBuf.readUInt32LE(lhOffset + 14);
+      const lfhCompSize = zipBuf.readUInt32LE(lhOffset + 18);
+      const lfhUncompSize = zipBuf.readUInt32LE(lhOffset + 22);
+      const lfhNameLen = zipBuf.readUInt16LE(lhOffset + 26);
+      const lfhExtraLen = zipBuf.readUInt16LE(lhOffset + 28);
+
+      if ((lfhFlags & 0x0001) !== 0 || (lfhFlags & 0x0040) !== 0) {
+        throw new Error(`不支持加密 ZIP 条目，已拒绝解压: ${entry.name}`);
+      }
+      if (lfhMethod !== entry.compressionMethod) {
+        throw new Error(`ZIP 本地文件头压缩方式与中央目录不一致，已拒绝解压: ${entry.name}`);
+      }
+      const dataStart = lhOffset + 30 + lfhNameLen + lfhExtraLen;
+      if (dataStart > zipBuf.length) {
+        throw new Error(`ZIP 本地文件头长度越界，已拒绝解压: ${entry.name}`);
+      }
+      const lfhName = zipBuf.subarray(lhOffset + 30, lhOffset + 30 + lfhNameLen).toString('utf8');
+      if (lfhName !== entry.name) {
+        throw new Error(`ZIP 本地文件头名称与中央目录不一致，已拒绝解压: ${entry.name}`);
+      }
+      if ((lfhFlags & 0x0008) === 0) {
+        if (
+          lfhCrc32 !== entry.crc32 ||
+          lfhCompSize !== entry.compressedSize ||
+          lfhUncompSize !== entry.uncompressedSize
+        ) {
+          throw new Error(`ZIP 本地文件头校验字段与中央目录不一致，已拒绝解压: ${entry.name}`);
+        }
+      }
+
+      const dataEnd = dataStart + entry.compressedSize;
+      if (dataEnd > zipBuf.length) {
+        throw new Error(`ZIP 条目压缩数据越界，已拒绝解压: ${entry.name}`);
+      }
+
+      const destPath = path.resolve(stageFull, entry.normalizedName);
+      if (destPath !== stageFull && !destPath.startsWith(stagePrefix)) {
+        throw new Error(`压缩包条目越界，已拒绝解压: ${entry.name}`);
+      }
+
+      if (entry.isDirectory) {
+        await mkdir(destPath, { recursive: true });
+        continue;
+      }
+
+      if (destPath === stageFull) {
+        throw new Error(`压缩包包含非法根目录文件条目，已拒绝解压: ${entry.name}`);
+      }
+
+      await mkdir(path.dirname(destPath), { recursive: true });
+
+      const compressedSlice = zipBuf.subarray(dataStart, dataEnd);
+      let entryBytes = 0;
+      let actualCrc = 0;
+
+      const source = Readable.from(sliceBufferChunks(compressedSlice, 65536));
+      const limiter = new Transform({
+        transform(chunk, _encoding, callback) {
+          entryBytes += chunk.length;
+          totalExtractedBytes += chunk.length;
+          if (entryBytes > MAX_ZIP_ENTRY_BYTES) {
+            callback(
+              new Error(
+                `[安全护栏] 压缩包条目 ${entry.name} 实际解压大小超过单文件上限 (${MAX_ZIP_ENTRY_BYTES} 字节)，已中止解压`
+              )
+            );
+            return;
+          }
+          if (totalExtractedBytes > MAX_ZIP_TOTAL_BYTES) {
+            callback(
+              new Error(
+                `[安全护栏] 压缩包实际总解压大小超过上限 (${MAX_ZIP_TOTAL_BYTES} 字节)，已中止解压`
+              )
+            );
+            return;
+          }
+          actualCrc = crc32Update(actualCrc, chunk);
+          callback(null, chunk);
+        },
       });
+      const writer = createWriteStream(destPath, { flags: 'wx' });
+
+      if (entry.compressionMethod === 8) {
+        const inflate = createInflateRaw({ chunkSize: 16 * 1024 });
+        await pipeline(source, inflate, limiter, writer);
+      } else {
+        await pipeline(source, limiter, writer);
+      }
+
+      if (actualCrc !== entry.crc32) {
+        throw new Error(
+          `[安全护栏] 压缩包条目 ${entry.name} CRC-32 校验失败（期望 0x${entry.crc32.toString(16)}，实际 0x${actualCrc.toString(16)}），已中止解压`
+        );
+      }
+      if (entryBytes !== entry.uncompressedSize) {
+        throw new Error(
+          `[安全护栏] 压缩包条目 ${entry.name} 实际解压大小 (${entryBytes}) 与中央目录声明 (${entry.uncompressedSize}) 不一致，已中止解压`
+        );
+      }
+
+      const safeMode = (entry.unixMode & 0o111) !== 0 ? 0o755 : 0o644;
+      await chmod(destPath, safeMode);
     }
-    if (res.status !== 0) {
-      const detail = (res.stderr || res.stdout || res.error?.message || '').trim();
-      throw new Error(`解压 zip 失败: ${detail || `exit ${res.status}`}`);
-    }
+
     await verifyExtractedTree(stagingRoot);
   }
 }
@@ -1677,6 +1849,7 @@ export {
   MAX_ZIP_ENTRIES,
   MAX_ZIP_ENTRY_BYTES,
   MAX_ZIP_TOTAL_BYTES,
+  extractZipSafelyToStaging,
   extractZipToDir,
   findAgyExe,
   findAgyInFilteredPath,

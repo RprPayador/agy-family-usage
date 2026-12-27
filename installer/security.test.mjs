@@ -18,6 +18,9 @@ import { fileURLToPath } from 'node:url';
 
 import {
   MAX_ZIP_ENTRIES,
+  MAX_ZIP_ENTRY_BYTES,
+  MAX_ZIP_TOTAL_BYTES,
+  extractZipSafelyToStaging,
   extractZipToDir,
   findAgyExe,
   inspectZipBuffer,
@@ -27,6 +30,7 @@ import {
 } from './bin/cli.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CLI_MJS = path.join(__dirname, 'bin', 'cli.mjs');
 const INSTALL_SH = path.join(__dirname, 'install.sh');
 const INSTALL_PS1 = path.join(__dirname, 'install.ps1');
 
@@ -65,6 +69,67 @@ with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     encoding: 'utf8',
   });
   assert.equal(res.status, 0, `python3 zip helper failed: ${res.stderr}`);
+}
+
+function createForgedZipBomb(zipPath, entriesSpec) {
+  const py = `
+import json, stat, struct, sys, zipfile
+zip_path = sys.argv[1]
+entries = json.loads(sys.argv[2])
+with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for item in entries:
+        zi = zipfile.ZipInfo(item["name"])
+        zi.compress_type = zipfile.ZIP_DEFLATED
+        zi.external_attr = (stat.S_IFREG | 0o644) << 16
+        zf.writestr(zi, b"\\x00" * int(item["actualZeros"]))
+
+raw = bytearray(open(zip_path, "rb").read())
+eocd = raw.rfind(b"PK\\x05\\x06")
+assert eocd >= 0
+cd_count = struct.unpack_from("<H", raw, eocd + 10)[0]
+cd_offset = struct.unpack_from("<I", raw, eocd + 16)[0]
+off = cd_offset
+for idx in range(cd_count):
+    assert raw[off:off+4] == b"PK\\x01\\x02"
+    declared = int(entries[idx]["declaredSize"])
+    lh_off = struct.unpack_from("<I", raw, off + 42)[0]
+    name_len, extra_len, comment_len = struct.unpack_from("<HHH", raw, off + 28)
+    # Forge uncompressedSize in both Central Directory and Local File Header
+    struct.pack_into("<I", raw, off + 24, declared)
+    assert raw[lh_off:lh_off+4] == b"PK\\x03\\x04"
+    struct.pack_into("<I", raw, lh_off + 22, declared)
+    off += 46 + name_len + extra_len + comment_len
+
+with open(zip_path, "wb") as f:
+    f.write(raw)
+`;
+  const res = spawnSync('python3', ['-c', py, zipPath, JSON.stringify(entriesSpec)], {
+    encoding: 'utf8',
+  });
+  assert.equal(res.status, 0, `python3 forged zip bomb helper failed: ${res.stderr}`);
+}
+
+async function measureDirBytes(rootDir) {
+  let total = 0;
+  async function walk(dir) {
+    let items;
+    try {
+      items = await readdir(dir);
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      const full = path.join(dir, item);
+      const st = await lstat(full);
+      if (st.isDirectory()) {
+        await walk(full);
+      } else if (st.isFile()) {
+        total += st.size;
+      }
+    }
+  }
+  await walk(rootDir);
+  return total;
 }
 
 function runInstallShSnippet(snippet, env = {}, cwd = undefined) {
@@ -295,6 +360,258 @@ test('install.sh inspect_and_extract_zip rejects traversal, abs, symlink, >64 en
     ]);
     const okRes = runInstallShSnippet(`inspect_and_extract_zip "${validZip}" "${validStage}"`);
     assert.equal(okRes.status, 0, okRes.stderr);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('cli.mjs streaming zlib extraction blocks forged-CD Zip Bombs (single entry & multi-entry) and restores safe permissions', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'agy-sec-bomb-cli-'));
+  try {
+    // 1. Single-file forged-CD Zip Bomb: CD declares 1024 bytes, DEFLATE inflates to 55 MiB zeros
+    const singleBombZip = path.join(tmp, 'forged-single.zip');
+    createForgedZipBomb(singleBombZip, [
+      { name: 'bomb.bin', declaredSize: 1024, actualZeros: 55 * 1024 * 1024 },
+    ]);
+    // Header-only inspection passes because CD was forged to 1024 bytes
+    const singleMeta = inspectZipBuffer(await readFile(singleBombZip));
+    assert.equal(singleMeta.totalBytes, 1024);
+
+    const singleStage = path.join(tmp, 'stage-single');
+    await mkdir(singleStage, { recursive: true });
+    await assert.rejects(
+      () => extractZipSafelyToStaging(singleBombZip, singleStage),
+      /实际解压大小超过单文件上限/
+    );
+    const singleWritten = await measureDirBytes(singleStage);
+    assert.ok(
+      singleWritten <= MAX_ZIP_ENTRY_BYTES + 65536,
+      `single-file bomb wrote too many bytes: ${singleWritten}`
+    );
+
+    const targetDir = path.join(tmp, 'target-untouched');
+    await assert.rejects(
+      () => extractZipToDir(singleBombZip, targetDir, DARWIN_TARGET),
+      /实际解压大小超过单文件上限/
+    );
+    await assert.rejects(() => lstat(targetDir), { code: 'ENOENT' });
+
+    // 2a. Multi-file forged-CD Zip Bomb (declared total < 10 MiB): 3 entries declaring 1024 bytes each, inflating to 40 MiB each (120 MiB total)
+    const multiBombZip = path.join(tmp, 'forged-multi.zip');
+    createForgedZipBomb(multiBombZip, [
+      { name: 'part1.bin', declaredSize: 1024, actualZeros: 40 * 1024 * 1024 },
+      { name: 'part2.bin', declaredSize: 1024, actualZeros: 40 * 1024 * 1024 },
+      { name: 'part3.bin', declaredSize: 1024, actualZeros: 40 * 1024 * 1024 },
+    ]);
+    const multiMeta = inspectZipBuffer(await readFile(multiBombZip));
+    assert.equal(multiMeta.totalBytes, 3072);
+
+    const multiStage = path.join(tmp, 'stage-multi');
+    await mkdir(multiStage, { recursive: true });
+    await assert.rejects(
+      () => extractZipSafelyToStaging(multiBombZip, multiStage),
+      /实际总解压大小超过上限|与中央目录声明.*不一致/
+    );
+    const multiWritten = await measureDirBytes(multiStage);
+    assert.ok(
+      multiWritten <= MAX_ZIP_TOTAL_BYTES + 65536,
+      `multi-file bomb wrote too many bytes: ${multiWritten}`
+    );
+
+    await assert.rejects(
+      () => extractZipToDir(multiBombZip, targetDir, DARWIN_TARGET),
+      /实际总解压大小超过上限|与中央目录声明.*不一致/
+    );
+    await assert.rejects(() => lstat(targetDir), { code: 'ENOENT' });
+
+    // 2b. Multi-file streaming MAX_ZIP_TOTAL_BYTES abort: two honest 40 MiB entries + one forged-CD 40 MiB entry (declared 1024)
+    const totalLimitBombZip = path.join(tmp, 'forged-total-limit.zip');
+    createForgedZipBomb(totalLimitBombZip, [
+      { name: 'ok1.bin', declaredSize: 40 * 1024 * 1024, actualZeros: 40 * 1024 * 1024 },
+      { name: 'ok2.bin', declaredSize: 40 * 1024 * 1024, actualZeros: 40 * 1024 * 1024 },
+      { name: 'overflow.bin', declaredSize: 1024, actualZeros: 40 * 1024 * 1024 },
+    ]);
+    const totalLimitStage = path.join(tmp, 'stage-total-limit');
+    await mkdir(totalLimitStage, { recursive: true });
+    await assert.rejects(
+      () => extractZipSafelyToStaging(totalLimitBombZip, totalLimitStage),
+      /实际总解压大小超过上限/
+    );
+    const totalLimitWritten = await measureDirBytes(totalLimitStage);
+    assert.ok(
+      totalLimitWritten <= MAX_ZIP_TOTAL_BYTES + 65536,
+      `total-limit bomb wrote too many bytes: ${totalLimitWritten}`
+    );
+    await assert.rejects(
+      () => extractZipToDir(totalLimitBombZip, targetDir, DARWIN_TARGET),
+      /实际总解压大小超过上限/
+    );
+    await assert.rejects(() => lstat(targetDir), { code: 'ENOENT' });
+
+    // 3. Valid archive with Store + Deflate, regular 0644, executable 0755, and setuid 4755 (must be stripped)
+    const validZip = path.join(tmp, 'valid-perms.zip');
+    const pyValid = `
+import stat, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as zf:
+    z1 = zipfile.ZipInfo("plugin.json")
+    z1.compress_type = zipfile.ZIP_STORED
+    z1.external_attr = (stat.S_IFREG | 0o644) << 16
+    zf.writestr(z1, b'{"name":"agy-usage"}')
+
+    z2 = zipfile.ZipInfo("manifest.json")
+    z2.compress_type = zipfile.ZIP_DEFLATED
+    z2.external_attr = (stat.S_IFREG | 0o644) << 16
+    zf.writestr(z2, b'{"schema":"v1"}')
+
+    z3 = zipfile.ZipInfo("agy-usage")
+    z3.compress_type = zipfile.ZIP_DEFLATED
+    z3.external_attr = (stat.S_IFREG | 0o4755) << 16
+    zf.writestr(z3, b'#!/bin/sh\\necho ok\\n')
+`;
+    const pyRes = spawnSync('python3', ['-c', pyValid, validZip], { encoding: 'utf8' });
+    assert.equal(pyRes.status, 0, pyRes.stderr);
+
+    const okTarget = path.join(tmp, 'ok-target');
+    await extractZipToDir(validZip, okTarget, DARWIN_TARGET);
+    assert.equal(await readFile(path.join(okTarget, 'plugin.json'), 'utf8'), '{"name":"agy-usage"}');
+    assert.equal(await readFile(path.join(okTarget, 'manifest.json'), 'utf8'), '{"schema":"v1"}');
+    assert.equal(await readFile(path.join(okTarget, 'agy-usage'), 'utf8'), '#!/bin/sh\necho ok\n');
+    const pjMode = (await lstat(path.join(okTarget, 'plugin.json'))).mode & 0o7777;
+    const binMode = (await lstat(path.join(okTarget, 'agy-usage'))).mode & 0o7777;
+    assert.equal(pjMode, 0o644, `plugin.json should be 0644, got 0o${pjMode.toString(8)}`);
+    assert.equal(binMode, 0o755, `agy-usage should be 0755 without setuid, got 0o${binMode.toString(8)}`);
+
+    // 4. Static check: cli.mjs must not invoke unzip or ditto
+    const cliSrc = await readFile(CLI_MJS, 'utf8');
+    assert.doesNotMatch(cliSrc, /spawnSync\(\s*['"]unzip['"]/);
+    assert.doesNotMatch(cliSrc, /spawnSync\(\s*['"]ditto['"]/);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('install.sh prefers python3 over unzip, and blocks forged-CD Zip Bombs across python3, node, and bounded unzip -p backends', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'agy-sec-bomb-sh-'));
+  try {
+    const singleBombZip = path.join(tmp, 'forged-single.zip');
+    createForgedZipBomb(singleBombZip, [
+      { name: 'bomb.bin', declaredSize: 1024, actualZeros: 55 * 1024 * 1024 },
+    ]);
+
+    const multiBombZip = path.join(tmp, 'forged-multi.zip');
+    createForgedZipBomb(multiBombZip, [
+      { name: 'part1.bin', declaredSize: 1024, actualZeros: 40 * 1024 * 1024 },
+      { name: 'part2.bin', declaredSize: 1024, actualZeros: 40 * 1024 * 1024 },
+      { name: 'part3.bin', declaredSize: 1024, actualZeros: 40 * 1024 * 1024 },
+    ]);
+
+    const validZip = path.join(tmp, 'valid.zip');
+    const pyValid = `
+import stat, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    z1 = zipfile.ZipInfo("plugin.json")
+    z1.external_attr = (stat.S_IFREG | 0o644) << 16
+    zf.writestr(z1, b'{"name":"agy-usage"}')
+
+    z2 = zipfile.ZipInfo("manifest.json")
+    z2.external_attr = (stat.S_IFREG | 0o644) << 16
+    zf.writestr(z2, b'{"schema":"v1"}')
+
+    z3 = zipfile.ZipInfo("agy-usage")
+    z3.external_attr = (stat.S_IFREG | 0o4755) << 16
+    zf.writestr(z3, b'#!/bin/sh\\necho ok\\n')
+`;
+    const pyRes = spawnSync('python3', ['-c', pyValid, validZip], { encoding: 'utf8' });
+    assert.equal(pyRes.status, 0, pyRes.stderr);
+
+    const makeBinDir = async (tools) => {
+      const binDir = await mkdtemp(path.join(tmp, 'bin-'));
+      for (const tool of tools) {
+        let target = '';
+        if (tool === 'python3') {
+          const r = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
+          if (r.status === 0) target = r.stdout.trim();
+        } else {
+          const r = spawnSync('bash', ['-c', `command -v ${tool}`], { encoding: 'utf8' });
+          if (r.status === 0) target = r.stdout.trim();
+        }
+        if (target) {
+          await symlink(target, path.join(binDir, tool)).catch(() => {});
+        }
+      }
+      return binDir;
+    };
+
+    const coreTools = ['bash', 'find', 'wc', 'tr', 'mkdir', 'rm', 'dirname', 'chmod', 'head', 'awk', 'cat'];
+
+    // Backend 1: python3 preferred even when unzip is present (stubbed unzip fails if called)
+    const pyBinDir = await makeBinDir([...coreTools, 'python3']);
+    const failUnzip = path.join(pyBinDir, 'unzip');
+    await writeFile(failUnzip, '#!/bin/sh\necho "UNZIP_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n');
+    await chmod(failUnzip, 0o755);
+
+    // Backend 2: node fallback when python3 is absent (stubbed unzip fails if called)
+    const nodeBinDir = await makeBinDir([...coreTools, 'node']);
+    const failUnzip2 = path.join(nodeBinDir, 'unzip');
+    await writeFile(failUnzip2, '#!/bin/sh\necho "UNZIP_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n');
+    await chmod(failUnzip2, 0o755);
+
+    // Backend 3: bounded unzip -p fallback when both python3 and node are absent
+    const unzipBinDir = await makeBinDir([...coreTools, 'unzip']);
+
+    const backends = [
+      { name: 'python3', pathEnv: pyBinDir },
+      { name: 'node', pathEnv: nodeBinDir },
+      { name: 'unzip-bounded', pathEnv: unzipBinDir },
+    ];
+
+    for (const backend of backends) {
+      // Valid zip succeeds & preserves safe permissions (0644 / 0755, no setuid)
+      const validStage = path.join(tmp, `stage-valid-${backend.name}`);
+      await mkdir(validStage, { recursive: true });
+      const okRes = runInstallShSnippet(
+        `inspect_and_extract_zip "${validZip}" "${validStage}"`,
+        { PATH: backend.pathEnv }
+      );
+      assert.equal(okRes.status, 0, `${backend.name} valid zip failed: ${okRes.stderr}`);
+      assert.equal(await readFile(path.join(validStage, 'plugin.json'), 'utf8'), '{"name":"agy-usage"}');
+      const pjMode = (await lstat(path.join(validStage, 'plugin.json'))).mode & 0o7777;
+      const binMode = (await lstat(path.join(validStage, 'agy-usage'))).mode & 0o7777;
+      assert.equal(pjMode, 0o644, `${backend.name} plugin.json mode should be 0644`);
+      assert.equal(binMode, 0o755, `${backend.name} agy-usage mode should be 0755 without setuid`);
+
+      // Single-file forged-CD Zip Bomb (55 MiB)
+      const singleStage = path.join(tmp, `stage-single-${backend.name}`);
+      await mkdir(singleStage, { recursive: true });
+      const singleRes = runInstallShSnippet(
+        `inspect_and_extract_zip "${singleBombZip}" "${singleStage}"`,
+        { PATH: backend.pathEnv }
+      );
+      assert.notEqual(singleRes.status, 0, `${backend.name} must reject 55 MiB forged-CD Zip Bomb`);
+      const singleWritten = await measureDirBytes(singleStage);
+      assert.ok(
+        singleWritten <= MAX_ZIP_ENTRY_BYTES + 65536,
+        `${backend.name} single-file bomb wrote too many bytes: ${singleWritten}`
+      );
+
+      // Multi-file forged-CD Zip Bomb (120 MiB)
+      const multiStage = path.join(tmp, `stage-multi-${backend.name}`);
+      await mkdir(multiStage, { recursive: true });
+      const multiRes = runInstallShSnippet(
+        `inspect_and_extract_zip "${multiBombZip}" "${multiStage}"`,
+        { PATH: backend.pathEnv }
+      );
+      assert.notEqual(multiRes.status, 0, `${backend.name} must reject 120 MiB multi-file forged-CD Zip Bomb`);
+      const multiWritten = await measureDirBytes(multiStage);
+      assert.ok(
+        multiWritten <= MAX_ZIP_TOTAL_BYTES + 65536,
+        `${backend.name} multi-file bomb wrote too many bytes: ${multiWritten}`
+      );
+    }
+
+    // Static check: install.sh must not contain unbounded unzip -q -o
+    const shSrc = await readFile(INSTALL_SH, 'utf8');
+    assert.doesNotMatch(shSrc, /unzip\s+-q\s+-o/);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
