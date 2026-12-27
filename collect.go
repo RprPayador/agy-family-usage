@@ -576,6 +576,12 @@ func readingAcceptsModel(pool reading, pools []reading, model string) bool {
 	})
 }
 
+func anyReadingAcceptsModel(pools []reading, model string) bool {
+	return slices.ContainsFunc(pools, func(pool reading) bool {
+		return readingAcceptsModel(pool, pools, model)
+	})
+}
+
 func choosePools(all []reading, grant permit, now int64) []reading {
 	var latest int64
 	for _, item := range all {
@@ -774,7 +780,7 @@ func (book *bookFile) update(report snapshot) {
 	}
 	for _, line := range report.Windows {
 		list := book.Pools[line.Pool]
-		if line.Last != 0 {
+		if line.Last != 0 || line.Overlap {
 			list = rememberWindow(list, bookWindow{Start: line.Reset - week, End: line.Reset, amount: line.amount})
 		}
 		for _, prior := range line.Previous {
@@ -804,17 +810,28 @@ func observedAmount(current, saved amount) amount {
 	savedValid := validAmount(saved)
 	if !savedValid {
 		if currentValid {
+			if current.Overlap {
+				current.Incomplete = true
+			}
 			return current
 		}
 		return amount{}
 	}
 	if !currentValid {
+		if saved.Overlap {
+			saved.Incomplete = true
+		}
 		return saved
 	}
+	chosen := current
 	if saved.total() > current.total() || saved.total() == current.total() && saved.Unpriced > current.Unpriced {
-		return saved
+		chosen = saved
 	}
-	return current
+	if current.Overlap || saved.Overlap {
+		chosen.Overlap = true
+		chosen.Incomplete = true
+	}
+	return chosen
 }
 
 func rememberWindow(list []bookWindow, entry bookWindow) []bookWindow {
@@ -864,12 +881,28 @@ func (dirs paths) collect(member membership, login string, pools []reading, call
 			current = prior.Start
 		}
 		for _, row := range calls {
-			model := familyID(row.Model)
-			if !readingAcceptsModel(pool, pools, model) {
-				continue
-			}
 			at := row.At.UnixMilli()
 			if at < member.Permit.usageFrom() || at > report.At || at >= pool.Reset {
+				continue
+			}
+			model := familyID(row.Model)
+			if !readingAcceptsModel(pool, pools, model) {
+				if anyReadingAcceptsModel(pools, model) {
+					continue
+				}
+				if at >= start {
+					line.Overlap = true
+					line.Incomplete = true
+					verified = true
+				} else {
+					for index, prior := range line.Previous {
+						if prior.Start <= at && at < prior.End {
+							line.Previous[index].Overlap = true
+							line.Previous[index].Incomplete = true
+							verified = true
+						}
+					}
+				}
 				continue
 			}
 			if at >= start {
@@ -932,9 +965,9 @@ func (dirs paths) collect(member membership, login string, pools []reading, call
 			prior := &line.Previous[index]
 			prior.amount = observedAmount(prior.amount, cached[index])
 			prior.Incomplete = prior.Start < member.Permit.usageFrom() || prior.Overlap
-			verified = verified || prior.total() > 0 || prior.Unpriced > 0
+			verified = verified || prior.total() > 0 || prior.Unpriced > 0 || prior.Overlap
 		}
-		if line.Last != 0 || slices.ContainsFunc(line.Previous, func(prior closed) bool { return prior.total() > 0 || prior.Unpriced > 0 }) {
+		if line.Last != 0 || line.Overlap || slices.ContainsFunc(line.Previous, func(prior closed) bool { return prior.total() > 0 || prior.Unpriced > 0 || prior.Overlap }) {
 			report.Windows = append(report.Windows, line)
 		}
 	}

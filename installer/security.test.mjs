@@ -1322,3 +1322,18 @@ test('install.sh rejects smuggled files/dotfiles/subdirs across all backends and
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test('build.sh and build.ps1 enforce manifest/v2 server readiness release gate', async () => {
+  const buildSh = await readFile(path.join(REPO_ROOT, 'build.sh'), 'utf8');
+  const buildPs1 = await readFile(path.join(REPO_ROOT, 'build.ps1'), 'utf8');
+
+  assert.match(buildSh, /--server-manifest-v2-ready/);
+  assert.match(buildSh, /--server-repo/);
+  assert.match(buildSh, /AGY_SERVER_MANIFEST_V2_READY/);
+  assert.match(buildSh, /go run \.\/cmd\/agy-release gate/);
+
+  assert.match(buildPs1, /\$ServerManifestV2Ready/);
+  assert.match(buildPs1, /\$ServerRepo/);
+  assert.match(buildPs1, /AGY_SERVER_MANIFEST_V2_READY/);
+  assert.match(buildPs1, /'run',\s*'\.\/cmd\/agy-release',\s*'gate'/);
+});
