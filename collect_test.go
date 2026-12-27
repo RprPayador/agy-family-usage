@@ -239,3 +239,267 @@ func TestExtractPoolModelsMultiPoolAttributionEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectMarksOverlapForUnlistedAndEmptyModelInCurrentWindow(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	dirs := testPaths(t)
+	grant := testPermit(now)
+	grant.From = now.Add(-14 * 24 * time.Hour).UnixMilli()
+	member := membership{redemption: redemption{Permit: grant, Upload: "upload-token"}}
+	reset := now.Add(3 * 24 * time.Hour).UnixMilli()
+	pools := []reading{
+		{Pool: "Gemini", Read: now.UnixMilli(), Reset: reset, Used: 12, Models: []string{"gemini-4-carbon"}},
+		{Pool: "Claude", Read: now.UnixMilli(), Reset: reset, Used: 8, Models: []string{"claude-opus-4-8"}},
+	}
+
+	for _, model := range []string{"mystery-new-model-9", ""} {
+		name := model
+		if name == "" {
+			name = "empty-model"
+		}
+		t.Run(name, func(t *testing.T) {
+			calls := map[string]call{
+				"unlisted": {
+					ID:     "unlisted",
+					Model:  model,
+					At:     now.Add(-time.Hour),
+					tokens: tokens{Input: 1000, Output: 500},
+				},
+			}
+			book := &bookFile{Binding: digest(member.Upload), Pools: map[string][]bookWindow{}}
+			report, _, err := dirs.collect(member, account, pools, calls, book, now)
+			if err != nil {
+				t.Fatalf("collect failed: %v", err)
+			}
+			if len(report.Windows) != 2 {
+				t.Fatalf("expected 2 windows, got %+v", report.Windows)
+			}
+			for _, w := range report.Windows {
+				if !w.Overlap || !w.Incomplete {
+					t.Fatalf("expected Overlap and Incomplete on pool %q, got %+v", w.Pool, w)
+				}
+				if w.Last != 0 || w.total() != 0 || w.totalTokens() != 0 || w.Unpriced != 0 || len(w.Buckets) != 0 || len(w.Models) != 0 {
+					t.Fatalf("unattributed call should not add usage to pool %q: %+v", w.Pool, w)
+				}
+			}
+			sanitized, ok := sanitizeSnapshotForUpload(report)
+			if !ok || !snapshotValid(sanitized) {
+				t.Fatalf("overlap-only snapshot failed upload validation: ok=%v snap=%+v", ok, report)
+			}
+
+			// book.update must retain overlap-only windows even when Last == 0,
+			// so a subsequent cycle carries Overlap & Incomplete into line.Previous.
+			book.update(report)
+			nextNow := time.UnixMilli(reset).Add(2 * time.Hour)
+			nextReset := nextNow.Add(7*24*time.Hour - 2*time.Hour).UnixMilli()
+			nextGrant := testPermit(nextNow)
+			nextGrant.From = grant.From
+			nextMember := membership{redemption: redemption{Permit: nextGrant, Upload: member.Upload}}
+			nextPools := []reading{
+				{Pool: "Gemini", Read: nextNow.UnixMilli(), Reset: nextReset, Used: 0, Models: []string{"gemini-4-carbon"}},
+				{Pool: "Claude", Read: nextNow.UnixMilli(), Reset: nextReset, Used: 0, Models: []string{"claude-opus-4-8"}},
+			}
+			nextReport, _, err := dirs.collect(nextMember, account, nextPools, map[string]call{}, book, nextNow)
+			if err != nil {
+				t.Fatalf("next-cycle collect failed: %v", err)
+			}
+			if len(nextReport.Windows) != 2 {
+				t.Fatalf("expected 2 windows carrying previous overlap, got %+v", nextReport.Windows)
+			}
+			for _, w := range nextReport.Windows {
+				if w.Overlap || len(w.Previous) != 1 || !w.Previous[0].Overlap || !w.Previous[0].Incomplete {
+					t.Fatalf("expected carried previous overlap for pool %q, got %+v", w.Pool, w)
+				}
+			}
+			if sanitizedNext, ok := sanitizeSnapshotForUpload(nextReport); !ok || !snapshotValid(sanitizedNext) {
+				t.Fatalf("next-cycle carried overlap snapshot failed validation: ok=%v snap=%+v", ok, nextReport)
+			}
+		})
+	}
+}
+
+func TestCollectMarksOverlapOnMultiPoolTie(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	dirs := testPaths(t)
+	grant := testPermit(now)
+	grant.From = now.Add(-14 * 24 * time.Hour).UnixMilli()
+	member := membership{redemption: redemption{Permit: grant, Upload: "upload-token"}}
+	reset := now.Add(3 * 24 * time.Hour).UnixMilli()
+	pools := []reading{
+		{Pool: "Claude", Read: now.UnixMilli(), Reset: reset, Used: 20, Models: []string{"claude-opus-4-8"}},
+		{Pool: "Claude & GPT", Read: now.UnixMilli(), Reset: reset, Used: 15, Models: []string{"claude-opus-4-8", "gpt-5.4"}},
+		{Pool: "Gemini", Read: now.UnixMilli(), Reset: reset, Used: 10, Models: []string{"gemini-4-carbon"}},
+	}
+	calls := map[string]call{
+		"tied": {
+			ID:     "tied",
+			Model:  "claude-opus-4-8",
+			At:     now.Add(-2 * time.Hour),
+			tokens: tokens{Input: 100000, Output: 50000},
+		},
+		"gemini": {
+			ID:     "gemini",
+			Model:  "gemini-4-carbon",
+			At:     now.Add(-time.Hour),
+			tokens: tokens{Input: 100000, Output: 50000},
+		},
+	}
+
+	report, _, err := dirs.collect(member, account, pools, calls, &bookFile{Pools: map[string][]bookWindow{}}, now)
+	if err != nil {
+		t.Fatalf("collect failed: %v", err)
+	}
+	if len(report.Windows) != 3 {
+		t.Fatalf("expected 3 windows, got %+v", report.Windows)
+	}
+	byPool := map[string]window{}
+	for _, w := range report.Windows {
+		byPool[w.Pool] = w
+	}
+	for _, name := range []string{"Claude", "Claude & GPT"} {
+		w := byPool[name]
+		if !w.Overlap || !w.Incomplete || w.Last != 0 || w.total() != 0 || w.Unpriced != 0 {
+			t.Fatalf("tied pool %q should only record Overlap/Incomplete: %+v", name, w)
+		}
+	}
+	// Third pool uniquely accepts gemini-4-carbon and also gets Overlap conservatively
+	// because the tied call cannot be attributed to any pool.
+	gemini := byPool["Gemini"]
+	if !gemini.Overlap || !gemini.Incomplete {
+		t.Fatalf("expected conservative Overlap/Incomplete on Gemini during tie, got %+v", gemini)
+	}
+	if gemini.Last != calls["gemini"].At.UnixMilli() || gemini.total() <= 0 || gemini.Unpriced != 0 {
+		t.Fatalf("expected Gemini attributed usage preserved alongside Overlap, got %+v", gemini)
+	}
+	if sanitized, ok := sanitizeSnapshotForUpload(report); !ok || !snapshotValid(sanitized) {
+		t.Fatalf("tie snapshot failed upload validation: ok=%v snap=%+v", ok, report)
+	}
+}
+
+func TestCollectMarksOverlapInPreviousWindowAndPreservesAcrossCacheMerge(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	dirs := testPaths(t)
+	grant := testPermit(now)
+	grant.From = now.Add(-21 * 24 * time.Hour).UnixMilli()
+	member := membership{redemption: redemption{Permit: grant, Upload: "upload-token"}}
+	reset := now.Add(3 * 24 * time.Hour).UnixMilli()
+	start := reset - week
+	priorStart := start - week
+	priorEnd := start
+
+	pools := []reading{
+		{Pool: "Gemini", Read: now.UnixMilli(), Reset: reset, Used: 10, Models: []string{"gemini-4-carbon"}},
+	}
+	book := &bookFile{
+		Binding: digest(member.Upload),
+		Pools: map[string][]bookWindow{
+			"Gemini": {{
+				Start: priorStart,
+				End:   priorEnd,
+				amount: amount{
+					Input:        25.0,
+					Output:       15.0,
+					InputTokens:  500000,
+					OutputTokens: 250000,
+				},
+			}},
+		},
+	}
+	calls := map[string]call{
+		"prior-unattributed": {
+			ID:     "prior-unattributed",
+			Model:  "brand-new-unlisted-model",
+			At:     time.UnixMilli(priorStart + 3600*1000),
+			tokens: tokens{Input: 10000, Output: 5000},
+		},
+	}
+
+	report, _, err := dirs.collect(member, account, pools, calls, book, now)
+	if err != nil {
+		t.Fatalf("collect failed: %v", err)
+	}
+	if len(report.Windows) != 1 {
+		t.Fatalf("expected 1 window, got %+v", report.Windows)
+	}
+	w := report.Windows[0]
+	if w.Overlap || w.Incomplete || w.Last != 0 {
+		t.Fatalf("current window should remain clean when unattributed call is in previous window: %+v", w)
+	}
+	if len(w.Previous) != 1 {
+		t.Fatalf("expected 1 previous window, got %+v", w.Previous)
+	}
+	prior := w.Previous[0]
+	if !prior.Overlap || !prior.Incomplete {
+		t.Fatalf("expected previous window to retain Overlap & Incomplete over higher cached amount: %+v", prior)
+	}
+	if prior.total() != 40.0 || prior.Unpriced != 0 {
+		t.Fatalf("expected higher cached amount preserved, got %+v", prior)
+	}
+	if sanitized, ok := sanitizeSnapshotForUpload(report); !ok || !snapshotValid(sanitized) {
+		t.Fatalf("previous-window overlap snapshot failed validation: ok=%v snap=%+v", ok, report)
+	}
+
+	// Verify book.update and observedAmount preserve Overlap in both merge directions.
+	book.update(report)
+	if got := book.Pools["Gemini"]; len(got) != 1 || !got[0].Overlap || !got[0].Incomplete || got[0].total() != 40.0 {
+		t.Fatalf("book.update lost Overlap when merging higher cached amount: %+v", got)
+	}
+	mergedFromSaved := observedAmount(amount{Input: 50}, amount{Input: 10, Overlap: true})
+	if !mergedFromSaved.Overlap || !mergedFromSaved.Incomplete || mergedFromSaved.total() != 50 {
+		t.Fatalf("observedAmount lost saved Overlap when current had higher total: %+v", mergedFromSaved)
+	}
+	mergedFromCurrent := observedAmount(amount{Input: 10, Overlap: true}, amount{Input: 50})
+	if !mergedFromCurrent.Overlap || !mergedFromCurrent.Incomplete || mergedFromCurrent.total() != 50 {
+		t.Fatalf("observedAmount lost current Overlap when saved had higher total: %+v", mergedFromCurrent)
+	}
+}
+
+func TestCollectIgnoresOutOfRangeUnattributedCallsAndOtherPoolCalls(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	dirs := testPaths(t)
+	grant := testPermit(now)
+	grant.From = now.Add(-14 * 24 * time.Hour).UnixMilli()
+	member := membership{redemption: redemption{Permit: grant, Upload: "upload-token"}}
+	reset := now.Add(3 * 24 * time.Hour).UnixMilli()
+	pools := []reading{
+		{Pool: "Gemini", Read: now.UnixMilli(), Reset: reset, Used: 10, Models: []string{"gemini-4-carbon"}},
+		{Pool: "Claude", Read: now.UnixMilli(), Reset: reset, Used: 5, Models: []string{"claude-opus-4-8"}},
+	}
+
+	// Out-of-range unattributed calls alone should yield noEvidence and never mark Overlap.
+	outOfRange := map[string]call{
+		"before-permit": {ID: "before-permit", Model: "unlisted-model", At: time.UnixMilli(grant.usageFrom() - 1), tokens: tokens{Input: 100}},
+		"after-now":     {ID: "after-now", Model: "unlisted-model", At: now.Add(time.Second), tokens: tokens{Input: 100}},
+		"at-reset":      {ID: "at-reset", Model: "unlisted-model", At: time.UnixMilli(reset), tokens: tokens{Input: 100}},
+	}
+	if _, _, err := dirs.collect(member, account, pools, outOfRange, &bookFile{Pools: map[string][]bookWindow{}}, now); err != noEvidence {
+		t.Fatalf("expected noEvidence for out-of-range unattributed calls, got %v", err)
+	}
+
+	// A call uniquely accepted by Gemini alongside out-of-range unattributed calls
+	// must NOT taint Gemini or emit an overlap window for Claude.
+	calls := map[string]call{
+		"before-permit": outOfRange["before-permit"],
+		"after-now":     outOfRange["after-now"],
+		"at-reset":      outOfRange["at-reset"],
+		"gemini-ok": {
+			ID:     "gemini-ok",
+			Model:  "gemini-4-carbon",
+			At:     now.Add(-time.Hour),
+			tokens: tokens{Input: 100000, Output: 50000},
+		},
+	}
+	report, _, err := dirs.collect(member, account, pools, calls, &bookFile{Pools: map[string][]bookWindow{}}, now)
+	if err != nil {
+		t.Fatalf("collect failed: %v", err)
+	}
+	if len(report.Windows) != 1 || report.Windows[0].Pool != "Gemini" {
+		t.Fatalf("expected only Gemini window, got %+v", report.Windows)
+	}
+	if report.Windows[0].Overlap || report.Windows[0].Incomplete {
+		t.Fatalf("Gemini window should not be marked Overlap/Incomplete: %+v", report.Windows[0])
+	}
+	if sanitized, ok := sanitizeSnapshotForUpload(report); !ok || !snapshotValid(sanitized) {
+		t.Fatalf("clean cross-pool snapshot failed validation: ok=%v snap=%+v", ok, report)
+	}
+}
