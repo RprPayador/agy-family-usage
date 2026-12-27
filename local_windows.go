@@ -195,6 +195,8 @@ func (dirs paths) unseal(_ string, raw []byte) ([]byte, error) {
 	return storageSealer(raw, false)
 }
 
+var createLockFile = windows.CreateFile
+
 func (dirs paths) openLockHandle(file string) (windows.Handle, error) {
 	if ensureDataDir(dirs.data) != nil {
 		return 0, invalidStorage
@@ -205,15 +207,21 @@ func (dirs paths) openLockHandle(file string) (windows.Handle, error) {
 		return 0, invalidStorage
 	}
 	open := func() (windows.Handle, error) {
-		return windows.CreateFile(
-			name,
-			windows.GENERIC_READ|windows.GENERIC_WRITE,
-			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
-			nil,
-			windows.OPEN_ALWAYS,
-			windows.FILE_ATTRIBUTE_NORMAL,
-			0,
-		)
+		var handle windows.Handle
+		err := retryIOConflict(func() error {
+			var openErr error
+			handle, openErr = createLockFile(
+				name,
+				windows.GENERIC_READ|windows.GENERIC_WRITE,
+				windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+				nil,
+				windows.OPEN_ALWAYS,
+				windows.FILE_ATTRIBUTE_NORMAL,
+				0,
+			)
+			return openErr
+		})
+		return handle, err
 	}
 	handle, err := open()
 	if errors.Is(err, windows.ERROR_PATH_NOT_FOUND) || errors.Is(err, os.ErrNotExist) {

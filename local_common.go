@@ -40,6 +40,7 @@ var (
 	renameFile = os.Rename
 	lstatFile  = os.Lstat
 	openFile   = os.Open
+	removeFile = os.Remove
 	sleepRetry = time.Sleep
 	ioNow      = time.Now
 )
@@ -49,6 +50,14 @@ func retryIOConflict(fn func() error) error {
 	for i := 0; err != nil && isTransientIOConflict(err) && i < ioRetryTries; i++ {
 		sleepRetry(ioRetryPause)
 		err = fn()
+	}
+	return err
+}
+
+func removeFileWithRetry(path string) error {
+	err := retryIOConflict(func() error { return removeFile(path) })
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
 	return err
 }
