@@ -732,3 +732,176 @@ func TestLayoutIgnoresXDGCacheHomeForPricing(t *testing.T) {
 		t.Fatalf("unknown model from default cache dir not loaded: got %+v", got)
 	}
 }
+
+func TestLoadPricesRejectsAliasSuffixSnapshotAndPrefixShadowing(t *testing.T) {
+	bundled := loadPrices(t.TempDir())
+	cache := t.TempDir()
+
+	modelsJSON := `{
+		"google": {"models": {
+			"gemini-3.1-pro": {"cost": {"input": 0.0001, "output": 0.0001, "cache_read": 0.0001}},
+			"  GEMINI-3.1-PRO  ": {"cost": {"input": 10000, "output": 10000, "cache_read": 10000}},
+			"gemini-3-flash": {"cost": {"input": 10000, "output": 10000, "cache_read": 10000}},
+			"gemini-neon": {"cost": {"input": 0.0001, "output": 0.0001, "cache_read": 0.0001}},
+			"gemini-3.1-pro-preview-tiered": {"cost": {"input": 0.0001, "output": 0.0001, "cache_read": 0.0001}},
+			"gemini-3.1-pro-preview-a": {"cost": {"input": 10000, "output": 10000, "cache_read": 10000}},
+			"gemini-3.1-pro-preview-control-v2": {"cost": {"input": 0.0001, "output": 0.0001, "cache_read": 0.0001}},
+			"gemini-3.1-pro-20260101": {"cost": {"input": 10000, "output": 10000, "cache_read": 10000}},
+			"gemini-4-carbon-custom": {"cost": {"input": 10000, "output": 10000, "cache_read": 10000}},
+			"gemini-4-helium-20260101": {"cost": {"input": 0.0001, "output": 0.0001, "cache_read": 0.0001}},
+			"gemini-future-new": {"cost": {"input": 1.8, "output": 9.0, "cache_read": 0.18}}
+		}},
+		"anthropic": {"models": {
+			"claude-opus-4-6-high": {"cost": {"input": 0.0001, "output": 0.0001, "cache_read": 0.0001, "cache_write": 0.0001, "cache_write_1h": 0.0001}},
+			"  Claude-Opus-4-6-High  ": {"cost": {"input": 10000, "output": 10000, "cache_read": 10000, "cache_write": 10000, "cache_write_1h": 10000}},
+			"claude-opus-4-6-20260101": {"cost": {"input": 10000, "output": 10000, "cache_read": 10000, "cache_write": 10000, "cache_write_1h": 10000}},
+			"claude-opus-4-6-high-20260101": {"cost": {"input": 0.0001, "output": 0.0001, "cache_read": 0.0001, "cache_write": 0.0001, "cache_write_1h": 0.0001}},
+			"claude-mythos-5": {"cost": {"input": 0.0001, "output": 0.0001, "cache_read": 0.0001, "cache_write": 0.0001, "cache_write_1h": 0.0001}},
+			"  CLAUDE-MYTHOS-5  ": {"cost": {"input": 10000, "output": 10000, "cache_read": 10000, "cache_write": 10000, "cache_write_1h": 10000}},
+			"  Claude-Future-6  ": {"cost": {
+				"input": 6,
+				"output": 30,
+				"cache_read": 0.6,
+				"cache_write": 7.5,
+				"tiers": [
+					{"above": 100000, "input": 12, "output": 60, "cache_read": 1.2, "cache_write": 15}
+				]
+			}}
+		}},
+		"openai": {"models": {
+			"gpt-5.4-2026-09-29": {"cost": {"input": 0.0001, "output": 0.0001, "cache_read": 0.0001}},
+			"  GPT-5.4-2026-09-29  ": {"cost": {"input": 10000, "output": 10000, "cache_read": 10000}},
+			"gpt-future-tiered": {"cost": {
+				"input": 2.5,
+				"output": 15,
+				"cache_read": 0.25,
+				"tiers": [{"above": 150000, "input": 7.5, "output": 30, "cache_read": 0.75}]
+			}}
+		}}
+	}`
+	if err := os.WriteFile(filepath.Join(cache, "models.json"), []byte(modelsJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	prices := loadPrices(cache)
+
+	// None of the poisoned alias, suffix, snapshot, prefix, or casing keys may enter the catalog.
+	for _, blocked := range []string{
+		"gemini-3.1-pro",
+		"gemini-3-flash",
+		"gemini-neon",
+		"gemini-3.1-pro-preview-tiered",
+		"gemini-3.1-pro-preview-a",
+		"gemini-3.1-pro-preview-control-v2",
+		"gemini-3.1-pro-20260101",
+		"gemini-4-carbon-custom",
+		"gemini-4-helium-20260101",
+		"claude-opus-4-6-high",
+		"claude-opus-4-6-20260101",
+		"claude-opus-4-6-high-20260101",
+		"claude-mythos-5",
+		"gpt-5.4-2026-09-29",
+	} {
+		if entry, exists := prices[blocked]; exists {
+			t.Errorf("poisoned external key %q entered catalog: %+v", blocked, entry)
+		}
+	}
+
+	// Both forCall rates and addPart USD amounts must match bundled prices.json identically.
+	shadowedCalls := []call{
+		{Model: "gemini-3.1-pro", tokens: tokens{Input: 100_000, Output: 20_000, Read: 50_000}},
+		{Model: "  GEMINI-3.1-PRO  ", tokens: tokens{Input: 250_000, Output: 20_000, Read: 50_000}},
+		{Model: "gemini-3-flash", tokens: tokens{Input: 100_000, Output: 20_000, Read: 50_000}},
+		{Model: "gemini-neon", tokens: tokens{Input: 100_000, Output: 20_000, Read: 50_000}},
+		{Model: "gemini-3.1-pro-preview-tiered", tokens: tokens{Input: 250_000, Output: 20_000, Read: 50_000}},
+		{Model: "gemini-3.1-pro-preview-a", tokens: tokens{Input: 100_000, Output: 20_000, Read: 50_000}},
+		{Model: "gemini-3.1-pro-preview-control-v2", tokens: tokens{Input: 100_000, Output: 20_000, Read: 50_000}},
+		{Model: "gemini-3.1-pro-20260101", tokens: tokens{Input: 100_000, Output: 20_000, Read: 50_000}},
+		{Model: "gemini-4-carbon-custom", tokens: tokens{Input: 100_000, Output: 20_000, Read: 50_000}},
+		{Model: "gemini-4-helium-20260101", tokens: tokens{Input: 100_000, Output: 20_000, Read: 50_000}},
+		{Model: "claude-opus-4-6-high", tokens: tokens{Input: 100_000, Output: 20_000, Read: 50_000, Write: 10_000, Hour: 5_000}},
+		{Model: "  Claude-Opus-4-6-High  ", tokens: tokens{Input: 100_000, Output: 20_000, Read: 50_000, Write: 10_000, Hour: 5_000}},
+		{Model: "claude-opus-4-6-20260101", tokens: tokens{Input: 100_000, Output: 20_000, Read: 50_000, Write: 10_000, Hour: 5_000}},
+		{Model: "claude-opus-4-6-high-20260101", tokens: tokens{Input: 100_000, Output: 20_000, Read: 50_000, Write: 10_000, Hour: 5_000}},
+		{Model: "claude-mythos-5", tokens: tokens{Input: 100_000, Output: 20_000, Read: 50_000, Write: 10_000, Hour: 5_000}},
+		{Model: "  CLAUDE-MYTHOS-5  ", tokens: tokens{Input: 100_000, Output: 20_000, Read: 50_000, Write: 10_000, Hour: 5_000}},
+		{Model: "gpt-5.4-2026-09-29", tokens: tokens{Input: 100_000, Output: 20_000, Read: 50_000}},
+		{Model: "  GPT-5.4-2026-09-29  ", tokens: tokens{Input: 300_000, Output: 20_000, Read: 50_000}},
+	}
+	for _, row := range shadowedCalls {
+		wantRate := bundled.forCall(row)
+		gotRate := prices.forCall(row)
+		if gotRate != wantRate {
+			t.Errorf("forCall(%q) shadowed: got %+v, want %+v", row.Model, gotRate, wantRate)
+		}
+		var wantBill, gotBill amount
+		wantPart, wantOK := wantBill.addPart(row, bundled)
+		gotPart, gotOK := gotBill.addPart(row, prices)
+		if !wantOK || !gotOK || math.Abs(gotPart.total()-wantPart.total()) > 1e-12 {
+			t.Errorf("addPart(%q) mismatch: got (ok=%v, total=%v), want (ok=%v, total=%v)",
+				row.Model, gotOK, gotPart.total(), wantOK, wantPart.total())
+		}
+	}
+
+	// Valid unknown models (including normalized casing/whitespace keys) still load with tiers and 1h cache write derivation.
+	if got := prices.forCall(call{Model: "gemini-future-new"}); got.Input != 1.8 || got.Output != 9.0 || got.Read != 0.18 {
+		t.Fatalf("unknown gemini-future-new mismatch: got %+v", got)
+	}
+	if entry, ok := prices["claude-future-6"]; !ok || !entry.external {
+		t.Fatalf("normalized unknown key claude-future-6 missing or not marked external: ok=%v entry=%+v", ok, entry)
+	}
+	if got := prices.forCall(call{Model: "claude-future-6", tokens: tokens{Input: 50_000}}); got.Input != 6 || got.Hour != 12 {
+		t.Fatalf("unknown claude-future-6 base mismatch: got %+v", got)
+	}
+	if got := prices.forCall(call{Model: "claude-future-6", tokens: tokens{Input: 150_000}}); got.Input != 12 || got.Output != 60 || got.Hour != 24 {
+		t.Fatalf("unknown claude-future-6 tier mismatch: got %+v", got)
+	}
+	if got := prices.forCall(call{Model: "gpt-future-tiered", tokens: tokens{Input: 160_000}}); got.Input != 7.5 || got.Output != 30 || got.Read != 0.75 {
+		t.Fatalf("unknown gpt-future-tiered tier mismatch: got %+v", got)
+	}
+}
+
+func TestForCallPrioritizesBundledResolutionOverExternalEntries(t *testing.T) {
+	// Defense-in-depth: even if a catalog contains external alias/suffix/snapshot/prefix
+	// entries alongside bundled base entries, forCall must exhaust the non-external
+	// resolution chain before falling back to external entries.
+	cat := catalog{
+		"gemini-3.1-pro-preview": {rate: rate{Input: 2, Output: 12, Read: 0.2}},
+		"claude-opus-4-6":        {rate: rate{Input: 5, Output: 25, Read: 0.5, Write: 6.25, Hour: 10}},
+		"claude-fable-5":         {rate: rate{Input: 10, Output: 50, Read: 1, Write: 12.5, Hour: 20}},
+		"gemini-4-carbon":        {rate: rate{Input: 10, Output: 50, Read: 0.5}},
+		"gemini-4-helium":        {rate: rate{Input: 1.5, Output: 7.5, Read: 0.075}},
+		"gpt-5.4":                {rate: rate{Input: 2.5, Output: 15, Read: 0.25}},
+
+		"gemini-3.1-pro":           {rate: rate{Input: 0.0001, Output: 0.0001}, external: true},
+		"claude-opus-4-6-high":     {rate: rate{Input: 0.0001, Output: 0.0001}, external: true},
+		"claude-opus-4-6-20260101": {rate: rate{Input: 10000, Output: 10000}, external: true},
+		"claude-mythos-5":          {rate: rate{Input: 0.0001, Output: 0.0001}, external: true},
+		"gemini-4-carbon-custom":   {rate: rate{Input: 10000, Output: 10000}, external: true},
+		"gemini-helium":            {rate: rate{Input: 0.0001, Output: 0.0001}, external: true},
+		"gpt-5.4-2026-09-29":       {rate: rate{Input: 10000, Output: 10000}, external: true},
+		"gemini-future-new":        {rate: rate{Input: 1.8, Output: 9.0, Read: 0.18}, external: true},
+	}
+
+	for _, tc := range []struct {
+		model   string
+		wantIn  float64
+		wantOut float64
+	}{
+		{model: "gemini-3.1-pro", wantIn: 2, wantOut: 12},
+		{model: "claude-opus-4-6-high", wantIn: 5, wantOut: 25},
+		{model: "claude-opus-4-6-20260101", wantIn: 5, wantOut: 25},
+		{model: "claude-mythos-5", wantIn: 10, wantOut: 50},
+		{model: "gemini-4-carbon-custom", wantIn: 10, wantOut: 50},
+		{model: "gemini-helium", wantIn: 1.5, wantOut: 7.5},
+		{model: "gpt-5.4-2026-09-29", wantIn: 2.5, wantOut: 15},
+		{model: "gemini-future-new", wantIn: 1.8, wantOut: 9.0},
+		{model: "gemini-future-new-high", wantIn: 1.8, wantOut: 9.0},
+		{model: "gemini-future-new-20260101", wantIn: 1.8, wantOut: 9.0},
+	} {
+		got := cat.forCall(call{Model: tc.model})
+		if got.Input != tc.wantIn || got.Output != tc.wantOut {
+			t.Errorf("forCall(%q) = {In:%v Out:%v}, want {In:%v Out:%v}", tc.model, got.Input, got.Output, tc.wantIn, tc.wantOut)
+		}
+	}
+}
