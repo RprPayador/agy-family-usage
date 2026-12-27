@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -288,11 +289,18 @@ func TestLoadPricesPreservesTiersAcrossAllBundledTieredModels(t *testing.T) {
 		}
 	}
 
-	// Explicit non-empty external tiers must take precedence over bundled tiers.
+	// External models.json tiers must NOT override bundled models (e.g. gpt-5.4),
+	// while valid unknown models may still define explicit tiers.
 	explicitCache := t.TempDir()
 	explicitJSON := `{
 		"openai": {"models": {
 			"gpt-5.4": {"cost": {
+				"input": 2.5,
+				"output": 15,
+				"cache_read": 0.25,
+				"tiers": [{"above": 150000, "input": 7.5, "output": 30, "cache_read": 0.75}]
+			}},
+			"gpt-future-tiered": {"cost": {
 				"input": 2.5,
 				"output": 15,
 				"cache_read": 0.25,
@@ -304,9 +312,14 @@ func TestLoadPricesPreservesTiersAcrossAllBundledTieredModels(t *testing.T) {
 		t.Fatal(err)
 	}
 	explicitPrices := loadPrices(explicitCache)
-	gotExplicit := explicitPrices.forCall(call{Model: "gpt-5.4", tokens: tokens{Input: 160_000}})
-	if gotExplicit.Input != 7.5 || gotExplicit.Output != 30 || gotExplicit.Read != 0.75 {
-		t.Fatalf("external non-empty tiers did not override bundled tiers: got %+v", gotExplicit)
+	wantGPTAt160k := bundled.forCall(call{Model: "gpt-5.4", tokens: tokens{Input: 160_000}})
+	gotBundled := explicitPrices.forCall(call{Model: "gpt-5.4", tokens: tokens{Input: 160_000}})
+	if gotBundled != wantGPTAt160k {
+		t.Fatalf("external models.json overrode bundled gpt-5.4 tiers: got %+v, want %+v", gotBundled, wantGPTAt160k)
+	}
+	gotUnknownTier := explicitPrices.forCall(call{Model: "gpt-future-tiered", tokens: tokens{Input: 160_000}})
+	if gotUnknownTier.Input != 7.5 || gotUnknownTier.Output != 30 || gotUnknownTier.Read != 0.75 {
+		t.Fatalf("unknown model explicit tiers not applied: got %+v", gotUnknownTier)
 	}
 }
 
@@ -472,6 +485,13 @@ func TestClaudeDynamicOneHourCacheWriteAndNonClaudeExclusion(t *testing.T) {
 				"cache_write": 2.5,
 				"cache_write_1h": 9.9
 			}},
+			"claude-future-explicit-1h": {"cost": {
+				"input": 2,
+				"output": 10,
+				"cache_read": 0.1,
+				"cache_write": 2.5,
+				"cache_write_1h": 9.9
+			}},
 			"claude-no-cache-write": {"cost": {
 				"input": 4,
 				"output": 20
@@ -507,23 +527,29 @@ func TestClaudeDynamicOneHourCacheWriteAndNonClaudeExclusion(t *testing.T) {
 		t.Fatalf("claude-future-200k >200k Hour = %v, want 12", over200kClaude.Hour)
 	}
 
-	// Overriding bundled claude-opus-5-6 input (4 -> 6) without cache_write_1h must NOT
-	// inherit stale bundled prev.Hour (8); must derive 2 * 6 = 12.
-	overriddenOpus := prices.forCall(call{Model: "claude-opus-5-6"})
-	if overriddenOpus.Hour != 12 {
-		t.Fatalf("overridden claude-opus-5-6 Hour = %v, want 12 (not stale 8)", overriddenOpus.Hour)
+	// Bundled claude-opus-5-6 must keep its authoritative bundled rates (4/20/0.2/5/8)
+	// and must not be overwritten by external models.json (6/30).
+	bundledOpus := prices.forCall(call{Model: "claude-opus-5-6"})
+	if bundledOpus.Input != 4 || bundledOpus.Output != 20 || bundledOpus.Hour != 8 {
+		t.Fatalf("external models.json overwrote bundled claude-opus-5-6: got %+v, want Input=4 Output=20 Hour=8", bundledOpus)
 	}
 
-	// Case-insensitive display/alias model lookup also derives 2 * Input.
+	// Case-insensitive display/alias model lookup also preserves bundled rates.
 	upperOpus := prices.forCall(call{Model: "Claude Opus 5.6 (High)"})
-	if upperOpus.Hour != 12 {
-		t.Fatalf("Claude Opus 5.6 (High) Hour = %v, want 12", upperOpus.Hour)
+	if upperOpus.Input != 4 || upperOpus.Hour != 8 {
+		t.Fatalf("Claude Opus 5.6 (High) = %+v, want Input=4 Hour=8", upperOpus)
 	}
 
-	// Explicit non-zero cache_write_1h from models.json must take precedence over 2 * Input.
-	explicitSonnet := prices.forCall(call{Model: "claude-sonnet-5-6"})
-	if explicitSonnet.Hour != 9.9 {
-		t.Fatalf("explicit cache_write_1h overridden: got %v, want 9.9", explicitSonnet.Hour)
+	// Bundled claude-sonnet-5-6 must keep bundled cache_write_1h (4), not external 9.9.
+	bundledSonnet := prices.forCall(call{Model: "claude-sonnet-5-6"})
+	if bundledSonnet.Hour != 4 {
+		t.Fatalf("external models.json overwrote bundled claude-sonnet-5-6 Hour: got %v, want 4", bundledSonnet.Hour)
+	}
+
+	// Explicit non-zero cache_write_1h on an unknown Claude model must take precedence over 2 * Input.
+	explicitFuture := prices.forCall(call{Model: "claude-future-explicit-1h"})
+	if explicitFuture.Hour != 9.9 {
+		t.Fatalf("explicit cache_write_1h on unknown Claude model: got %v, want 9.9", explicitFuture.Hour)
 	}
 
 	// Claude model without cache_write must NOT derive cache_write_1h.
@@ -542,9 +568,24 @@ func TestClaudeDynamicOneHourCacheWriteAndNonClaudeExclusion(t *testing.T) {
 		t.Fatalf("gpt-6-astra >272k Hour = %v, want 25 (tier Write)", gptTier.Hour)
 	}
 
-	// Verify end-to-end USD calculation in addPart() with 1h cache write tokens.
+	// Verify end-to-end USD calculation in addPart() with 1h cache write tokens for
+	// both an unknown model (derived 2 * Input = 12) and a bundled model (8).
 	var bill amount
 	part, ok := bill.addPart(call{
+		Model: "claude-future-6",
+		tokens: tokens{
+			Input:  100_000,
+			Output: 10_000,
+			Write:  1_000_000,
+			Hour:   1_000_000,
+		},
+	}, prices)
+	// prompt = Input (100k) + Write (1M) = 1.1M > 100k tier (Input: 12, Output: 60, derived Hour: 24)
+	// Input: 0.1M * 12 = 1.2, Output: 0.01M * 60 = 0.6, Cache(1h): 1M * 24 = 24.0 -> total 25.8
+	if !ok || math.Abs(part.Cache-24.0) > 1e-9 || math.Abs(part.total()-25.8) > 1e-9 {
+		t.Fatalf("addPart 1h cache write mismatch (claude-future-6): ok=%v part=%+v", ok, part)
+	}
+	bundledPart, ok := bill.addPart(call{
 		Model: "claude-opus-5-6",
 		tokens: tokens{
 			Input:  100_000,
@@ -553,8 +594,141 @@ func TestClaudeDynamicOneHourCacheWriteAndNonClaudeExclusion(t *testing.T) {
 			Hour:   1_000_000,
 		},
 	}, prices)
-	// Input: 0.1M * 6 = 0.6, Output: 0.01M * 30 = 0.3, Cache(1h): 1M * 12 = 12.0 -> total 12.9
-	if !ok || math.Abs(part.Cache-12.0) > 1e-9 || math.Abs(part.total()-12.9) > 1e-9 {
-		t.Fatalf("addPart 1h cache write mismatch: ok=%v part=%+v", ok, part)
+	// Input: 0.1M * 4 = 0.4, Output: 0.01M * 20 = 0.2, Cache(1h): 1M * 8 = 8.0 -> total 8.6
+	if !ok || math.Abs(bundledPart.Cache-8.0) > 1e-9 || math.Abs(bundledPart.total()-8.6) > 1e-9 {
+		t.Fatalf("addPart 1h cache write mismatch (bundled claude-opus-5-6): ok=%v part=%+v", ok, bundledPart)
+	}
+}
+
+func TestLoadPricesBundledPrecedenceOverExternalModels(t *testing.T) {
+	bundled := loadPrices(t.TempDir())
+	cache := t.TempDir()
+
+	// Write an external models.json that attempts to poison known bundled models
+	// with valid-range extreme rates (0.0001 and 10000), altered cache rates, and
+	// altered tiers, alongside valid and invalid unknown models.
+	modelsJSON := `{
+		"google": {"models": {
+			"gemini-4-neon": {"cost": {"input": 0.0001, "output": 0.0001, "cache_read": 0.0001}},
+			"gemini-3.1-pro-preview": {"cost": {
+				"input": 10000,
+				"output": 10000,
+				"cache_read": 10000,
+				"tiers": [{"input": 0.0001, "output": 0.0001, "tier": {"size": 1000, "type": "context"}}]
+			}},
+			"gemini-future-new": {"cost": {"input": 1.8, "output": 9.0, "cache_read": 0.18}}
+		}},
+		"anthropic": {"models": {
+			"claude-opus-5-6": {"cost": {"input": 0.0001, "output": 0.0001, "cache_read": 0.0001, "cache_write": 0.0001, "cache_write_1h": 0.0001}},
+			"claude-sonnet-5": {"cost": {"input": 10000, "output": 10000, "cache_read": 10000, "cache_write": 10000, "cache_write_1h": 10000}},
+			"claude-future-new": {"cost": {"input": 3.5, "output": 17.5, "cache_read": 0.35, "cache_write": 4.375}},
+			"claude-future-invalid": {"cost": {"input": 50000, "output": 50000}}
+		}},
+		"openai": {"models": {
+			"gpt-5.4": {"cost": {
+				"input": 0.0001,
+				"output": 0.0001,
+				"cache_read": 0.0001,
+				"tiers": [{"above": 1000, "input": 0.0001, "output": 0.0001, "cache_read": 0.0001}]
+			}},
+			"gpt-future-new": {"cost": {"input": 2.2, "output": 11.0, "cache_read": 0.22}}
+		}}
+	}`
+	if err := os.WriteFile(filepath.Join(cache, "models.json"), []byte(modelsJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	prices := loadPrices(cache)
+
+	// Every known bundled model must match bundled prices.json exactly (base and tiered).
+	for _, tc := range []call{
+		{Model: "gemini-4-neon"},
+		{Model: "gemini-3.1-pro-preview", tokens: tokens{Input: 50_000}},
+		{Model: "gemini-3.1-pro-preview", tokens: tokens{Input: 250_000}},
+		{Model: "claude-opus-5-6"},
+		{Model: "claude-sonnet-5"},
+		{Model: "gpt-5.4", tokens: tokens{Input: 50_000}},
+		{Model: "gpt-5.4", tokens: tokens{Input: 300_000}},
+	} {
+		want := bundled.forCall(tc)
+		got := prices.forCall(tc)
+		if got != want {
+			t.Errorf("bundled model %s (input=%d) was altered by models.json: got %+v, want %+v", tc.Model, tc.Input, got, want)
+		}
+	}
+
+	// Valid unknown models must still be supplemented from models.json.
+	if got := prices.forCall(call{Model: "gemini-future-new"}); got.Input != 1.8 || got.Output != 9.0 || got.Read != 0.18 {
+		t.Fatalf("unknown gemini-future-new not loaded: got %+v", got)
+	}
+	if got := prices.forCall(call{Model: "claude-future-new"}); got.Input != 3.5 || got.Output != 17.5 || got.Read != 0.35 || got.Write != 4.375 || got.Hour != 7.0 {
+		t.Fatalf("unknown claude-future-new not loaded: got %+v", got)
+	}
+	if got := prices.forCall(call{Model: "gpt-future-new"}); got.Input != 2.2 || got.Output != 11.0 || got.Read != 0.22 {
+		t.Fatalf("unknown gpt-future-new not loaded: got %+v", got)
+	}
+
+	// Invalid unknown models must still be rejected.
+	if got := prices.forCall(call{Model: "claude-future-invalid"}); got != (rate{}) {
+		t.Fatalf("invalid unknown model should be rejected, got %+v", got)
+	}
+}
+
+func TestLayoutIgnoresXDGCacheHomeForPricing(t *testing.T) {
+	home := t.TempDir()
+	xdgCache := t.TempDir()
+
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+		t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+	} else {
+		t.Setenv("HOME", home)
+	}
+	t.Setenv("AGY_FAMILY_USAGE_DATA", "")
+	t.Setenv("XDG_CACHE_HOME", xdgCache)
+
+	// Place a poisoned models.json under XDG_CACHE_HOME/magpie.
+	xdgMagpie := filepath.Join(xdgCache, "magpie")
+	if err := os.MkdirAll(xdgMagpie, 0700); err != nil {
+		t.Fatal(err)
+	}
+	xdgModels := `{"google":{"models":{"gemini-4-neon":{"cost":{"input":0.0001,"output":0.0001}},"gemini-xdg-injected":{"cost":{"input":1.23,"output":4.56}}}}}`
+	if err := os.WriteFile(filepath.Join(xdgMagpie, "models.json"), []byte(xdgModels), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	dirs, err := layout()
+	if err != nil {
+		t.Fatalf("layout() failed: %v", err)
+	}
+	wantCache := filepath.Join(home, ".cache", "magpie")
+	if dirs.cache != wantCache {
+		t.Fatalf("layout().cache = %q, want %q (must ignore XDG_CACHE_HOME)", dirs.cache, wantCache)
+	}
+
+	// loadPrices(dirs.cache) must not read the XDG_CACHE_HOME models.json.
+	pricesWithoutDefault := loadPrices(dirs.cache)
+	if got := pricesWithoutDefault.forCall(call{Model: "gemini-xdg-injected"}); got != (rate{}) {
+		t.Fatalf("loadPrices(dirs.cache) unexpectedly read XDG_CACHE_HOME models.json: got %+v", got)
+	}
+
+	// Placing models.json in the fixed default cache dir supplements unknown models
+	// while still refusing to overwrite bundled models.
+	if err := os.MkdirAll(wantCache, 0700); err != nil {
+		t.Fatal(err)
+	}
+	defaultModels := `{"google":{"models":{"gemini-4-neon":{"cost":{"input":0.0001,"output":0.0001}},"gemini-default-cache-new":{"cost":{"input":2.1,"output":10.5,"cache_read":0.21}}}}}`
+	if err := os.WriteFile(filepath.Join(wantCache, "models.json"), []byte(defaultModels), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	pricesWithDefault := loadPrices(dirs.cache)
+	bundledNeon := baseBundledPrices().forCall(call{Model: "gemini-4-neon"})
+	if got := pricesWithDefault.forCall(call{Model: "gemini-4-neon"}); got != bundledNeon {
+		t.Fatalf("default cache models.json overwrote bundled gemini-4-neon: got %+v, want %+v", got, bundledNeon)
+	}
+	if got := pricesWithDefault.forCall(call{Model: "gemini-default-cache-new"}); got.Input != 2.1 || got.Output != 10.5 || got.Read != 0.21 {
+		t.Fatalf("unknown model from default cache dir not loaded: got %+v", got)
 	}
 }

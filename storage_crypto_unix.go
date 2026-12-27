@@ -45,6 +45,21 @@ type storageKeyStore interface {
 	deleteKey(dataDir string) error
 }
 
+// lockedStorageKeyStore is an optional interface implemented by keystores that
+// need to know whether acquireStorageKeyLock(dataDir) is already held by the
+// caller (for example, to backfill backend metadata without re-acquiring the
+// non-reentrant storageKeyCreateMu mutex).
+type lockedStorageKeyStore interface {
+	loadKeyLocked(dataDir string) ([]byte, error)
+}
+
+func loadKeyFromStoreLocked(store storageKeyStore, dataDir string) ([]byte, error) {
+	if lockedStore, ok := store.(lockedStorageKeyStore); ok {
+		return lockedStore.loadKeyLocked(dataDir)
+	}
+	return store.loadKey(dataDir)
+}
+
 var (
 	unixKeyStoreMu     sync.RWMutex
 	storageKeyCreateMu sync.Mutex
@@ -364,11 +379,11 @@ func getOrCreateMasterKeyLocked(dataDir string) ([]byte, error) {
 	if store == nil {
 		return nil, invalidStorage
 	}
-	key, err := store.loadKey(dataDir)
+	key, err := loadKeyFromStoreLocked(store, dataDir)
 	if errors.Is(err, errKeyNotFound) {
 		key, err = store.createKey(dataDir)
 		if errors.Is(err, errKeyExists) {
-			key, err = store.loadKey(dataDir)
+			key, err = loadKeyFromStoreLocked(store, dataDir)
 		}
 	}
 	if err != nil {

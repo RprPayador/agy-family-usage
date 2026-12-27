@@ -7,7 +7,10 @@ GITHUB_RELEASE_BASE="https://github.com/RprPayador/agy-family-usage/releases/dow
 
 # Official 32-byte Ed25519 public key (hex) matching build.ps1 UpdatePublicKey.
 OFFICIAL_PUBLIC_KEY="3878f705a8b1f3c95e4b1436de7f3092c5d61b46d2a039bf8011835ef786da2e"
-MANIFEST_SCHEMA="agy-family-usage/manifest/v1"
+MANIFEST_SCHEMA_V1="agy-family-usage/manifest/v1"
+MANIFEST_SCHEMA_V2="agy-family-usage/manifest/v2"
+MANIFEST_SCHEMA="$MANIFEST_SCHEMA_V2"
+MANIFEST_V2_MIN_VERSION="0.4.23"
 MANIFEST_CLIENT="agy"
 MAX_DOWNLOAD_BYTES=67108864   # 64 MiB (aligned with internal/update/release.go Limit)
 MAX_MANIFEST_BYTES=32768      # 32 KiB (aligned with internal/update/manifest.go)
@@ -347,18 +350,43 @@ verify_manifest_with_node() {
   local expected_platform="$3"
   local pub_hex="$4"
   local work_dir="${5:-}"
-  node - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$work_dir" <<'JS'
+  node - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA_V1" "$MANIFEST_SCHEMA_V2" "$MANIFEST_V2_MIN_VERSION" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$work_dir" <<'JS'
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
-const [payloadDir, expectedVersion, expectedPlatform, pubHexRaw, schema, client, maxManifestStr, maxFileStr, workDir] = process.argv.slice(2);
+const [payloadDir, expectedVersion, expectedPlatform, pubHexRaw, schemaV1, schemaV2, v2MinVer, client, maxManifestStr, maxFileStr, workDir] = process.argv.slice(2);
 const maxManifest = Number(maxManifestStr);
 const maxFile = Number(maxFileStr);
 const pubHex = pubHexRaw.trim().toLowerCase();
 if (!/^[a-f0-9]{64}$/.test(pubHex)) {
   console.error('内嵌 Ed25519 公钥格式无效');
   process.exit(1);
+}
+function parseVer(v) {
+  if (typeof v !== 'string') return null;
+  const parts = v.split('.');
+  if (parts.length !== 3) return null;
+  const nums = [];
+  for (const p of parts) {
+    if (!p || p.length > 6 || !/^\d+$/.test(p)) return null;
+    const n = Number.parseInt(p, 10);
+    if (!Number.isSafeInteger(n) || n < 0 || String(n) !== p) return null;
+    nums.push(n);
+  }
+  return nums;
+}
+function v1Allowed(ver, minVer) {
+  const v = parseVer(ver);
+  if (!v) return false;
+  const cutoff = (minVer || '').trim();
+  if (!cutoff) return true;
+  const mv = parseVer(cutoff);
+  if (!mv) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (v[i] !== mv[i]) return v[i] < mv[i];
+  }
+  return false;
 }
 const manifestPath = path.join(payloadDir, 'manifest.json');
 let mst;
@@ -369,8 +397,12 @@ if (!mst.isFile() || mst.isSymbolicLink() || mst.size <= 0 || mst.size > maxMani
 }
 let m;
 try { m = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); } catch { console.error('manifest.json JSON 解析失败'); process.exit(1); }
-if (!m || typeof m !== 'object' || Array.isArray(m) || m.schema !== schema || m.client !== client || m.version !== expectedVersion || m.platform !== expectedPlatform) {
+if (!m || typeof m !== 'object' || Array.isArray(m) || (m.schema !== schemaV2 && m.schema !== schemaV1) || m.client !== client || !parseVer(m.version) || m.version !== expectedVersion || m.platform !== expectedPlatform) {
   console.error('manifest.json 元数据不匹配');
+  process.exit(1);
+}
+if (m.schema === schemaV1 && !v1Allowed(m.version, v2MinVer)) {
+  console.error(`manifest.json 版本 ${m.version} 已强制要求 ${schemaV2}，已拒绝 ${schemaV1} 清单`);
   process.exit(1);
 }
 if (typeof m.manifestHash !== 'string' || !/^[a-fA-F0-9]{64}$/.test(m.manifestHash)) {
@@ -393,19 +425,45 @@ for (const req of required) {
   }
 }
 const names = Object.keys(m.files).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-const resolvedBase = path.resolve(payloadDir);
+if (names.length === 0 || names.length > 64) {
+  console.error('manifest.json files 清单为空或条目数超限');
+  process.exit(1);
+}
 const mh = crypto.createHash('sha256');
-let exeSha = '';
 for (const name of names) {
   if (!name || name.includes('/') || name.includes('\\') || name.includes('..') || name.includes('\0')) {
     console.error(`非法文件名: ${name}`);
     process.exit(1);
   }
   const entry = m.files[name];
-  if (!entry || !Number.isInteger(entry.size) || entry.size <= 0 || typeof entry.sha256 !== 'string' || !/^[a-fA-F0-9]{64}$/.test(entry.sha256)) {
+  if (!entry || !Number.isInteger(entry.size) || entry.size <= 0 || entry.size > maxFile || typeof entry.sha256 !== 'string' || !/^[a-fA-F0-9]{64}$/.test(entry.sha256)) {
     console.error(`文件条目无效: ${name}`);
     process.exit(1);
   }
+  mh.update(`${name}:${entry.size}:${entry.sha256.toLowerCase()}\n`, 'utf8');
+}
+const computed = mh.digest('hex').toLowerCase();
+if (computed !== m.manifestHash.toLowerCase()) {
+  console.error('manifestHash 校验失败');
+  process.exit(1);
+}
+const exeSha = m.files['agy-usage'].sha256.toLowerCase();
+const msgText = m.schema === schemaV2
+  ? `${schemaV2}\n${m.client}\n${m.version}\n${expectedPlatform}\n${exeSha}\n${computed}\n`
+  : `${schemaV1}\n${m.client}\n${m.version}\n${exeSha}\n${computed}\n`;
+const msg = Buffer.from(msgText, 'utf8');
+const pub = crypto.createPublicKey({
+  key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(pubHex, 'hex')]),
+  format: 'der',
+  type: 'spki',
+});
+if (!crypto.verify(null, msg, pub, Buffer.from(m.signature.trim(), 'hex'))) {
+  console.error('Ed25519 签名验证失败');
+  process.exit(1);
+}
+const resolvedBase = path.resolve(payloadDir);
+for (const name of names) {
+  const entry = m.files[name];
   const full = path.resolve(payloadDir, name);
   if (!full.startsWith(resolvedBase + path.sep)) {
     console.error(`文件路径越界: ${name}`);
@@ -423,13 +481,6 @@ for (const name of names) {
     console.error(`文件 SHA-256 不匹配: ${name}`);
     process.exit(1);
   }
-  if (name === 'agy-usage') exeSha = sum;
-  mh.update(`${name}:${st.size}:${sum}\n`, 'utf8');
-}
-const computed = mh.digest('hex').toLowerCase();
-if (computed !== m.manifestHash.toLowerCase()) {
-  console.error('manifestHash 校验失败');
-  process.exit(1);
 }
 const expectedSet = new Set([...names, 'manifest.json']);
 const optionalDocSet = new Set(['README.md', 'LICENSE']);
@@ -462,16 +513,6 @@ if (actualSet.size !== expectedSet.size) {
   console.error(`解压目录文件集合与 manifest.json 不一致，缺少文件: ${missing.join(', ')}`);
   process.exit(1);
 }
-const msg = Buffer.from(`${schema}\n${m.client}\n${m.version}\n${exeSha}\n${computed}\n`, 'utf8');
-const pub = crypto.createPublicKey({
-  key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(pubHex, 'hex')]),
-  format: 'der',
-  type: 'spki',
-});
-if (!crypto.verify(null, msg, pub, Buffer.from(m.signature.trim(), 'hex'))) {
-  console.error('Ed25519 签名验证失败');
-  process.exit(1);
-}
 if (workDir) {
   const verifiedList = [...expectedSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   fs.writeFileSync(path.join(workDir, 'verified-files.txt'), verifiedList.join('\n') + '\n', 'utf8');
@@ -487,15 +528,43 @@ verify_manifest_with_python() {
   local pub_hex="$4"
   local use_openssl="${5:-0}"
   local work_dir="$6"
-  python3 - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$use_openssl" "$work_dir" <<'PY'
+  python3 - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA_V1" "$MANIFEST_SCHEMA_V2" "$MANIFEST_V2_MIN_VERSION" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$use_openssl" "$work_dir" <<'PY'
 import hashlib, json, os, re, stat, sys
 
-payload_dir, expected_ver, expected_plat, pub_hex, schema, client, max_m, max_f, use_openssl, work_dir = sys.argv[1:11]
+payload_dir, expected_ver, expected_plat, pub_hex, schema_v1, schema_v2, v2_min_ver, client, max_m, max_f, use_openssl, work_dir = sys.argv[1:13]
 max_m, max_f = int(max_m), int(max_f)
 pub_hex = pub_hex.strip().lower()
 if not re.fullmatch(r'[a-f0-9]{64}', pub_hex):
     sys.stderr.write('内嵌 Ed25519 公钥格式无效\n')
     sys.exit(1)
+
+def parse_ver(v):
+    if not isinstance(v, str):
+        return None
+    parts = v.split('.')
+    if len(parts) != 3:
+        return None
+    nums = []
+    for p in parts:
+        if not p or len(p) > 6 or not p.isdigit():
+            return None
+        n = int(p)
+        if n < 0 or str(n) != p:
+            return None
+        nums.append(n)
+    return tuple(nums)
+
+def v1_allowed(ver, min_ver):
+    v = parse_ver(ver)
+    if v is None:
+        return False
+    cutoff = (min_ver or '').strip()
+    if not cutoff:
+        return True
+    mv = parse_ver(cutoff)
+    if mv is None:
+        return False
+    return v < mv
 
 mpath = os.path.join(payload_dir, 'manifest.json')
 try:
@@ -514,8 +583,12 @@ except Exception:
     sys.stderr.write('manifest.json JSON 解析失败\n')
     sys.exit(1)
 
-if not isinstance(m, dict) or m.get('schema') != schema or m.get('client') != client or m.get('version') != expected_ver or m.get('platform') != expected_plat:
+m_schema = m.get('schema') if isinstance(m, dict) else None
+if not isinstance(m, dict) or m_schema not in (schema_v2, schema_v1) or m.get('client') != client or parse_ver(m.get('version')) is None or m.get('version') != expected_ver or m.get('platform') != expected_plat:
     sys.stderr.write('manifest.json 元数据不匹配\n')
+    sys.exit(1)
+if m_schema == schema_v1 and not v1_allowed(expected_ver, v2_min_ver):
+    sys.stderr.write(f'manifest.json 版本 {expected_ver} 已强制要求 {schema_v2}，已拒绝 {schema_v1} 清单\n')
     sys.exit(1)
 
 mhash = m.get('manifestHash', '')
@@ -528,8 +601,8 @@ if not isinstance(sig_hex, str) or not re.fullmatch(r'[a-fA-F0-9]{128}', sig_hex
     sys.exit(1)
 
 files = m.get('files')
-if not isinstance(files, dict) or not files:
-    sys.stderr.write('manifest.json files 缺失\n')
+if not isinstance(files, dict) or not files or len(files) > 64:
+    sys.stderr.write('manifest.json files 缺失或条目数超限\n')
     sys.exit(1)
 
 for req in ('agy-usage', 'hooks.json', 'mcp_config.json', 'plugin.json'):
@@ -537,9 +610,7 @@ for req in ('agy-usage', 'hooks.json', 'mcp_config.json', 'plugin.json'):
         sys.stderr.write(f'manifest.json 缺少必选文件: {req}\n')
         sys.exit(1)
 
-base_real = os.path.realpath(payload_dir)
 mh = hashlib.sha256()
-exe_sha = ''
 names = sorted(files.keys())
 for name in names:
     if not name or '/' in name or '\\' in name or '..' in name or '\x00' in name:
@@ -551,80 +622,25 @@ for name in names:
         sys.exit(1)
     exp_size = entry.get('size')
     exp_sha = entry.get('sha256', '')
-    if not isinstance(exp_size, int) or isinstance(exp_size, bool) or exp_size <= 0 or not isinstance(exp_sha, str) or not re.fullmatch(r'[a-fA-F0-9]{64}', exp_sha):
+    if not isinstance(exp_size, int) or isinstance(exp_size, bool) or exp_size <= 0 or exp_size > max_f or not isinstance(exp_sha, str) or not re.fullmatch(r'[a-fA-F0-9]{64}', exp_sha):
         sys.stderr.write(f'文件条目无效: {name}\n')
         sys.exit(1)
-    full = os.path.join(payload_dir, name)
-    try:
-        st = os.lstat(full)
-    except OSError:
-        sys.stderr.write(f'缺少文件: {name}\n')
-        sys.exit(1)
-    if not stat.S_ISREG(st.st_mode) or st.st_size != exp_size or st.st_size > max_f:
-        sys.stderr.write(f'文件类型或大小不匹配: {name}\n')
-        sys.exit(1)
-    if os.path.realpath(full) != os.path.join(base_real, name):
-        sys.stderr.write(f'文件路径越界: {name}\n')
-        sys.exit(1)
-    h = hashlib.sha256()
-    total = 0
-    with open(full, 'rb') as f:
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_f:
-                sys.stderr.write(f'文件大小超限: {name}\n')
-                sys.exit(1)
-            h.update(chunk)
-    actual_sha = h.hexdigest().lower()
-    if total != exp_size or actual_sha != exp_sha.lower():
-        sys.stderr.write(f'文件 SHA-256 不匹配: {name}\n')
-        sys.exit(1)
-    if name == 'agy-usage':
-        exe_sha = actual_sha
-    mh.update(f'{name}:{total}:{actual_sha}\n'.encode('utf-8'))
+    mh.update(f'{name}:{exp_size}:{exp_sha.lower()}\n'.encode('utf-8'))
 
 computed = mh.hexdigest().lower()
 if computed != mhash.lower():
     sys.stderr.write('manifestHash 校验失败\n')
     sys.exit(1)
 
+exe_sha = files['agy-usage']['sha256'].lower()
+if m_schema == schema_v2:
+    msg = f'{schema_v2}\n{client}\n{expected_ver}\n{expected_plat}\n{exe_sha}\n{computed}\n'.encode('utf-8')
+else:
+    msg = f'{schema_v1}\n{client}\n{expected_ver}\n{exe_sha}\n{computed}\n'.encode('utf-8')
+
 expected_set = set(names)
 expected_set.add('manifest.json')
 optional_doc_set = {'README.md', 'LICENSE'}
-try:
-    dir_names = os.listdir(payload_dir)
-except OSError:
-    sys.stderr.write('无法读取解压目录\n')
-    sys.exit(1)
-actual_set = set()
-for dname in dir_names:
-    dfull = os.path.join(payload_dir, dname)
-    try:
-        dst = os.lstat(dfull)
-    except OSError:
-        sys.stderr.write(f'无法检查解压目录条目: {dname}\n')
-        sys.exit(1)
-    if stat.S_ISLNK(dst.st_mode):
-        sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的符号链接: {dname}\n')
-        sys.exit(1)
-    if stat.S_ISDIR(dst.st_mode):
-        sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的额外子目录: {dname}\n')
-        sys.exit(1)
-    if not stat.S_ISREG(dst.st_mode):
-        sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的非普通文件: {dname}\n')
-        sys.exit(1)
-    if dname not in expected_set and dname not in optional_doc_set:
-        sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的额外文件: {dname}\n')
-        sys.exit(1)
-    if dname in expected_set:
-        actual_set.add(dname)
-if actual_set != expected_set:
-    missing = sorted(expected_set - actual_set)
-    sys.stderr.write(f'解压目录文件集合与 manifest.json 不一致，缺少文件: {", ".join(missing)}\n')
-    sys.exit(1)
 
 def write_verified_list():
     if work_dir:
@@ -633,8 +649,74 @@ def write_verified_list():
             for item in sorted(expected_set):
                 lf.write(item + '\n')
 
-msg = f'{schema}\n{client}\n{expected_ver}\n{exe_sha}\n{computed}\n'.encode('utf-8')
+def verify_disk_files():
+    base_real = os.path.realpath(payload_dir)
+    for name in names:
+        entry = files[name]
+        exp_size = entry['size']
+        exp_sha = entry['sha256'].lower()
+        full = os.path.join(payload_dir, name)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            sys.stderr.write(f'缺少文件: {name}\n')
+            sys.exit(1)
+        if not stat.S_ISREG(st.st_mode) or st.st_size != exp_size or st.st_size > max_f:
+            sys.stderr.write(f'文件类型或大小不匹配: {name}\n')
+            sys.exit(1)
+        if os.path.realpath(full) != os.path.join(base_real, name):
+            sys.stderr.write(f'文件路径越界: {name}\n')
+            sys.exit(1)
+        h = hashlib.sha256()
+        total = 0
+        with open(full, 'rb') as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_f:
+                    sys.stderr.write(f'文件大小超限: {name}\n')
+                    sys.exit(1)
+                h.update(chunk)
+        actual_sha = h.hexdigest().lower()
+        if total != exp_size or actual_sha != exp_sha:
+            sys.stderr.write(f'文件 SHA-256 不匹配: {name}\n')
+            sys.exit(1)
+
+    try:
+        dir_names = os.listdir(payload_dir)
+    except OSError:
+        sys.stderr.write('无法读取解压目录\n')
+        sys.exit(1)
+    actual_set = set()
+    for dname in dir_names:
+        dfull = os.path.join(payload_dir, dname)
+        try:
+            dst = os.lstat(dfull)
+        except OSError:
+            sys.stderr.write(f'无法检查解压目录条目: {dname}\n')
+            sys.exit(1)
+        if stat.S_ISLNK(dst.st_mode):
+            sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的符号链接: {dname}\n')
+            sys.exit(1)
+        if stat.S_ISDIR(dst.st_mode):
+            sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的额外子目录: {dname}\n')
+            sys.exit(1)
+        if not stat.S_ISREG(dst.st_mode):
+            sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的非普通文件: {dname}\n')
+            sys.exit(1)
+        if dname not in expected_set and dname not in optional_doc_set:
+            sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的额外文件: {dname}\n')
+            sys.exit(1)
+        if dname in expected_set:
+            actual_set.add(dname)
+    if actual_set != expected_set:
+        missing = sorted(expected_set - actual_set)
+        sys.stderr.write(f'解压目录文件集合与 manifest.json 不一致，缺少文件: {", ".join(missing)}\n')
+        sys.exit(1)
 if use_openssl == '1':
+    verify_disk_files()
     msg_file = os.path.join(work_dir, 'msg.bin')
     with open(msg_file, 'wb') as f:
         f.write(msg)
@@ -649,6 +731,7 @@ sig_bytes = bytes.fromhex(sig_hex)
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     Ed25519PublicKey.from_public_bytes(pub_bytes).verify(sig_bytes, msg)
+    verify_disk_files()
     write_verified_list()
     print(f'{computed} {len(names)} python3-cryptography')
     sys.exit(0)
@@ -732,6 +815,7 @@ rhs = point_add(R, point_mul(k, A))
 if not point_equal(lhs, rhs):
     sys.stderr.write('Ed25519 签名验证失败\n')
     sys.exit(1)
+verify_disk_files()
 write_verified_list()
 print(f'{computed} {len(names)} python3-pure')
 PY
@@ -743,16 +827,46 @@ verify_manifest_with_perl() {
   local expected_platform="$3"
   local pub_hex="$4"
   local work_dir="${5:-}"
-  perl - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$work_dir" <<'PL'
+  perl - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA_V1" "$MANIFEST_SCHEMA_V2" "$MANIFEST_V2_MIN_VERSION" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$work_dir" <<'PL'
 use strict;
 use warnings;
 use Digest::SHA qw(sha256_hex sha512);
 use JSON::PP qw(decode_json);
 use Math::BigInt;
 
-my ($payload_dir, $exp_ver, $exp_plat, $pub_hex, $schema, $client, $max_m, $max_f, $work_dir) = @ARGV;
+my ($payload_dir, $exp_ver, $exp_plat, $pub_hex, $schema_v1, $schema_v2, $v2_min_ver, $client, $max_m, $max_f, $work_dir) = @ARGV;
 $pub_hex = lc($pub_hex);
 die "内嵌 Ed25519 公钥格式无效\n" unless $pub_hex =~ /^[a-f0-9]{64}$/;
+
+sub parse_ver {
+  my ($v) = @_;
+  return undef unless defined $v && !ref($v);
+  my @parts = split(/\./, $v, -1);
+  return undef unless @parts == 3;
+  my @nums;
+  for my $p (@parts) {
+    return undef if length($p) == 0 || length($p) > 6 || $p !~ /^[0-9]+$/;
+    my $n = int($p);
+    return undef if "$n" ne $p;
+    push @nums, $n;
+  }
+  return \@nums;
+}
+
+sub v1_allowed {
+  my ($ver, $min_ver) = @_;
+  my $v = parse_ver($ver);
+  return 0 unless defined $v;
+  $min_ver //= '';
+  $min_ver =~ s/^\s+|\s+$//g;
+  return 1 if $min_ver eq '';
+  my $mv = parse_ver($min_ver);
+  return 0 unless defined $mv;
+  for my $i (0..2) {
+    return ($v->[$i] < $mv->[$i] ? 1 : 0) if $v->[$i] != $mv->[$i];
+  }
+  return 0;
+}
 
 my $mpath = "$payload_dir/manifest.json";
 die "缺少 manifest.json\n" unless -e $mpath && !-l $mpath && -f $mpath;
@@ -766,11 +880,15 @@ close $mfh;
 
 my $m = eval { decode_json($mraw) };
 die "manifest.json JSON 解析失败\n" if $@ || ref($m) ne 'HASH';
+my $m_schema = $m->{schema} // '';
 die "manifest.json 元数据不匹配\n"
-  if ($m->{schema} // '') ne $schema
+  if ($m_schema ne $schema_v2 && $m_schema ne $schema_v1)
   || ($m->{client} // '') ne $client
+  || !defined(parse_ver($m->{version}))
   || ($m->{version} // '') ne $exp_ver
   || ($m->{platform} // '') ne $exp_plat;
+die "manifest.json 版本 $exp_ver 已强制要求 $schema_v2，已拒绝 $schema_v1 清单\n"
+  if $m_schema eq $schema_v1 && !v1_allowed($exp_ver, $v2_min_ver);
 
 my $mhash = lc($m->{manifestHash} // '');
 my $sig_hex = lc($m->{signature} // '');
@@ -779,13 +897,12 @@ die "manifestHash 格式无效\n" unless $mhash =~ /^[a-f0-9]{64}$/;
 die "signature 格式无效\n" unless $sig_hex =~ /^[a-f0-9]{128}$/;
 
 my $files = $m->{files};
-die "manifest.json files 缺失\n" unless ref($files) eq 'HASH' && keys(%$files) > 0;
+die "manifest.json files 缺失或条目数超限\n" unless ref($files) eq 'HASH' && keys(%$files) > 0 && keys(%$files) <= 64;
 for my $req ('agy-usage', 'hooks.json', 'mcp_config.json', 'plugin.json') {
   die "manifest.json 缺少必选文件: $req\n" unless exists $files->{$req};
 }
 
 my $mh_ctx = Digest::SHA->new(256);
-my $exe_sha = '';
 my @names = sort keys %$files;
 for my $name (@names) {
   die "非法文件名: $name\n" if !$name || $name =~ m{[/\\\x00]} || $name =~ /\.\./;
@@ -793,54 +910,17 @@ for my $name (@names) {
   die "文件条目无效: $name\n" unless ref($entry) eq 'HASH';
   my $esize = $entry->{size};
   my $esha = lc($entry->{sha256} // '');
-  die "文件条目无效: $name\n" unless defined($esize) && $esize =~ /^[1-9][0-9]*$/ && $esha =~ /^[a-f0-9]{64}$/;
-  my $full = "$payload_dir/$name";
-  die "缺少或非普通文件: $name\n" unless -e $full && !-l $full && -f $full;
-  my $asize = -s $full;
-  die "文件大小不匹配: $name\n" if $asize != $esize || $asize > $max_f;
-  open my $fh, '<:raw', $full or die "无法读取文件: $name\n";
-  my $fctx = Digest::SHA->new(256);
-  $fctx->addfile($fh);
-  close $fh;
-  my $asha = lc($fctx->hexdigest);
-  die "文件 SHA-256 不匹配: $name\n" if $asha ne $esha;
-  $exe_sha = $asha if $name eq 'agy-usage';
-  $mh_ctx->add("$name:$asize:$asha\n");
+  die "文件条目无效: $name\n" unless defined($esize) && $esize =~ /^[1-9][0-9]*$/ && $esize <= $max_f && $esha =~ /^[a-f0-9]{64}$/;
+  $mh_ctx->add("$name:$esize:$esha\n");
 }
 
 my $computed = lc($mh_ctx->hexdigest);
 die "manifestHash 校验失败\n" if $computed ne $mhash;
 
-my %expected_set = map { $_ => 1 } (@names, 'manifest.json');
-my %optional_doc_set = ('README.md' => 1, 'LICENSE' => 1);
-opendir(my $dh, $payload_dir) or die "无法读取解压目录\n";
-my @dir_entries = readdir($dh);
-closedir($dh);
-my %actual_set;
-for my $dname (@dir_entries) {
-  next if $dname eq '.' || $dname eq '..';
-  my $dfull = "$payload_dir/$dname";
-  lstat($dfull) or die "无法检查解压目录条目: $dname\n";
-  if (-l _) {
-    die "解压目录包含未在 manifest.json 中声明的符号链接: $dname\n";
-  }
-  if (-d _) {
-    die "解压目录包含未在 manifest.json 中声明的额外子目录: $dname\n";
-  }
-  if (!-f _) {
-    die "解压目录包含未在 manifest.json 中声明的非普通文件: $dname\n";
-  }
-  if (!exists $expected_set{$dname} && !exists $optional_doc_set{$dname}) {
-    die "解压目录包含未在 manifest.json 中声明的额外文件: $dname\n";
-  }
-  $actual_set{$dname} = 1 if exists $expected_set{$dname};
-}
-if (scalar(keys %actual_set) != scalar(keys %expected_set)) {
-  my @missing = sort grep { !exists $actual_set{$_} } keys %expected_set;
-  die "解压目录文件集合与 manifest.json 不一致，缺少文件: " . join(', ', @missing) . "\n";
-}
-
-my $msg = "$schema\n$client\n$exp_ver\n$exe_sha\n$computed\n";
+my $exe_sha = lc($files->{'agy-usage'}->{sha256});
+my $msg = $m_schema eq $schema_v2
+  ? "$schema_v2\n$client\n$exp_ver\n$exp_plat\n$exe_sha\n$computed\n"
+  : "$schema_v1\n$client\n$exp_ver\n$exe_sha\n$computed\n";
 my $pub_bytes = pack('H*', $pub_hex);
 my $sig_bytes = pack('H*', $sig_hex);
 
@@ -950,6 +1030,51 @@ my $rhs = point_add($R, point_mul($k, $A));
 my $eq_x = modp($lhs->[0]->copy->bmul($rhs->[2])->bsub($rhs->[0]->copy->bmul($lhs->[2])))->is_zero;
 my $eq_y = modp($lhs->[1]->copy->bmul($rhs->[2])->bsub($rhs->[1]->copy->bmul($lhs->[2])))->is_zero;
 die "Ed25519 签名验证失败\n" unless $eq_x && $eq_y;
+
+for my $name (@names) {
+  my $entry = $files->{$name};
+  my $esize = $entry->{size};
+  my $esha = lc($entry->{sha256});
+  my $full = "$payload_dir/$name";
+  die "缺少或非普通文件: $name\n" unless -e $full && !-l $full && -f $full;
+  my $asize = -s $full;
+  die "文件大小不匹配: $name\n" if $asize != $esize || $asize > $max_f;
+  open my $fh, '<:raw', $full or die "无法读取文件: $name\n";
+  my $fctx = Digest::SHA->new(256);
+  $fctx->addfile($fh);
+  close $fh;
+  my $asha = lc($fctx->hexdigest);
+  die "文件 SHA-256 不匹配: $name\n" if $asha ne $esha;
+}
+
+my %expected_set = map { $_ => 1 } (@names, 'manifest.json');
+my %optional_doc_set = ('README.md' => 1, 'LICENSE' => 1);
+opendir(my $dh, $payload_dir) or die "无法读取解压目录\n";
+my @dir_entries = readdir($dh);
+closedir($dh);
+my %actual_set;
+for my $dname (@dir_entries) {
+  next if $dname eq '.' || $dname eq '..';
+  my $dfull = "$payload_dir/$dname";
+  lstat($dfull) or die "无法检查解压目录条目: $dname\n";
+  if (-l _) {
+    die "解压目录包含未在 manifest.json 中声明的符号链接: $dname\n";
+  }
+  if (-d _) {
+    die "解压目录包含未在 manifest.json 中声明的额外子目录: $dname\n";
+  }
+  if (!-f _) {
+    die "解压目录包含未在 manifest.json 中声明的非普通文件: $dname\n";
+  }
+  if (!exists $expected_set{$dname} && !exists $optional_doc_set{$dname}) {
+    die "解压目录包含未在 manifest.json 中声明的额外文件: $dname\n";
+  }
+  $actual_set{$dname} = 1 if exists $expected_set{$dname};
+}
+if (scalar(keys %actual_set) != scalar(keys %expected_set)) {
+  my @missing = sort grep { !exists $actual_set{$_} } keys %expected_set;
+  die "解压目录文件集合与 manifest.json 不一致，缺少文件: " . join(', ', @missing) . "\n";
+}
 
 if (defined($work_dir) && $work_dir ne '') {
   open my $lfh, '>:raw', "$work_dir/verified-files.txt" or die "无法写入已验签文件清单\n";
