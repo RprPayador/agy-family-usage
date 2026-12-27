@@ -478,6 +478,14 @@ func normalize(value string) string {
 	return strings.ToLower(strings.TrimSpace(value))
 }
 
+func loginSlotKey(login string) string {
+	n := normalize(login)
+	if n == "" {
+		return ""
+	}
+	return digest(n)
+}
+
 func proof(key, email string) string {
 	email = normalize(email)
 	address, err := mail.ParseAddress(email)
@@ -489,9 +497,13 @@ func proof(key, email string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func (grant permit) matches(email string, now int64) bool {
+func (grant permit) matchesIdentity(email string) bool {
 	tag := proof(grant.Salt, email)
-	return len(tag) == 64 && isHex(grant.Salt, 64) && hmac.Equal([]byte(grant.Code), []byte(tag[:16])) &&
+	return len(tag) == 64 && isHex(grant.Salt, 64) && hmac.Equal([]byte(grant.Code), []byte(tag[:16]))
+}
+
+func (grant permit) matches(email string, now int64) bool {
+	return grant.matchesIdentity(email) &&
 		grant.From > 0 && grant.From <= now && now < grant.Until && grant.Until-grant.From <= 30*week/7 &&
 		(grant.HistoryFrom == 0 || grant.HistoryFrom >= grant.From-week && grant.HistoryFrom < grant.From)
 }
@@ -805,18 +817,29 @@ func (member membership) persistSessionSalt(newSalt string) {
 	if err != nil {
 		return
 	}
-	var current membership
-	if dirs.load(authorizationFile, &current) != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), stateLockTimeout)
+	defer cancel()
+	unlock, err := dirs.lockExclusive(ctx, membershipLockFile, stateLockTimeout)
+	if err != nil {
 		return
 	}
-	if !current.sameAuthorization(member) {
+	defer unlock()
+	store, _, err := dirs.loadMemberships()
+	if err != nil || len(store.Slots) == 0 {
 		return
 	}
-	if strings.TrimSpace(current.SessionSalt) == newSalt {
+	for key, slot := range store.Slots {
+		if !slot.Member.sameAuthorization(member) {
+			continue
+		}
+		if strings.TrimSpace(slot.Member.SessionSalt) == newSalt {
+			return
+		}
+		slot.Member.SessionSalt = newSalt
+		store.Slots[key] = slot
+		_ = dirs.saveMemberships(store)
 		return
 	}
-	current.SessionSalt = newSalt
-	_ = dirs.save(authorizationFile, current)
 }
 
 func (member membership) effectiveSessionSalt(nonce, cachedSalt string, saltBound bool) string {

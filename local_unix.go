@@ -537,14 +537,14 @@ func (dirs paths) load(name string, value any) error {
 		}
 		defer zeroBytes(plain)
 
-		if !strict(plain, value) {
+		if !dirs.decodeProtected(name, plain, value) {
 			return invalidStorage
 		}
 		return nil
 	}
 	// Legacy v0.4.17 plaintext JSON: strictly validate, then atomically migrate
 	// the legacy directory to AEAD envelopes and seal it under an exclusive lock.
-	if !strict(raw, value) {
+	if !dirs.decodeProtected(name, raw, value) {
 		return invalidStorage
 	}
 	return dirs.migrateLegacyStorage(name, value)
@@ -591,7 +591,7 @@ func (dirs paths) loadMigrating(name string, value any) (migrated bool, err erro
 		}
 		defer zeroBytes(plain)
 
-		if !strict(plain, value) {
+		if !dirs.decodeProtected(name, plain, value) {
 			return false, invalidStorage
 		}
 		return false, nil

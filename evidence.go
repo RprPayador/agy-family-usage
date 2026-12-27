@@ -1077,14 +1077,116 @@ type desktopInvocation struct {
 	Prefix  string
 }
 
-type anchorBook struct {
-	Login   string                       `json:"login,omitempty"`
+type anchorAccount struct {
 	Pending map[string]desktopInvocation `json:"pending,omitempty"`
 	Proofs  map[string]desktopProof      `json:"proofs,omitempty"`
 }
 
+type anchorBook struct {
+	// Legacy single-account fields kept for transparent migration on read and
+	// in-memory compatibility view for the current login.
+	Login    string                       `json:"login,omitempty"`
+	Pending  map[string]desktopInvocation `json:"pending,omitempty"`
+	Proofs   map[string]desktopProof      `json:"proofs,omitempty"`
+	Accounts map[string]anchorAccount     `json:"accounts,omitempty"`
+}
+
 func anchorBinding(login string) string {
 	return digest("agy-anchor\x00" + normalize(login))
+}
+
+func normalizeAnchorBook(book *anchorBook) bool {
+	changed := false
+	if book.Accounts == nil {
+		book.Accounts = map[string]anchorAccount{}
+	}
+	if book.Login != "" || len(book.Pending) > 0 || len(book.Proofs) > 0 {
+		if book.Login != "" && (len(book.Pending) > 0 || len(book.Proofs) > 0) {
+			dst := book.Accounts[book.Login]
+			if dst.Pending == nil && len(book.Pending) > 0 {
+				dst.Pending = make(map[string]desktopInvocation, len(book.Pending))
+			}
+			for k, v := range book.Pending {
+				if _, exists := dst.Pending[k]; !exists {
+					dst.Pending[k] = v
+				}
+			}
+			if dst.Proofs == nil && len(book.Proofs) > 0 {
+				dst.Proofs = make(map[string]desktopProof, len(book.Proofs))
+			}
+			for k, v := range book.Proofs {
+				if _, exists := dst.Proofs[k]; !exists {
+					dst.Proofs[k] = v
+				}
+			}
+			book.Accounts[book.Login] = dst
+		}
+		book.Login = ""
+		book.Pending = nil
+		book.Proofs = nil
+		changed = true
+	}
+	return changed
+}
+
+func (book anchorBook) proofsFor(login string) map[string]desktopProof {
+	binding := anchorBinding(login)
+	if acct, ok := book.Accounts[binding]; ok && len(acct.Proofs) > 0 {
+		return acct.Proofs
+	}
+	if book.Login != "" && book.Login == binding && len(book.Proofs) > 0 {
+		return book.Proofs
+	}
+	return nil
+}
+
+func (book anchorBook) withLoginView(login string) anchorBook {
+	n := normalize(login)
+	if n == "" {
+		return book
+	}
+	binding := anchorBinding(n)
+	if acct, ok := book.Accounts[binding]; ok {
+		book.Login = binding
+		book.Pending = acct.Pending
+		book.Proofs = acct.Proofs
+	}
+	return book
+}
+
+func (dirs paths) saveAnchorsUnlocked(book anchorBook) error {
+	return dirs.persistAnchorsUnlocked(book, false)
+}
+
+func (dirs paths) persistAnchorsUnlocked(book anchorBook, plaintextMigrated bool) error {
+	normalizeAnchorBook(&book)
+	for k, acct := range book.Accounts {
+		if k == "" || (len(acct.Pending) == 0 && len(acct.Proofs) == 0) {
+			delete(book.Accounts, k)
+		}
+	}
+	if len(book.Accounts) == 0 {
+		_ = removeFileWithRetry(filepath.Join(dirs.data, anchorFile))
+		return nil
+	}
+	out := anchorBook{Accounts: book.Accounts}
+	if plaintextMigrated {
+		return dirs.migrateLegacyStorage(anchorFile, out)
+	}
+	return dirs.save(anchorFile, out)
+}
+
+func (dirs paths) deleteAnchorAccountUnlocked(binding string) {
+	if binding == "" {
+		return
+	}
+	book, _, _ := dirs.loadAnchorsUnlocked()
+	normalizeAnchorBook(&book)
+	if _, ok := book.Accounts[binding]; !ok {
+		return
+	}
+	delete(book.Accounts, binding)
+	_ = dirs.saveAnchorsUnlocked(book)
 }
 
 type desktopSource struct {
@@ -1105,13 +1207,14 @@ func (dirs paths) desktopSources() []desktopSource {
 	}
 }
 
-func (dirs paths) loadAnchorsUnlocked() (anchorBook, bool) {
+func (dirs paths) loadAnchorsUnlocked() (anchorBook, bool, bool) {
 	var book anchorBook
-	migrated, err := dirs.loadMigrating(anchorFile, &book)
-	if err != nil || (migrated && book.Login == "") {
-		return anchorBook{}, false
+	plaintextMigrated, err := dirs.loadMigrating(anchorFile, &book)
+	if err != nil || (plaintextMigrated && book.Login == "" && len(book.Accounts) == 0) {
+		return anchorBook{}, false, false
 	}
-	return book, migrated
+	schemaMigrated := normalizeAnchorBook(&book)
+	return book, plaintextMigrated, schemaMigrated
 }
 
 func (dirs paths) loadAnchorsContext(ctx context.Context) anchorBook {
@@ -1119,20 +1222,20 @@ func (dirs paths) loadAnchorsContext(ctx context.Context) anchorBook {
 	if err != nil {
 		return anchorBook{}
 	}
-	book, migrated := dirs.loadAnchorsUnlocked()
+	book, plaintextMigrated, schemaMigrated := dirs.loadAnchorsUnlocked()
 	unlock()
-	if migrated {
+	if plaintextMigrated || schemaMigrated {
 		if exUnlock, exErr := dirs.lockExclusive(ctx, desktopEvidenceLockFile, stateLockTimeout); exErr == nil {
-			if fresh, stillMigrated := dirs.loadAnchorsUnlocked(); stillMigrated {
-				_ = dirs.migrateLegacyStorage(anchorFile, fresh)
+			if fresh, stillPlaintext, stillSchema := dirs.loadAnchorsUnlocked(); stillPlaintext || stillSchema {
+				_ = dirs.persistAnchorsUnlocked(fresh, stillPlaintext)
 				book = fresh
-			} else if fresh.Login != "" {
+			} else if len(fresh.Accounts) > 0 || fresh.Login != "" {
 				book = fresh
 			}
 			exUnlock()
 		}
 	}
-	return book
+	return book.withLoginView(dirs.login())
 }
 
 func (dirs paths) loadAnchors() anchorBook {
@@ -1345,25 +1448,24 @@ func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard
 		return noEvidence
 	}
 	logPath := filepath.Join(root, "logs", "language_server.log")
-	book, _ := dirs.loadAnchorsUnlocked()
+	book, plaintextMigrated, _ := dirs.loadAnchorsUnlocked()
+	normalizeAnchorBook(&book)
 	binding := anchorBinding(login)
-	if book.Login != binding {
-		book = anchorBook{Login: binding}
+	acct := book.Accounts[binding]
+	if acct.Pending == nil {
+		acct.Pending = map[string]desktopInvocation{}
 	}
-	if book.Pending == nil {
-		book.Pending = map[string]desktopInvocation{}
+	if acct.Proofs == nil {
+		acct.Proofs = map[string]desktopProof{}
 	}
-	if book.Proofs == nil {
-		book.Proofs = map[string]desktopProof{}
-	}
-	for key, item := range book.Pending {
+	for key, item := range acct.Pending {
 		if at.Sub(time.Unix(0, item.Started)) > time.Hour {
-			delete(book.Pending, key)
+			delete(acct.Pending, key)
 		}
 	}
-	for key, item := range book.Proofs {
+	for key, item := range acct.Proofs {
 		if at.Sub(time.Unix(0, item.At)) > desktopProofMaxAge {
-			delete(book.Proofs, key)
+			delete(acct.Proofs, key)
 		}
 	}
 	key := digest(root + "\x00" + conversation + "\x00" + strconv.Itoa(invocation) + "\x00" + strconv.Itoa(steps))
@@ -1373,20 +1475,21 @@ func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard
 			return noEvidence
 		}
 		if prefixState == desktopAuthForeignBlocked {
-			delete(book.Pending, key)
-		} else if len(book.Pending) < 256 {
-			book.Pending[key] = desktopInvocation{Started: at.UnixNano(), Bytes: completeBytes, Prefix: prefixDigest}
+			delete(acct.Pending, key)
+		} else if len(acct.Pending) < 256 {
+			acct.Pending[key] = desktopInvocation{Started: at.UnixNano(), Bytes: completeBytes, Prefix: prefixDigest}
 		}
-	} else if prior, found := book.Pending[key]; event == "PostInvocation" && found {
-		delete(book.Pending, key)
+	} else if prior, found := acct.Pending[key]; event == "PostInvocation" && found {
+		delete(acct.Pending, key)
 		delta, priorState, matched, err := readDesktopLogDelta(logPath, login, prior.Bytes, prior.Prefix, maxDesktopLogDelta)
 		if err != nil || dirs.login() != login {
 			return noEvidence
 		}
 		if matched && len(delta) > 0 {
-			book.addDesktop(delta, login, priorState, prior.Started, at)
+			acct.addDesktop(delta, login, priorState, prior.Started, at)
 		}
 	}
+	book.Accounts[binding] = acct
 	if guard != nil {
 		if err := guard(); err != nil {
 			return err
@@ -1395,7 +1498,7 @@ func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard
 	if os.MkdirAll(dirs.data, 0700) != nil {
 		return invalidStorage
 	}
-	return dirs.save(anchorFile, book)
+	return dirs.persistAnchorsUnlocked(book, plaintextMigrated)
 }
 
 func (dirs paths) persistDesktopProofs(login string, calls map[string]call, at time.Time) error {
@@ -1442,28 +1545,28 @@ func (dirs paths) persistDesktopProofsContext(ctx context.Context, login string,
 	if len(allowed) == 0 {
 		return identityMissing
 	}
-	book, migrated := dirs.loadAnchorsUnlocked()
+	book, plaintextMigrated, schemaMigrated := dirs.loadAnchorsUnlocked()
 	binding := anchorBinding(login)
-	dirty := migrated
-	if book.Login != binding {
-		book = anchorBook{Login: binding}
+	dirty := plaintextMigrated || schemaMigrated
+	if normalizeAnchorBook(&book) {
 		dirty = true
 	}
-	if book.Pending == nil {
-		book.Pending = map[string]desktopInvocation{}
+	acct := book.Accounts[binding]
+	if acct.Pending == nil {
+		acct.Pending = map[string]desktopInvocation{}
 	}
-	if book.Proofs == nil {
-		book.Proofs = map[string]desktopProof{}
+	if acct.Proofs == nil {
+		acct.Proofs = map[string]desktopProof{}
 	}
-	for key, item := range book.Pending {
+	for key, item := range acct.Pending {
 		if at.Sub(time.Unix(0, item.Started)) > time.Hour {
-			delete(book.Pending, key)
+			delete(acct.Pending, key)
 			dirty = true
 		}
 	}
-	for key, item := range book.Proofs {
+	for key, item := range acct.Proofs {
 		if at.Sub(time.Unix(0, item.At)) > desktopProofMaxAge {
-			delete(book.Proofs, key)
+			delete(acct.Proofs, key)
 			dirty = true
 		}
 	}
@@ -1479,7 +1582,7 @@ func (dirs paths) persistDesktopProofsContext(ctx context.Context, login string,
 		}
 		id := digest(row.ID)
 		owner := digest(id + login)
-		if existing, exists := book.Proofs[id]; exists && existing.Owner == owner {
+		if existing, exists := acct.Proofs[id]; exists && existing.Owner == owner {
 			if existing.accepts(id, login, row) && endNano <= existing.Until {
 				continue
 			}
@@ -1491,7 +1594,7 @@ func (dirs paths) persistDesktopProofsContext(ctx context.Context, login string,
 			if existing.Until > until {
 				until = existing.Until
 			}
-			book.Proofs[id] = desktopProof{
+			acct.Proofs[id] = desktopProof{
 				Owner: owner,
 				From:  from,
 				At:    atNano,
@@ -1500,7 +1603,7 @@ func (dirs paths) persistDesktopProofsContext(ctx context.Context, login string,
 			dirty = true
 			continue
 		}
-		book.Proofs[id] = desktopProof{
+		acct.Proofs[id] = desktopProof{
 			Owner: owner,
 			From:  beganNano,
 			At:    atNano,
@@ -1508,16 +1611,17 @@ func (dirs paths) persistDesktopProofsContext(ctx context.Context, login string,
 		}
 		dirty = true
 	}
-	if evictOldestProofs(book.Proofs, maxDesktopProofs) {
+	if evictOldestProofs(acct.Proofs, maxDesktopProofs) {
 		dirty = true
 	}
+	book.Accounts[binding] = acct
 	if !dirty {
 		return nil
 	}
 	if dirs.login() != login {
 		return identityMissing
 	}
-	return dirs.save(anchorFile, book)
+	return dirs.persistAnchorsUnlocked(book, plaintextMigrated)
 }
 
 type desktopLogStamp struct {
@@ -1533,15 +1637,20 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 	if runEnvAudit().Blocked {
 		return proxyEnvBlocked
 	}
-	var member membership
-	if err := dirs.load(authorizationFile, &member); err != nil {
+	store, _, err := dirs.loadMemberships()
+	if err != nil {
 		return err
 	}
+	login := dirs.login()
+	_, slot, ok := store.slotForLogin(login)
+	if !ok {
+		return identityMissing
+	}
+	member := slot.Member
 	viewOnly := member.Scope == (scope{})
 	if (!member.Scope.Desktop && !viewOnly) || now.UnixMilli() >= member.Permit.Until {
 		return nil
 	}
-	login := dirs.login()
 	if login == "" || !member.Permit.matches(login, now.UnixMilli()) {
 		return identityMissing
 	}
@@ -1592,27 +1701,27 @@ func (dirs paths) persistDesktopLogEntries(ctx context.Context, root, login, bin
 	if dirs.login() != login || desktopProfileEmail(root) != login {
 		return identityMissing
 	}
-	book, migrated := dirs.loadAnchorsUnlocked()
-	dirty := migrated
-	if book.Login != binding {
-		book = anchorBook{Login: binding}
+	book, plaintextMigrated, schemaMigrated := dirs.loadAnchorsUnlocked()
+	dirty := plaintextMigrated || schemaMigrated
+	if normalizeAnchorBook(&book) {
 		dirty = true
 	}
-	if book.Pending == nil {
-		book.Pending = map[string]desktopInvocation{}
+	acct := book.Accounts[binding]
+	if acct.Pending == nil {
+		acct.Pending = map[string]desktopInvocation{}
 	}
-	if book.Proofs == nil {
-		book.Proofs = map[string]desktopProof{}
+	if acct.Proofs == nil {
+		acct.Proofs = map[string]desktopProof{}
 	}
-	for key, item := range book.Pending {
+	for key, item := range acct.Pending {
 		if now.Sub(time.Unix(0, item.Started)) > time.Hour {
-			delete(book.Pending, key)
+			delete(acct.Pending, key)
 			dirty = true
 		}
 	}
-	for key, item := range book.Proofs {
+	for key, item := range acct.Proofs {
 		if now.Sub(time.Unix(0, item.At)) > desktopProofMaxAge {
-			delete(book.Proofs, key)
+			delete(acct.Proofs, key)
 			dirty = true
 		}
 	}
@@ -1621,7 +1730,7 @@ func (dirs paths) persistDesktopLogEntries(ctx context.Context, root, login, bin
 			continue
 		}
 		id := digest(rawID)
-		if _, exists := book.Proofs[id]; exists {
+		if _, exists := acct.Proofs[id]; exists {
 			continue
 		}
 		from := event.Add(-desktopLogSkew).UnixNano()
@@ -1630,7 +1739,7 @@ func (dirs paths) persistDesktopLogEntries(ctx context.Context, root, login, bin
 		if from <= 0 || at < from || until < at {
 			continue
 		}
-		book.Proofs[id] = desktopProof{
+		acct.Proofs[id] = desktopProof{
 			Owner:    digest(id + login),
 			From:     from,
 			At:       at,
@@ -1639,19 +1748,17 @@ func (dirs paths) persistDesktopLogEntries(ctx context.Context, root, login, bin
 		}
 		dirty = true
 	}
-	if evictOldestProofs(book.Proofs, maxDesktopProofs) {
+	if evictOldestProofs(acct.Proofs, maxDesktopProofs) {
 		dirty = true
 	}
+	book.Accounts[binding] = acct
 	if !dirty {
 		return nil
 	}
 	if dirs.login() != login || desktopProfileEmail(root) != login {
 		return identityMissing
 	}
-	if migrated {
-		return dirs.migrateLegacyStorage(anchorFile, book)
-	}
-	return dirs.save(anchorFile, book)
+	return dirs.persistAnchorsUnlocked(book, plaintextMigrated)
 }
 
 type desktopAuthEvent int
@@ -1955,6 +2062,10 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 }
 
 func (book anchorBook) addDesktop(raw []byte, login string, priorState desktopAuthState, from int64, until time.Time) {
+	anchorAccount{Pending: book.Pending, Proofs: book.Proofs}.addDesktop(raw, login, priorState, from, until)
+}
+
+func (acct anchorAccount) addDesktop(raw []byte, login string, priorState desktopAuthState, from int64, until time.Time) {
 	login = normalize(login)
 	if login == "" || priorState == desktopAuthForeignBlocked {
 		return
@@ -1984,7 +2095,7 @@ func (book anchorBook) addDesktop(raw []byte, login string, priorState desktopAu
 		}
 		id := digest(string(response[1]))
 		owner := digest(id + login)
-		if previous, exists := book.Proofs[id]; exists {
+		if previous, exists := acct.Proofs[id]; exists {
 			if previous.Owner == owner && previous.From > 0 &&
 				!event.Before(time.Unix(0, previous.From).Add(-desktopLogSkew)) &&
 				!event.After(time.Unix(0, previous.Until).Add(desktopLogSkew)) {
@@ -1996,7 +2107,7 @@ func (book anchorBook) addDesktop(raw []byte, login string, priorState desktopAu
 				if until.UnixNano() > mergedUntil {
 					mergedUntil = until.UnixNano()
 				}
-				book.Proofs[id] = desktopProof{
+				acct.Proofs[id] = desktopProof{
 					Owner:    owner,
 					From:     mergedFrom,
 					At:       previous.At,
@@ -2006,13 +2117,13 @@ func (book anchorBook) addDesktop(raw []byte, login string, priorState desktopAu
 				continue
 			}
 			if previous.At != event.UnixNano() {
-				book.Proofs[id] = desktopProof{At: until.UnixNano()}
+				acct.Proofs[id] = desktopProof{At: until.UnixNano()}
 			}
 			continue
 		}
-		book.Proofs[id] = desktopProof{Owner: owner, From: from, At: event.UnixNano(), Until: until.UnixNano()}
+		acct.Proofs[id] = desktopProof{Owner: owner, From: from, At: event.UnixNano(), Until: until.UnixNano()}
 	}
-	evictOldestProofs(book.Proofs, maxDesktopProofs)
+	evictOldestProofs(acct.Proofs, maxDesktopProofs)
 }
 
 // appDataDir derives <app_data_dir> from a hook transcriptPath of the form
@@ -2133,7 +2244,7 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 			}
 		}
 	}
-	bound := book.Login != "" && book.Login == anchorBinding(login)
+	anchorProofs := book.proofsFor(login)
 	found := map[string]call{}
 	dbFilesScanned := 0
 	for _, dir := range sources {
@@ -2166,7 +2277,7 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 				}
 				if isDesktop {
 					response := digest(row.ID)
-					if bound && book.Proofs[response].accepts(response, login, row) {
+					if anchorProofs[response].accepts(response, login, row) {
 						return true
 					}
 					if saved[response].accepts(response, login, row) {
@@ -2224,35 +2335,126 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 }
 
 type verifiedCallBook struct {
-	Login string          `json:"login,omitempty"`
-	Calls map[string]call `json:"calls,omitempty"`
+	// Legacy single-account fields kept for transparent migration on read and
+	// in-memory compatibility view for the current login.
+	Login    string                     `json:"login,omitempty"`
+	Calls    map[string]call            `json:"calls,omitempty"`
+	Accounts map[string]map[string]call `json:"accounts,omitempty"`
 }
 
 func verifiedCallsBinding(login string) string {
 	return digest("agy-verified-calls\x00" + normalize(login))
 }
 
+func normalizeVerifiedCallBook(book *verifiedCallBook) bool {
+	changed := false
+	if book.Accounts == nil {
+		book.Accounts = map[string]map[string]call{}
+	}
+	if book.Login != "" || len(book.Calls) > 0 {
+		if book.Login != "" && len(book.Calls) > 0 {
+			dst := book.Accounts[book.Login]
+			if dst == nil {
+				dst = make(map[string]call, len(book.Calls))
+			}
+			for id, rec := range book.Calls {
+				if _, exists := dst[id]; !exists {
+					dst[id] = rec
+				}
+			}
+			book.Accounts[book.Login] = dst
+		}
+		book.Login = ""
+		book.Calls = nil
+		changed = true
+	}
+	return changed
+}
+
+func (book verifiedCallBook) callsFor(login string) map[string]call {
+	binding := verifiedCallsBinding(login)
+	if calls := book.Accounts[binding]; len(calls) > 0 {
+		return calls
+	}
+	if book.Login != "" && book.Login == binding && len(book.Calls) > 0 {
+		return book.Calls
+	}
+	return nil
+}
+
+func (book verifiedCallBook) withLoginView(login string) verifiedCallBook {
+	n := normalize(login)
+	if n == "" {
+		return book
+	}
+	binding := verifiedCallsBinding(n)
+	if calls, ok := book.Accounts[binding]; ok {
+		book.Login = binding
+		book.Calls = calls
+	}
+	return book
+}
+
+func (dirs paths) saveVerifiedCallsUnlocked(book verifiedCallBook) error {
+	return dirs.persistVerifiedCallsUnlocked(book, false)
+}
+
+func (dirs paths) persistVerifiedCallsUnlocked(book verifiedCallBook, plaintextMigrated bool) error {
+	normalizeVerifiedCallBook(&book)
+	for acctKey, calls := range book.Accounts {
+		if acctKey == "" || len(calls) == 0 {
+			delete(book.Accounts, acctKey)
+		}
+	}
+	out := verifiedCallBook{Accounts: book.Accounts}
+	if plaintextMigrated {
+		return dirs.migrateLegacyStorage(verifiedCallsFile, out)
+	}
+	return dirs.save(verifiedCallsFile, out)
+}
+
+func (dirs paths) deleteVerifiedCallsAccountUnlocked(binding string) {
+	if binding == "" {
+		return
+	}
+	book, loaded, _, _ := dirs.loadVerifiedCallsUnlocked()
+	if !loaded {
+		return
+	}
+	normalizeVerifiedCallBook(&book)
+	if _, ok := book.Accounts[binding]; !ok {
+		return
+	}
+	delete(book.Accounts, binding)
+	if len(book.Accounts) == 0 {
+		_ = removeFileWithRetry(filepath.Join(dirs.data, verifiedCallsFile))
+		return
+	}
+	_ = dirs.saveVerifiedCallsUnlocked(book)
+}
+
 // loadVerifiedCallsUnlocked reads verified-calls.json without performing any
 // disk writes. Callers holding a shared lock must release it and acquire an
 // exclusive verified-calls.lock before persisting a legacy migration.
-func (dirs paths) loadVerifiedCallsUnlocked() (verifiedCallBook, bool, bool) {
+func (dirs paths) loadVerifiedCallsUnlocked() (verifiedCallBook, bool, bool, bool) {
 	var book verifiedCallBook
-	migrated, err := dirs.loadMigrating(verifiedCallsFile, &book)
-	if err != nil || (migrated && book.Login == "") {
-		return verifiedCallBook{}, false, false
+	plaintextMigrated, err := dirs.loadMigrating(verifiedCallsFile, &book)
+	if err != nil || (plaintextMigrated && book.Login == "" && len(book.Accounts) == 0) {
+		return verifiedCallBook{}, false, false, false
 	}
-	return book, true, migrated
+	schemaMigrated := normalizeVerifiedCallBook(&book)
+	return book, true, plaintextMigrated, schemaMigrated
 }
 
 func (dirs paths) loadVerifiedCalls() (verifiedCallBook, bool) {
-	book, loaded, migrated := dirs.loadVerifiedCallsUnlocked()
+	book, loaded, plaintextMigrated, schemaMigrated := dirs.loadVerifiedCallsUnlocked()
 	if !loaded {
 		return verifiedCallBook{}, false
 	}
-	if migrated {
-		_ = dirs.migrateLegacyStorage(verifiedCallsFile, book)
+	if plaintextMigrated || schemaMigrated {
+		_ = dirs.persistVerifiedCallsUnlocked(book, plaintextMigrated)
 	}
-	return book, true
+	return book.withLoginView(dirs.login()), true
 }
 
 func evictOldestVerifiedCalls(calls map[string]call, limit int) bool {
@@ -2334,31 +2536,28 @@ func (dirs paths) mergeAndPersistVerifiedCallsWithErr(ctx context.Context, login
 	}
 	binding := verifiedCallsBinding(login)
 	path := filepath.Join(dirs.data, verifiedCallsFile)
-	book, loaded := dirs.loadVerifiedCalls()
-	dirty := false
+	book, loaded, plaintextMigrated, schemaMigrated := dirs.loadVerifiedCallsUnlocked()
+	dirty := plaintextMigrated || schemaMigrated
 	if !loaded {
 		if _, statErr := os.Lstat(path); statErr == nil {
 			dirty = true
 		}
-		book = verifiedCallBook{Login: binding, Calls: map[string]call{}}
-	} else if book.Login != binding {
+		book = verifiedCallBook{Accounts: map[string]map[string]call{}}
+	} else if normalizeVerifiedCallBook(&book) {
 		dirty = true
-		book = verifiedCallBook{Login: binding, Calls: map[string]call{}}
 	}
-	if book.Calls == nil {
-		book.Calls = map[string]call{}
-	}
+	acctCalls := book.Accounts[binding]
 
 	merged := make(map[string]call, len(live))
-	for id, row := range book.Calls {
+	for id, row := range acctCalls {
 		if rejectedIDs[id] {
-			delete(book.Calls, id)
+			delete(acctCalls, id)
 			dirty = true
 			continue
 		}
 		clean, ok := sanitizeVerifiedCall(id, row)
 		if !ok || (row.ID != "" && row.ID != id) {
-			delete(book.Calls, id)
+			delete(acctCalls, id)
 			dirty = true
 			continue
 		}
@@ -2377,12 +2576,24 @@ func (dirs paths) mergeAndPersistVerifiedCallsWithErr(ctx context.Context, login
 	}
 
 	cutoff := now.Add(-verifiedCallMaxAge)
-	for id, row := range book.Calls {
-		if rejectedIDs[id] || row.At.Before(cutoff) {
-			delete(book.Calls, id)
+	for acctKey, callsMap := range book.Accounts {
+		if acctKey == "" {
+			delete(book.Accounts, acctKey)
+			dirty = true
+			continue
+		}
+		for id, row := range callsMap {
+			if (acctKey == binding && rejectedIDs[id]) || row.At.Before(cutoff) {
+				delete(callsMap, id)
+				dirty = true
+			}
+		}
+		if len(callsMap) == 0 {
+			delete(book.Accounts, acctKey)
 			dirty = true
 		}
 	}
+	acctCalls = book.Accounts[binding]
 	for id, row := range live {
 		if rejectedIDs[id] {
 			continue
@@ -2391,20 +2602,24 @@ func (dirs paths) mergeAndPersistVerifiedCallsWithErr(ctx context.Context, login
 		if !ok || clean.At.Before(cutoff) {
 			continue
 		}
-		if existing, exists := book.Calls[id]; !exists ||
+		if acctCalls == nil {
+			acctCalls = map[string]call{}
+			book.Accounts[binding] = acctCalls
+		}
+		if existing, exists := acctCalls[id]; !exists ||
 			existing.ID != clean.ID ||
 			existing.Model != clean.Model ||
 			existing.tokens != clean.tokens ||
 			!existing.At.Equal(clean.At) {
-			book.Calls[id] = clean
+			acctCalls[id] = clean
 			dirty = true
 		}
 	}
-	if evictOldestVerifiedCalls(book.Calls, maxVerifiedCalls) {
+	if len(acctCalls) > 0 && evictOldestVerifiedCalls(acctCalls, maxVerifiedCalls) {
 		dirty = true
 	}
 	if dirty && dirs.login() == login {
-		_ = dirs.save(verifiedCallsFile, book)
+		_ = dirs.persistVerifiedCallsUnlocked(book, plaintextMigrated)
 	}
 	return merged, nil
 }
@@ -2422,29 +2637,30 @@ func (dirs paths) mergeVerifiedCallsReadOnlyContext(ctx context.Context, login s
 	if err != nil {
 		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
-	book, loaded, migrated := dirs.loadVerifiedCallsUnlocked()
+	book, loaded, plaintextMigrated, schemaMigrated := dirs.loadVerifiedCallsUnlocked()
 	unlock()
-	if !loaded || book.Login != verifiedCallsBinding(login) {
+	if !loaded {
 		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
-	if migrated {
+	if plaintextMigrated || schemaMigrated {
 		if exUnlock, exErr := dirs.lockExclusive(ctx, verifiedCallsLockFile, stateLockTimeout); exErr == nil {
 			if dirs.login() == login {
-				if fresh, ok, stillMigrated := dirs.loadVerifiedCallsUnlocked(); ok && stillMigrated && fresh.Login == verifiedCallsBinding(login) {
-					_ = dirs.migrateLegacyStorage(verifiedCallsFile, fresh)
+				if fresh, ok, stillPlaintext, stillSchema := dirs.loadVerifiedCallsUnlocked(); ok && (stillPlaintext || stillSchema) {
+					_ = dirs.persistVerifiedCallsUnlocked(fresh, stillPlaintext)
 					book = fresh
-				} else if ok && fresh.Login == verifiedCallsBinding(login) {
+				} else if ok {
 					book = fresh
 				}
 			}
 			exUnlock()
 		}
 	}
-	if len(book.Calls) == 0 {
+	acctCalls := book.callsFor(login)
+	if len(acctCalls) == 0 {
 		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
 	merged := make(map[string]call, len(live))
-	for id, row := range book.Calls {
+	for id, row := range acctCalls {
 		if rejectedIDs[id] {
 			continue
 		}
@@ -2474,12 +2690,12 @@ func (dirs paths) pruneForeignVerifiedCallsUnlocked(login string) error {
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	book, loaded, migrated := dirs.loadVerifiedCallsUnlocked()
-	if login == "" || !loaded || book.Login != verifiedCallsBinding(login) {
+	book, loaded, plaintextMigrated, schemaMigrated := dirs.loadVerifiedCallsUnlocked()
+	if login == "" || !loaded || len(book.callsFor(login)) == 0 {
 		return removeFileWithRetry(path)
 	}
-	if migrated {
-		_ = dirs.migrateLegacyStorage(verifiedCallsFile, book)
+	if plaintextMigrated || schemaMigrated {
+		_ = dirs.persistVerifiedCallsUnlocked(book, plaintextMigrated)
 	}
 	return nil
 }

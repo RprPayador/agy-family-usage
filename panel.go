@@ -77,6 +77,9 @@ func (dirs paths) readReport(withPersonal bool) panelResult {
 	member, status := dirs.loadStatus()
 	result := localResult(status)
 	if member == (membership{}) {
+		if status.State == "identity" {
+			result.ReportState = "identity"
+		}
 		return result
 	}
 	login := dirs.login()

@@ -24,12 +24,13 @@ const (
 	desktopLockTimeout = 3 * time.Second
 	lockPollInterval   = 5 * time.Millisecond
 
-	// Global lock order: sync.lock -> desktop-evidence.lock -> verified-calls.lock -> quota.lock -> personal-view.lock.
+	// Global lock order: sync.lock -> desktop-evidence.lock -> verified-calls.lock -> quota.lock -> personal-view.lock -> membership.lock -> .storage-key.lock.
 	syncLockFile            = "sync.lock"
 	desktopEvidenceLockFile = "desktop-evidence.lock"
 	verifiedCallsLockFile   = "verified-calls.lock"
 	quotaLockFile           = "quota.lock"
 	personalViewLockFile    = "personal-view.lock"
+	membershipLockFile      = "membership.lock"
 	watchLockFile           = "watch.lock"
 	storageKeyLockFile      = ".storage-key.lock"
 	storageSealFile         = "storage-sealed.dat"
@@ -163,13 +164,13 @@ func decodeLegacyProtectedFile(name string, raw []byte) (any, bool) {
 		return v, true
 	case anchorFile:
 		var v anchorBook
-		if !decodeLegacyJSON(raw, &v) || v.Login == "" {
+		if !decodeLegacyJSON(raw, &v) || (v.Login == "" && len(v.Accounts) == 0) {
 			return nil, false
 		}
 		return v, true
 	case verifiedCallsFile:
 		var v verifiedCallBook
-		if !decodeLegacyJSON(raw, &v) || v.Login == "" {
+		if !decodeLegacyJSON(raw, &v) || (v.Login == "" && len(v.Accounts) == 0) {
 			return nil, false
 		}
 		return v, true
