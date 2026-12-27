@@ -515,8 +515,10 @@ func (dirs paths) load(name string, value any) error {
 		return invalidStorage
 	}
 	if !hasEnvelopeMagic(raw) && dirs.isStorageEncrypted() {
-		if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil && hasEnvelopeMagic(refreshed) {
-			raw = refreshed
+		if !dirs.hasValidStorageSeal() {
+			if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil && hasEnvelopeMagic(refreshed) {
+				raw = refreshed
+			}
 		}
 		if !hasEnvelopeMagic(raw) {
 			return invalidStorage
@@ -567,8 +569,10 @@ func (dirs paths) loadMigrating(name string, value any) (migrated bool, err erro
 		return false, invalidStorage
 	}
 	if !hasEnvelopeMagic(raw) && dirs.isStorageEncrypted() {
-		if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil && hasEnvelopeMagic(refreshed) {
-			raw = refreshed
+		if !dirs.hasValidStorageSeal() {
+			if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil && hasEnvelopeMagic(refreshed) {
+				raw = refreshed
+			}
 		}
 		if !hasEnvelopeMagic(raw) {
 			return false, invalidStorage

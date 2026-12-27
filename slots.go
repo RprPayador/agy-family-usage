@@ -174,8 +174,7 @@ func (dirs paths) loadMemberships() (membershipStore, bool, error) {
 
 func (dirs paths) saveMemberships(store membershipStore) error {
 	if len(store.Slots) == 0 {
-		_ = os.Remove(filepath.Join(dirs.data, authorizationFile))
-		return nil
+		return removeFileWithRetry(filepath.Join(dirs.data, authorizationFile))
 	}
 	mf := membershipFile{
 		Version: multiSlotVersion,

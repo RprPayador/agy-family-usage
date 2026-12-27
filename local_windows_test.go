@@ -482,16 +482,24 @@ func TestRemoveFileWithRetryAndStateCleanupErrors(t *testing.T) {
 		if err := os.MkdirAll(dirs.data, 0700); err != nil {
 			t.Fatal(err)
 		}
-		for _, name := range []string{stateFile, personalFile, personalViewFile} {
-			if err := os.WriteFile(filepath.Join(dirs.data, name), []byte("old"), 0600); err != nil {
-				t.Fatal(err)
-			}
+		slotKey := loginSlotKey(account)
+		if err := dirs.saveSlotState(slotKey, stateData{LastState: "waiting"}, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := dirs.savePersonalSlot(personalFile, slotKey, personalCache{Binding: "old"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := dirs.savePersonalSlot(personalViewFile, slotKey, personalCache{Binding: "old"}); err != nil {
+			t.Fatal(err)
 		}
 		foreignBook := verifiedCallBook{
-			Login: verifiedCallsBinding(foreignAccount),
-			Calls: map[string]call{},
+			Accounts: map[string]map[string]call{
+				verifiedCallsBinding(foreignAccount): {
+					"foreign-1": {ID: "foreign-1", Model: "gemini-2.5-pro", At: now},
+				},
+			},
 		}
-		if err := dirs.save(verifiedCallsFile, foreignBook); err != nil {
+		if err := dirs.saveVerifiedCallsUnlocked(foreignBook); err != nil {
 			t.Fatal(err)
 		}
 
@@ -511,10 +519,14 @@ func TestRemoveFileWithRetryAndStateCleanupErrors(t *testing.T) {
 		if st.State != "storage" || !errors.Is(err, invalidStorage) {
 			t.Fatalf("expected storage/invalidStorage, got st=%+v err=%v", st, err)
 		}
-		for _, name := range []string{stateFile, verifiedCallsFile, personalViewFile} {
+		for _, name := range []string{stateFile, personalViewFile} {
 			if _, statErr := os.Stat(filepath.Join(dirs.data, name)); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("expected %s to be removed despite personal.dat failure, statErr=%v", name, statErr)
 			}
+		}
+		// Multi-account joinHistory must preserve foreign accounts' verified-calls.json.
+		if _, statErr := os.Stat(filepath.Join(dirs.data, verifiedCallsFile)); statErr != nil {
+			t.Fatalf("expected foreign %s to be preserved, statErr=%v", verifiedCallsFile, statErr)
 		}
 	})
 

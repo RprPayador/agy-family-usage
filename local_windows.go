@@ -284,12 +284,14 @@ func (dirs paths) loadMigrating(name string, value any) (migrated bool, err erro
 		return false, nil
 	}
 	if dirs.isStorageEncrypted() {
-		if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil {
-			if plain, unsealErr := storageSealer(refreshed, false); unsealErr == nil {
-				if !dirs.decodeProtected(name, plain, value) {
-					return false, invalidStorage
+		if !dirs.hasValidStorageSeal() {
+			if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil {
+				if plain, unsealErr := storageSealer(refreshed, false); unsealErr == nil {
+					if !dirs.decodeProtected(name, plain, value) {
+						return false, invalidStorage
+					}
+					return false, nil
 				}
-				return false, nil
 			}
 		}
 		return false, invalidStorage
