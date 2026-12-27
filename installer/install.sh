@@ -346,12 +346,13 @@ verify_manifest_with_node() {
   local expected_version="$2"
   local expected_platform="$3"
   local pub_hex="$4"
-  node - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" <<'JS'
+  local work_dir="${5:-}"
+  node - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$work_dir" <<'JS'
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
-const [payloadDir, expectedVersion, expectedPlatform, pubHexRaw, schema, client, maxManifestStr, maxFileStr] = process.argv.slice(2);
+const [payloadDir, expectedVersion, expectedPlatform, pubHexRaw, schema, client, maxManifestStr, maxFileStr, workDir] = process.argv.slice(2);
 const maxManifest = Number(maxManifestStr);
 const maxFile = Number(maxFileStr);
 const pubHex = pubHexRaw.trim().toLowerCase();
@@ -430,6 +431,37 @@ if (computed !== m.manifestHash.toLowerCase()) {
   console.error('manifestHash 校验失败');
   process.exit(1);
 }
+const expectedSet = new Set([...names, 'manifest.json']);
+const optionalDocSet = new Set(['README.md', 'LICENSE']);
+let dirEntries;
+try { dirEntries = fs.readdirSync(payloadDir, { withFileTypes: true }); } catch { console.error('无法读取解压目录'); process.exit(1); }
+const actualSet = new Set();
+for (const entry of dirEntries) {
+  if (entry.isSymbolicLink()) {
+    console.error(`解压目录包含未在 manifest.json 中声明的符号链接: ${entry.name}`);
+    process.exit(1);
+  }
+  if (entry.isDirectory()) {
+    console.error(`解压目录包含未在 manifest.json 中声明的额外子目录: ${entry.name}`);
+    process.exit(1);
+  }
+  if (!entry.isFile()) {
+    console.error(`解压目录包含未在 manifest.json 中声明的非普通文件: ${entry.name}`);
+    process.exit(1);
+  }
+  if (!expectedSet.has(entry.name) && !optionalDocSet.has(entry.name)) {
+    console.error(`解压目录包含未在 manifest.json 中声明的额外文件: ${entry.name}`);
+    process.exit(1);
+  }
+  if (expectedSet.has(entry.name)) {
+    actualSet.add(entry.name);
+  }
+}
+if (actualSet.size !== expectedSet.size) {
+  const missing = [...expectedSet].filter((x) => !actualSet.has(x));
+  console.error(`解压目录文件集合与 manifest.json 不一致，缺少文件: ${missing.join(', ')}`);
+  process.exit(1);
+}
 const msg = Buffer.from(`${schema}\n${m.client}\n${m.version}\n${exeSha}\n${computed}\n`, 'utf8');
 const pub = crypto.createPublicKey({
   key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(pubHex, 'hex')]),
@@ -439,6 +471,10 @@ const pub = crypto.createPublicKey({
 if (!crypto.verify(null, msg, pub, Buffer.from(m.signature.trim(), 'hex'))) {
   console.error('Ed25519 签名验证失败');
   process.exit(1);
+}
+if (workDir) {
+  const verifiedList = [...expectedSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  fs.writeFileSync(path.join(workDir, 'verified-files.txt'), verifiedList.join('\n') + '\n', 'utf8');
 }
 console.log(`${computed} ${names.length} node`);
 JS
@@ -555,11 +591,54 @@ if computed != mhash.lower():
     sys.stderr.write('manifestHash 校验失败\n')
     sys.exit(1)
 
+expected_set = set(names)
+expected_set.add('manifest.json')
+optional_doc_set = {'README.md', 'LICENSE'}
+try:
+    dir_names = os.listdir(payload_dir)
+except OSError:
+    sys.stderr.write('无法读取解压目录\n')
+    sys.exit(1)
+actual_set = set()
+for dname in dir_names:
+    dfull = os.path.join(payload_dir, dname)
+    try:
+        dst = os.lstat(dfull)
+    except OSError:
+        sys.stderr.write(f'无法检查解压目录条目: {dname}\n')
+        sys.exit(1)
+    if stat.S_ISLNK(dst.st_mode):
+        sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的符号链接: {dname}\n')
+        sys.exit(1)
+    if stat.S_ISDIR(dst.st_mode):
+        sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的额外子目录: {dname}\n')
+        sys.exit(1)
+    if not stat.S_ISREG(dst.st_mode):
+        sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的非普通文件: {dname}\n')
+        sys.exit(1)
+    if dname not in expected_set and dname not in optional_doc_set:
+        sys.stderr.write(f'解压目录包含未在 manifest.json 中声明的额外文件: {dname}\n')
+        sys.exit(1)
+    if dname in expected_set:
+        actual_set.add(dname)
+if actual_set != expected_set:
+    missing = sorted(expected_set - actual_set)
+    sys.stderr.write(f'解压目录文件集合与 manifest.json 不一致，缺少文件: {", ".join(missing)}\n')
+    sys.exit(1)
+
+def write_verified_list():
+    if work_dir:
+        list_file = os.path.join(work_dir, 'verified-files.txt')
+        with open(list_file, 'w', encoding='utf-8') as lf:
+            for item in sorted(expected_set):
+                lf.write(item + '\n')
+
 msg = f'{schema}\n{client}\n{expected_ver}\n{exe_sha}\n{computed}\n'.encode('utf-8')
 if use_openssl == '1':
     msg_file = os.path.join(work_dir, 'msg.bin')
     with open(msg_file, 'wb') as f:
         f.write(msg)
+    write_verified_list()
     print(f'{computed} {len(names)} {sig_hex.lower()}')
     sys.exit(0)
 
@@ -570,6 +649,7 @@ sig_bytes = bytes.fromhex(sig_hex)
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     Ed25519PublicKey.from_public_bytes(pub_bytes).verify(sig_bytes, msg)
+    write_verified_list()
     print(f'{computed} {len(names)} python3-cryptography')
     sys.exit(0)
 except ImportError:
@@ -652,6 +732,7 @@ rhs = point_add(R, point_mul(k, A))
 if not point_equal(lhs, rhs):
     sys.stderr.write('Ed25519 签名验证失败\n')
     sys.exit(1)
+write_verified_list()
 print(f'{computed} {len(names)} python3-pure')
 PY
 }
@@ -661,14 +742,15 @@ verify_manifest_with_perl() {
   local expected_version="$2"
   local expected_platform="$3"
   local pub_hex="$4"
-  perl - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" <<'PL'
+  local work_dir="${5:-}"
+  perl - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$work_dir" <<'PL'
 use strict;
 use warnings;
 use Digest::SHA qw(sha256_hex sha512);
 use JSON::PP qw(decode_json);
 use Math::BigInt;
 
-my ($payload_dir, $exp_ver, $exp_plat, $pub_hex, $schema, $client, $max_m, $max_f) = @ARGV;
+my ($payload_dir, $exp_ver, $exp_plat, $pub_hex, $schema, $client, $max_m, $max_f, $work_dir) = @ARGV;
 $pub_hex = lc($pub_hex);
 die "内嵌 Ed25519 公钥格式无效\n" unless $pub_hex =~ /^[a-f0-9]{64}$/;
 
@@ -728,6 +810,35 @@ for my $name (@names) {
 
 my $computed = lc($mh_ctx->hexdigest);
 die "manifestHash 校验失败\n" if $computed ne $mhash;
+
+my %expected_set = map { $_ => 1 } (@names, 'manifest.json');
+my %optional_doc_set = ('README.md' => 1, 'LICENSE' => 1);
+opendir(my $dh, $payload_dir) or die "无法读取解压目录\n";
+my @dir_entries = readdir($dh);
+closedir($dh);
+my %actual_set;
+for my $dname (@dir_entries) {
+  next if $dname eq '.' || $dname eq '..';
+  my $dfull = "$payload_dir/$dname";
+  lstat($dfull) or die "无法检查解压目录条目: $dname\n";
+  if (-l _) {
+    die "解压目录包含未在 manifest.json 中声明的符号链接: $dname\n";
+  }
+  if (-d _) {
+    die "解压目录包含未在 manifest.json 中声明的额外子目录: $dname\n";
+  }
+  if (!-f _) {
+    die "解压目录包含未在 manifest.json 中声明的非普通文件: $dname\n";
+  }
+  if (!exists $expected_set{$dname} && !exists $optional_doc_set{$dname}) {
+    die "解压目录包含未在 manifest.json 中声明的额外文件: $dname\n";
+  }
+  $actual_set{$dname} = 1 if exists $expected_set{$dname};
+}
+if (scalar(keys %actual_set) != scalar(keys %expected_set)) {
+  my @missing = sort grep { !exists $actual_set{$_} } keys %expected_set;
+  die "解压目录文件集合与 manifest.json 不一致，缺少文件: " . join(', ', @missing) . "\n";
+}
 
 my $msg = "$schema\n$client\n$exp_ver\n$exe_sha\n$computed\n";
 my $pub_bytes = pack('H*', $pub_hex);
@@ -840,6 +951,14 @@ my $eq_x = modp($lhs->[0]->copy->bmul($rhs->[2])->bsub($rhs->[0]->copy->bmul($lh
 my $eq_y = modp($lhs->[1]->copy->bmul($rhs->[2])->bsub($rhs->[1]->copy->bmul($lhs->[2])))->is_zero;
 die "Ed25519 签名验证失败\n" unless $eq_x && $eq_y;
 
+if (defined($work_dir) && $work_dir ne '') {
+  open my $lfh, '>:raw', "$work_dir/verified-files.txt" or die "无法写入已验签文件清单\n";
+  for my $item (sort keys %expected_set) {
+    print $lfh "$item\n";
+  }
+  close $lfh;
+}
+
 print "$computed " . scalar(@names) . " perl-pure\n";
 PL
 }
@@ -860,6 +979,7 @@ verify_staged_manifest() {
         echo "${computed_hash} ${file_count} openssl3"
         return 0
       else
+        rm -f "${work_dir}/verified-files.txt"
         echo "Ed25519 签名验证失败 (openssl3)" >&2
         return 1
       fi
@@ -873,7 +993,7 @@ verify_staged_manifest() {
     local node_major
     node_major="$(node -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || echo 0)"
     if [[ "$node_major" -ge 18 ]]; then
-      verify_manifest_with_node "$payload_dir" "$expected_version" "$expected_platform" "$OFFICIAL_PUBLIC_KEY"
+      verify_manifest_with_node "$payload_dir" "$expected_version" "$expected_platform" "$OFFICIAL_PUBLIC_KEY" "$work_dir"
       return $?
     fi
   fi
@@ -886,12 +1006,97 @@ verify_staged_manifest() {
 
   # Priority 4: Perl (pure-Perl stdlib RFC 8032, preinstalled on macOS)
   if command -v perl >/dev/null 2>&1; then
-    verify_manifest_with_perl "$payload_dir" "$expected_version" "$expected_platform" "$OFFICIAL_PUBLIC_KEY"
+    verify_manifest_with_perl "$payload_dir" "$expected_version" "$expected_platform" "$OFFICIAL_PUBLIC_KEY" "$work_dir"
     return $?
   fi
 
   echo "未找到可用的 Ed25519 验签运行时（需要 OpenSSL 3 / Node.js 18+ / Python 3 / Perl），已严格拒绝安装" >&2
   return 1
+}
+
+resolve_staged_payload_dir() {
+  local stage_dir="$1"
+  if [[ -f "${stage_dir}/plugin.json" ]]; then
+    printf '%s\n' "$stage_dir"
+    return 0
+  fi
+
+  local entries=()
+  local entry
+  while IFS= read -r -d '' entry; do
+    entries+=("$entry")
+  done < <(find "$stage_dir" -mindepth 1 -maxdepth 1 -print0)
+
+  if [[ "${#entries[@]}" -eq 1 && ! -L "${entries[0]}" && -d "${entries[0]}" && -f "${entries[0]}/plugin.json" ]]; then
+    printf '%s\n' "${entries[0]}"
+    return 0
+  fi
+
+  if [[ "${#entries[@]}" -gt 1 ]]; then
+    local candidate=""
+    for entry in "${entries[@]}"; do
+      if [[ ! -L "$entry" && -d "$entry" && -f "${entry}/plugin.json" ]]; then
+        candidate="$entry"
+        break
+      fi
+    done
+    if [[ -n "$candidate" ]]; then
+      local extras=()
+      for entry in "${entries[@]}"; do
+        if [[ "$entry" != "$candidate" ]]; then
+          extras+=("${entry##*/}")
+        fi
+      done
+      echo "压缩包顶层目录包含未在 manifest.json 中声明的额外文件或子目录: ${extras[*]}" >&2
+      return 1
+    fi
+  fi
+
+  printf '%s\n' "$stage_dir"
+  return 0
+}
+
+deploy_verified_files() {
+  local payload_dir="$1"
+  local target_dir="$2"
+  local list_file="$3"
+
+  if [[ ! -f "$list_file" || ! -s "$list_file" ]]; then
+    echo "[错误] 缺少已验签文件清单，拒绝部署" >&2
+    return 1
+  fi
+
+  mkdir -p "$(dirname "$target_dir")"
+  rm -rf "$target_dir"
+  mkdir -p "$target_dir"
+
+  local copied=0
+  local fname
+  while IFS= read -r fname; do
+    [[ -z "$fname" ]] && continue
+    if [[ "$fname" == */* || "$fname" == *\\* || "$fname" == ".." || "$fname" == "." ]]; then
+      echo "[错误] 已验签文件清单包含非法文件名: ${fname}" >&2
+      return 1
+    fi
+    local src="${payload_dir}/${fname}"
+    if [[ -L "$src" || ! -f "$src" ]]; then
+      echo "[错误] 已验签文件不存在或非普通文件: ${fname}" >&2
+      return 1
+    fi
+    cp "$src" "${target_dir}/${fname}"
+    copied=$((copied + 1))
+  done < "$list_file"
+
+  if [[ "$copied" -eq 0 ]]; then
+    echo "[错误] 已验签文件清单为空，拒绝部署" >&2
+    return 1
+  fi
+
+  chmod 0755 "${target_dir}/agy-usage"
+  if command -v xattr >/dev/null 2>&1; then
+    xattr -dr com.apple.quarantine "$target_dir" 2>/dev/null || true
+  fi
+  return 0
 }
 
 normalize_posix_path() {
@@ -1690,12 +1895,13 @@ for ((i=0; i<TOTAL; i++)); do
     continue
   fi
 
-  PAYLOAD_DIR="$STAGE_DIR"
-  if [[ ! -f "${STAGE_DIR}/plugin.json" ]]; then
-    SUB_DIRS=("${STAGE_DIR}"/*)
-    if [[ "${#SUB_DIRS[@]}" -eq 1 && -d "${SUB_DIRS[0]}" && -f "${SUB_DIRS[0]}/plugin.json" ]]; then
-      PAYLOAD_DIR="${SUB_DIRS[0]}"
-    fi
+  PAYLOAD_DIR=""
+  if ! PAYLOAD_DIR="$(resolve_staged_payload_dir "$STAGE_DIR")"; then
+    rm -f "$ZIP_PATH"
+    rm -rf "$STAGE_DIR" "$VERIFY_WORK"
+    echo "[失败] ${LABEL}: 压缩包顶层目录包含未在 manifest.json 中声明的额外文件或子目录，已拒绝安装" >&2
+    ERRORS+=("${LABEL}: 压缩包顶层目录包含额外条目")
+    continue
   fi
 
   MANIFEST_VERIFY_OUT=""
@@ -1714,6 +1920,7 @@ for ((i=0; i<TOTAL; i++)); do
   VERIFIED_URL="$ZIP_URL"
   VERIFIED_SHA="$ACTUAL_SHA"
   VERIFIED_PAYLOAD_DIR="$PAYLOAD_DIR"
+  VERIFIED_LIST_FILE="${VERIFY_WORK}/verified-files.txt"
   break
 done
 
@@ -1764,13 +1971,8 @@ fi
 
 echo ""
 echo "正在部署已验签文件到 ${TARGET_DIR} ..."
-mkdir -p "$(dirname "$TARGET_DIR")"
-rm -rf "$TARGET_DIR"
-mkdir -p "$TARGET_DIR"
-cp -R "${VERIFIED_PAYLOAD_DIR}/." "$TARGET_DIR/"
-chmod 0755 "${TARGET_DIR}/agy-usage"
-if command -v xattr >/dev/null 2>&1; then
-  xattr -dr com.apple.quarantine "$TARGET_DIR" 2>/dev/null || true
+if ! deploy_verified_files "$VERIFIED_PAYLOAD_DIR" "$TARGET_DIR" "$VERIFIED_LIST_FILE"; then
+  exit 1
 fi
 echo "[完成] 插件文件已通过 Ed25519 验签、完成部署并设置可执行权限。"
 
