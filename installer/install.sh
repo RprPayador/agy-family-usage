@@ -1417,14 +1417,293 @@ inspect_and_extract_zip() {
   local zip_path="$1"
   local stage_dir="$2"
 
-  if command -v unzip >/dev/null 2>&1; then
-    local listing
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$zip_path" "$stage_dir" "$MAX_ZIP_ENTRIES" "$MAX_ZIP_ENTRY_BYTES" "$MAX_ZIP_TOTAL_BYTES" <<'PY' || return 1
+import os, stat, sys, zipfile
+
+zip_path, stage_dir = sys.argv[1], os.path.realpath(sys.argv[2])
+max_entries, max_entry_bytes, max_total_bytes = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+
+with zipfile.ZipFile(zip_path, "r") as zf:
+    infos = zf.infolist()
+    if not infos:
+        sys.stderr.write("[安全护栏] 压缩包为空，已拒绝解压\n")
+        sys.exit(1)
+    if len(infos) > max_entries:
+        sys.stderr.write(f"[安全护栏] 压缩包条目数 ({len(infos)}) 超过上限 ({max_entries})\n")
+        sys.exit(1)
+
+    declared_total = 0
+    validated = []
+    for info in infos:
+        name = info.filename
+        if not name or "\x00" in name or name.startswith("/") or name.startswith("\\") or (len(name) >= 2 and name[1] == ":" and name[0].isalpha()):
+            sys.stderr.write(f"[安全护栏] 压缩包包含非法或绝对路径条目: {name}\n")
+            sys.exit(1)
+        if info.flag_bits & 0x1:
+            sys.stderr.write(f"[安全护栏] 不支持加密 ZIP 条目: {name}\n")
+            sys.exit(1)
+        unix_mode = (info.external_attr >> 16) & 0xFFFF
+        unix_type = stat.S_IFMT(unix_mode)
+        if unix_type == stat.S_IFLNK or unix_type in (stat.S_IFIFO, stat.S_IFCHR, stat.S_IFBLK, stat.S_IFSOCK) or (info.external_attr & 0x400):
+            sys.stderr.write(f"[安全护栏] 压缩包包含符号链接或特殊条目: {name}\n")
+            sys.exit(1)
+        norm = name.replace("\\", "/")
+        if ".." in norm.split("/"):
+            sys.stderr.write(f"[安全护栏] 压缩包包含路径穿越条目: {name}\n")
+            sys.exit(1)
+        dest = os.path.realpath(os.path.join(stage_dir, norm))
+        if dest != stage_dir and not dest.startswith(stage_dir + os.sep):
+            sys.stderr.write(f"[安全护栏] 压缩包条目越界: {name}\n")
+            sys.exit(1)
+        if not info.is_dir():
+            if dest == stage_dir:
+                sys.stderr.write(f"[安全护栏] 压缩包包含非法根目录文件条目: {name}\n")
+                sys.exit(1)
+            if info.file_size > max_entry_bytes:
+                sys.stderr.write(f"[安全护栏] 压缩包单文件超过上限: {name}\n")
+                sys.exit(1)
+            declared_total += info.file_size
+            if declared_total > max_total_bytes:
+                sys.stderr.write(f"[安全护栏] 压缩包总解压大小超过上限: {declared_total}\n")
+                sys.exit(1)
+        validated.append((info, dest, unix_mode))
+
+    total_bytes = 0
+    for info, dest, unix_mode in validated:
+        if info.is_dir():
+            os.makedirs(dest, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        entry_bytes = 0
+        created = False
+        try:
+            try:
+                dst = open(dest, "xb")
+            except FileExistsError:
+                sys.stderr.write(f"[安全护栏] 压缩包包含重复文件条目: {info.filename}\n")
+                sys.exit(1)
+            created = True
+            with dst, zf.open(info, "r") as src:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    entry_bytes += len(chunk)
+                    total_bytes += len(chunk)
+                    if entry_bytes > max_entry_bytes or total_bytes > max_total_bytes:
+                        sys.stderr.write(f"[安全护栏] 压缩包实际解压体积超过上限: {info.filename}\n")
+                        sys.exit(1)
+                    dst.write(chunk)
+        except BaseException:
+            if created:
+                try:
+                    os.unlink(dest)
+                except OSError:
+                    pass
+            raise
+        safe_mode = 0o755 if (unix_mode & 0o111) else 0o644
+        os.chmod(dest, safe_mode)
+PY
+  elif command -v node >/dev/null 2>&1; then
+    node - "$zip_path" "$stage_dir" "$MAX_ZIP_ENTRIES" "$MAX_ZIP_ENTRY_BYTES" "$MAX_ZIP_TOTAL_BYTES" <<'NODEJS' || return 1
+'use strict';
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const { Readable, Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
+const { createInflateRaw } = require('node:zlib');
+
+const zipPath = process.argv[2];
+const stageDir = fs.realpathSync(process.argv[3]);
+const maxEntries = Number.parseInt(process.argv[4], 10);
+const maxEntryBytes = Number.parseInt(process.argv[5], 10);
+const maxTotalBytes = Number.parseInt(process.argv[6], 10);
+
+const CRC32_TABLE = new Uint32Array(256);
+for (let i = 0; i < 256; i += 1) {
+  let c = i;
+  for (let k = 0; k < 8; k += 1) {
+    c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  }
+  CRC32_TABLE[i] = c >>> 0;
+}
+function crc32Update(crc, chunk) {
+  let c = (crc ^ 0xffffffff) >>> 0;
+  for (let i = 0; i < chunk.length; i += 1) {
+    c = CRC32_TABLE[(c ^ chunk[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+function* sliceChunks(buf, size) {
+  for (let off = 0; off < buf.length; off += size) {
+    yield buf.subarray(off, Math.min(off + size, buf.length));
+  }
+}
+
+(async () => {
+  const buf = await fsp.readFile(zipPath);
+  if (buf.length < 22) throw new Error('无效的 ZIP 归档文件');
+  const minEocd = Math.max(0, buf.length - 65557);
+  let eocdOffset = -1;
+  for (let i = buf.length - 22; i >= minEocd; i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      const commentLen = buf.readUInt16LE(i + 20);
+      if (i + 22 + commentLen === buf.length) {
+        eocdOffset = i;
+        break;
+      }
+    }
+  }
+  if (eocdOffset < 0) throw new Error('无效的 ZIP 归档文件（缺少 EOCD）');
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  const cdSize = buf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error('不支持 ZIP64 归档格式');
+  }
+  if (totalEntries === 0) throw new Error('压缩包为空，已拒绝解压');
+  if (totalEntries > maxEntries) throw new Error(`压缩包条目数 (${totalEntries}) 超过上限 (${maxEntries})`);
+  if (cdOffset + cdSize > buf.length) throw new Error('ZIP 中央目录越界');
+
+  const stagePrefix = stageDir.endsWith(path.sep) ? stageDir : `${stageDir}${path.sep}`;
+  const entries = [];
+  let declaredTotal = 0;
+  let offset = cdOffset;
+  for (let idx = 0; idx < totalEntries; idx += 1) {
+    if (offset + 46 > cdOffset + cdSize || buf.readUInt32LE(offset) !== 0x02014b50) {
+      throw new Error('ZIP 中央目录记录损坏');
+    }
+    const flags = buf.readUInt16LE(offset + 8);
+    const method = buf.readUInt16LE(offset + 10);
+    const crc32 = buf.readUInt32LE(offset + 16);
+    const compSize = buf.readUInt32LE(offset + 20);
+    const uncompSize = buf.readUInt32LE(offset + 24);
+    const nameLen = buf.readUInt16LE(offset + 28);
+    const extraLen = buf.readUInt16LE(offset + 30);
+    const commentLen = buf.readUInt16LE(offset + 32);
+    const diskStart = buf.readUInt16LE(offset + 34);
+    const extAttrs = buf.readUInt32LE(offset + 38);
+    const lhOffset = buf.readUInt32LE(offset + 42);
+    const recordEnd = offset + 46 + nameLen + extraLen + commentLen;
+    if (recordEnd > cdOffset + cdSize) throw new Error('ZIP 中央目录条目长度越界');
+
+    const name = buf.subarray(offset + 46, offset + 46 + nameLen).toString('utf8');
+    if (!name || name.includes('\0') || name.startsWith('/') || name.startsWith('\\') || /^[a-zA-Z]:/.test(name)) {
+      throw new Error(`压缩包包含非法或绝对路径条目: ${name}`);
+    }
+    const norm = name.replace(/\\/g, '/');
+    if (norm.split('/').includes('..')) throw new Error(`压缩包包含路径穿越条目: ${name}`);
+    if (compSize === 0xffffffff || uncompSize === 0xffffffff || lhOffset === 0xffffffff || diskStart === 0xffff) {
+      throw new Error(`不支持 ZIP64 条目: ${name}`);
+    }
+    if ((flags & 0x0001) !== 0 || (flags & 0x0040) !== 0) {
+      throw new Error(`不支持加密 ZIP 条目: ${name}`);
+    }
+    if (method !== 0 && method !== 8) throw new Error(`不支持的压缩方式 (${method}): ${name}`);
+    if (method === 0 && compSize !== uncompSize) throw new Error(`Store 条目体积不一致: ${name}`);
+
+    const unixMode = (extAttrs >>> 16) & 0xffff;
+    const unixType = unixMode & 0o170000;
+    if (unixType === 0o120000 || unixType === 0o010000 || unixType === 0o020000 || unixType === 0o060000 || unixType === 0o140000 || (extAttrs & 0x400) !== 0) {
+      throw new Error(`压缩包包含符号链接或特殊条目: ${name}`);
+    }
+    const isDir = norm.endsWith('/') || unixType === 0o040000;
+    const dest = path.resolve(stageDir, norm);
+    if (dest !== stageDir && !dest.startsWith(stagePrefix)) {
+      throw new Error(`压缩包条目越界: ${name}`);
+    }
+    if (!isDir) {
+      if (dest === stageDir) throw new Error(`非法根目录文件条目: ${name}`);
+      if (uncompSize > maxEntryBytes) throw new Error(`压缩包单文件超过上限: ${name}`);
+      declaredTotal += uncompSize;
+      if (declaredTotal > maxTotalBytes) throw new Error(`压缩包总解压大小超过上限: ${declaredTotal}`);
+    }
+    entries.push({ name, isDir, dest, method, crc32, compSize, uncompSize, lhOffset, unixMode });
+    offset = recordEnd;
+  }
+
+  let totalBytes = 0;
+  for (const entry of entries) {
+    const lh = entry.lhOffset;
+    if (lh + 30 > buf.length || buf.readUInt32LE(lh) !== 0x04034b50) {
+      throw new Error(`ZIP 本地文件头损坏: ${entry.name}`);
+    }
+    const lfhFlags = buf.readUInt16LE(lh + 6);
+    const lfhMethod = buf.readUInt16LE(lh + 8);
+    const lfhCrc = buf.readUInt32LE(lh + 14);
+    const lfhComp = buf.readUInt32LE(lh + 18);
+    const lfhUncomp = buf.readUInt32LE(lh + 22);
+    const lfhNameLen = buf.readUInt16LE(lh + 26);
+    const lfhExtraLen = buf.readUInt16LE(lh + 28);
+    if ((lfhFlags & 0x0001) !== 0 || (lfhFlags & 0x0040) !== 0) throw new Error(`不支持加密 ZIP 条目: ${entry.name}`);
+    if (lfhMethod !== entry.method) throw new Error(`本地文件头压缩方式不一致: ${entry.name}`);
+    const dataStart = lh + 30 + lfhNameLen + lfhExtraLen;
+    if (dataStart > buf.length) throw new Error(`本地文件头越界: ${entry.name}`);
+    const lfhName = buf.subarray(lh + 30, lh + 30 + lfhNameLen).toString('utf8');
+    if (lfhName !== entry.name) throw new Error(`本地文件头名称不一致: ${entry.name}`);
+    if ((lfhFlags & 0x0008) === 0 && (lfhCrc !== entry.crc32 || lfhComp !== entry.compSize || lfhUncomp !== entry.uncompSize)) {
+      throw new Error(`本地文件头校验字段不一致: ${entry.name}`);
+    }
+    const dataEnd = dataStart + entry.compSize;
+    if (dataEnd > buf.length) throw new Error(`压缩数据越界: ${entry.name}`);
+
+    if (entry.isDir) {
+      await fsp.mkdir(entry.dest, { recursive: true });
+      continue;
+    }
+    await fsp.mkdir(path.dirname(entry.dest), { recursive: true });
+    let entryBytes = 0;
+    let actualCrc = 0;
+    const source = Readable.from(sliceChunks(buf.subarray(dataStart, dataEnd), 65536));
+    const limiter = new Transform({
+      transform(chunk, _enc, cb) {
+        entryBytes += chunk.length;
+        totalBytes += chunk.length;
+        if (entryBytes > maxEntryBytes || totalBytes > maxTotalBytes) {
+          cb(new Error(`[安全护栏] 压缩包实际解压体积超过上限: ${entry.name}`));
+          return;
+        }
+        actualCrc = crc32Update(actualCrc, chunk);
+        cb(null, chunk);
+      },
+    });
+    let created = false;
+    try {
+      const writer = fs.createWriteStream(entry.dest, { flags: 'wx' });
+      writer.once('open', () => {
+        created = true;
+      });
+      if (entry.method === 8) {
+        await pipeline(source, createInflateRaw({ chunkSize: 16 * 1024 }), limiter, writer);
+      } else {
+        await pipeline(source, limiter, writer);
+      }
+      if (actualCrc !== entry.crc32 || entryBytes !== entry.uncompSize) {
+        throw new Error(`[安全护栏] 压缩包条目完整性校验失败: ${entry.name}`);
+      }
+      await fsp.chmod(entry.dest, (entry.unixMode & 0o111) !== 0 ? 0o755 : 0o644);
+    } catch (err) {
+      if (created) {
+        await fsp.rm(entry.dest, { force: true }).catch(() => {});
+      }
+      throw err;
+    }
+  }
+})().catch((err) => {
+  process.stderr.write(`${err && err.message ? err.message : String(err)}\n`);
+  process.exit(1);
+});
+NODEJS
+  elif command -v unzip >/dev/null 2>&1; then
+    local listing validated_entries
     if ! listing="$(unzip -Z -T "$zip_path" 2>&1)"; then
       echo "[错误] 无法读取压缩包条目清单: ${listing}" >&2
       return 1
     fi
 
-    if ! printf '%s\n' "$listing" | awk \
+    if ! validated_entries="$(printf '%s\n' "$listing" | awk \
       -v max_entries="$MAX_ZIP_ENTRIES" \
       -v max_entry_bytes="$MAX_ZIP_ENTRY_BYTES" \
       -v max_total_bytes="$MAX_ZIP_TOTAL_BYTES" '
@@ -1437,6 +1716,11 @@ inspect_and_extract_zip() {
         }
         mode = $1
         size = $4 + 0
+        flags_col = $5
+        if (substr(flags_col, 1, 1) ~ /^[A-Z]$/) {
+          printf("[安全护栏] 不支持加密 ZIP 条目，已拒绝解压\n") > "/dev/stderr"
+          failed = 1; exit 1
+        }
         first = substr(mode, 1, 1)
         if (first == "l" || first == "b" || first == "c" || first == "p" || first == "s") {
           printf("[安全护栏] 压缩包包含符号链接或特殊文件条目 (%s)，已拒绝解压\n", mode) > "/dev/stderr"
@@ -1466,72 +1750,75 @@ inspect_and_extract_zip() {
           printf("[安全护栏] 压缩包总解压大小 (%d) 超过上限 (%d)\n", total, max_total_bytes) > "/dev/stderr"
           failed = 1; exit 1
         }
+        printf("%s\t%s\n", mode, line)
       }
       END {
         if (!failed && count == 0) {
           printf("[安全护栏] 压缩包为空或格式无效，已拒绝解压\n") > "/dev/stderr"
           exit 1
         }
-      }'; then
+      }')"; then
       return 1
     fi
 
-    unzip -q -o "$zip_path" -d "$stage_dir"
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 - "$zip_path" "$stage_dir" "$MAX_ZIP_ENTRIES" "$MAX_ZIP_ENTRY_BYTES" "$MAX_ZIP_TOTAL_BYTES" <<'PY'
-import os, stat, sys, zipfile
+    local total_extracted=0
+    local entry_mode entry_name norm_name dest_path escaped_name remaining limit read_cap written
+    while IFS=$'\t' read -r entry_mode entry_name; do
+      [[ -z "$entry_name" ]] && continue
+      norm_name="${entry_name//\\//}"
+      dest_path="${stage_dir}/${norm_name}"
 
-zip_path, stage_dir = sys.argv[1], os.path.realpath(sys.argv[2])
-max_entries, max_entry_bytes, max_total_bytes = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+      if [[ "${entry_mode:0:1}" == "d" || "$norm_name" == */ ]]; then
+        mkdir -p "$dest_path" || return 1
+        continue
+      fi
 
-with zipfile.ZipFile(zip_path, "r") as zf:
-    infos = zf.infolist()
-    if not infos:
-        sys.stderr.write("[安全护栏] 压缩包为空，已拒绝解压\n")
-        sys.exit(1)
-    if len(infos) > max_entries:
-        sys.stderr.write(f"[安全护栏] 压缩包条目数 ({len(infos)}) 超过上限 ({max_entries})\n")
-        sys.exit(1)
-    total_bytes = 0
-    for info in infos:
-        name = info.filename
-        if not name or "\x00" in name or name.startswith("/") or name.startswith("\\") or (len(name) >= 2 and name[1] == ":" and name[0].isalpha()):
-            sys.stderr.write(f"[安全护栏] 压缩包包含非法或绝对路径条目: {name}\n")
-            sys.exit(1)
-        unix_type = stat.S_IFMT(info.external_attr >> 16)
-        if unix_type == stat.S_IFLNK or unix_type in (stat.S_IFIFO, stat.S_IFCHR, stat.S_IFBLK, stat.S_IFSOCK) or (info.external_attr & 0x400):
-            sys.stderr.write(f"[安全护栏] 压缩包包含符号链接或特殊条目: {name}\n")
-            sys.exit(1)
-        norm = name.replace("\\", "/")
-        if ".." in norm.split("/"):
-            sys.stderr.write(f"[安全护栏] 压缩包包含路径穿越条目: {name}\n")
-            sys.exit(1)
-        dest = os.path.realpath(os.path.join(stage_dir, norm))
-        if dest != stage_dir and not dest.startswith(stage_dir + os.sep):
-            sys.stderr.write(f"[安全护栏] 压缩包条目越界: {name}\n")
-            sys.exit(1)
-        if info.is_dir():
-            os.makedirs(dest, exist_ok=True)
-            continue
-        if info.file_size > max_entry_bytes:
-            sys.stderr.write(f"[安全护栏] 压缩包单文件超过上限: {name}\n")
-            sys.exit(1)
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        entry_bytes = 0
-        with zf.open(info, "r") as src, open(dest, "wb") as dst:
-            while True:
-                chunk = src.read(65536)
-                if not chunk:
-                    break
-                entry_bytes += len(chunk)
-                total_bytes += len(chunk)
-                if entry_bytes > max_entry_bytes or total_bytes > max_total_bytes:
-                    sys.stderr.write(f"[安全护栏] 压缩包实际解压体积超过上限: {name}\n")
-                    sys.exit(1)
-                dst.write(chunk)
-PY
+      mkdir -p "$(dirname "$dest_path")" || return 1
+      remaining=$((MAX_ZIP_TOTAL_BYTES - total_extracted))
+      if [[ "$remaining" -lt 0 ]]; then
+        remaining=0
+      fi
+      limit="$MAX_ZIP_ENTRY_BYTES"
+      if [[ "$remaining" -lt "$limit" ]]; then
+        limit="$remaining"
+      fi
+      read_cap=$((limit + 1))
+
+      escaped_name="$entry_name"
+      escaped_name="${escaped_name//\\/\\\\}"
+      escaped_name="${escaped_name//\[/\\[}"
+      escaped_name="${escaped_name//\*/\\*}"
+      escaped_name="${escaped_name//\?/\\?}"
+
+      local pipe_ok=0 rc_unzip=0 rc_head=0
+      if unzip -p -- "$zip_path" "$escaped_name" 2>/dev/null | head -c "$read_cap" > "$dest_path"; then
+        pipe_ok=1
+      else
+        rc_unzip=${PIPESTATUS[0]:-1}
+        rc_head=${PIPESTATUS[1]:-1}
+      fi
+
+      written="$(wc -c < "$dest_path" | tr -d '[:space:]')"
+      if [[ "$written" -gt "$limit" ]]; then
+        rm -f "$dest_path"
+        echo "[安全护栏] 压缩包实际解压体积超过上限: ${entry_name}" >&2
+        return 1
+      fi
+      if [[ "$pipe_ok" -ne 1 ]]; then
+        rm -f "$dest_path"
+        echo "[错误] 解压条目失败: ${entry_name} (unzip=${rc_unzip}, head=${rc_head})" >&2
+        return 1
+      fi
+
+      total_extracted=$((total_extracted + written))
+      if [[ "${entry_mode:1:9}" == *x* ]]; then
+        chmod 0755 "$dest_path" || return 1
+      else
+        chmod 0644 "$dest_path" || return 1
+      fi
+    done < <(printf '%s\n' "$validated_entries")
   else
-    echo "[错误] 缺少 unzip 或 python3 安全解压工具" >&2
+    echo "[错误] 缺少 python3、node 或 unzip 安全解压工具" >&2
     return 1
   fi
 
