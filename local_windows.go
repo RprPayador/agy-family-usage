@@ -204,9 +204,18 @@ func (dirs paths) isStorageEncrypted() bool {
 // shot under an exclusive leaf lock, encrypting primaryName and any remaining
 // valid legacy plaintext files before writing the one-way storage seal marker.
 func (dirs paths) migrateLegacyStorage(primaryName string, primaryValue any) error {
-	isSealed := func(raw []byte) bool {
+	plainCache := make(map[string][]byte)
+	isSealed := func(name string, raw []byte) bool {
+		if prev, ok := plainCache[name]; ok && bytes.Equal(prev, raw) {
+			return false
+		}
 		_, err := storageSealer(raw, false)
-		return err == nil
+		if err != nil {
+			plainCache[name] = raw
+			return false
+		}
+		delete(plainCache, name)
+		return true
 	}
 	deadline := time.Now().Add(stateLockTimeout)
 	for {
@@ -232,7 +241,7 @@ func (dirs paths) migrateLegacyStorage(primaryName string, primaryValue any) err
 			storageMigrationMu.Unlock()
 			return invalidStorage
 		}
-		if isSealed(current) {
+		if isSealed(primaryName, current) {
 			// Another process already migrated this file while we waited for the lock.
 			unlock()
 			storageMigrationMu.Unlock()
@@ -282,7 +291,7 @@ func (dirs paths) migrateLegacyStorage(primaryName string, primaryValue any) err
 		if err != nil {
 			return err
 		}
-		if isSealed(raw) {
+		if isSealed(name, raw) {
 			continue
 		}
 		if decoded, ok := decodeLegacyProtectedFile(name, raw); ok {

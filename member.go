@@ -132,6 +132,7 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 		return reportStatus{State: "busy"}, err
 	}
 	defer unlock()
+	dirs = dirs.withHeldLock(syncLockFile)
 	if err := member.redeemHistory(ctx, invite, login, history && selected != (scope{})); err != nil {
 		return reportStatus{State: err.Error()}, err
 	}
@@ -148,6 +149,7 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 		return reportStatus{State: "storage"}, err
 	}
 	defer unlockVerified()
+	dirs = dirs.withHeldLock(verifiedCallsLockFile)
 	unlockView, err := dirs.lockExclusive(ctx, personalViewLockFile, stateLockTimeout)
 	if err != nil {
 		if errors.Is(err, errLockTimeout) || errors.Is(err, context.DeadlineExceeded) {
@@ -156,6 +158,7 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 		return reportStatus{State: "storage"}, err
 	}
 	defer unlockView()
+	dirs = dirs.withHeldLock(personalViewLockFile)
 	if ensureDataDir(dirs.data) != nil {
 		return reportStatus{State: "storage"}, invalidStorage
 	}
@@ -166,9 +169,13 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 		}
 		return reportStatus{State: "storage"}, err
 	}
-	store, _, loadErr := dirs.loadMemberships()
+	mDirs := dirs.withHeldLock(membershipLockFile)
+	store, _, loadErr := mDirs.loadMemberships()
 	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
 		unlockMembership()
+		if errors.Is(loadErr, errLockTimeout) {
+			return reportStatus{State: "busy"}, loadErr
+		}
 		return reportStatus{State: "storage"}, invalidStorage
 	}
 	if store.Slots == nil {
@@ -192,10 +199,10 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 		VerifiedBinding: verifiedCallsBinding(login),
 		Member:          member,
 	}
-	saveErr := dirs.saveMemberships(store)
+	saveErr := mDirs.saveMemberships(store)
 	var sealErr error
 	if saveErr == nil {
-		sealErr = dirs.writeStorageSeal()
+		sealErr = mDirs.writeStorageSeal()
 	}
 	unlockMembership()
 	if saveErr != nil || sealErr != nil {
@@ -242,6 +249,7 @@ func (dirs paths) stopAll(reason string) reportStatus {
 			return reportStatus{State: invalidStorage.Error()}
 		}
 		defer unlock()
+		dirs = dirs.withHeldLock(lockName)
 	}
 	// Remove authorizationFile first so any concurrent writer fails dirs.guard().
 	var firstErr error
@@ -280,6 +288,7 @@ func (dirs paths) stopSlot(slotKey, login, reason string) reportStatus {
 			return reportStatus{State: invalidStorage.Error()}
 		}
 		defer unlock()
+		dirs = dirs.withHeldLock(lockName)
 	}
 	store, _, err := dirs.loadMemberships()
 	if errors.Is(err, os.ErrNotExist) || (err == nil && len(store.Slots) == 0) {
@@ -385,10 +394,14 @@ func (dirs paths) stopTargetWithConsent(consent bool, target string, all bool) r
 		return reportStatus{State: "busy"}
 	}
 	defer unlock()
+	dirs = dirs.withHeldLock(syncLockFile)
 	if all {
 		return dirs.stopAll("off")
 	}
 	store, _, loadErr := dirs.loadMemberships()
+	if errors.Is(loadErr, errLockTimeout) {
+		return reportStatus{State: "busy"}
+	}
 	if errors.Is(loadErr, os.ErrNotExist) || len(store.Slots) == 0 {
 		return dirs.stopAll("off")
 	}
@@ -443,10 +456,13 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		return st
 	}
 	defer unlock()
+	dirs = dirs.withHeldLock(syncLockFile)
 	now := time.Now()
 	store, migratedMembership, err := dirs.loadMemberships()
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, errLockTimeout) {
+			st.State = "busy"
+		} else if !errors.Is(err, os.ErrNotExist) {
 			st.State = "storage"
 		}
 		return st
@@ -471,7 +487,11 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	allowLegacyState := wasLegacy || len(store.Slots) == 1
 	saved, migratedState, err := dirs.loadSlotState(canonicalKey, allowLegacyState)
 	if err != nil {
-		st.State = "storage"
+		if errors.Is(err, errLockTimeout) {
+			st.State = "busy"
+		} else {
+			st.State = "storage"
+		}
 		return st
 	}
 	if migratedState {
@@ -492,10 +512,15 @@ func (dirs paths) syncRun(force bool) reportStatus {
 			}
 			return st
 		}
-		freshStore, _, freshErr := dirs.loadMemberships()
+		mDirs := dirs.withHeldLock(membershipLockFile)
+		freshStore, _, freshErr := mDirs.loadMemberships()
 		if freshErr != nil {
 			unlockMembership()
-			st.State = "storage"
+			if errors.Is(freshErr, errLockTimeout) {
+				st.State = "busy"
+			} else {
+				st.State = "storage"
+			}
 			return st
 		}
 		freshKey, freshSlot, freshFound := freshStore.slotForLogin(login)
@@ -512,7 +537,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		freshSlot.AnchorBinding = anchorBinding(login)
 		freshSlot.VerifiedBinding = verifiedCallsBinding(login)
 		freshStore.Slots[canonicalKey] = freshSlot
-		saveErr := dirs.saveMemberships(freshStore)
+		saveErr := mDirs.saveMemberships(freshStore)
 		unlockMembership()
 		if saveErr != nil {
 			st.State = "storage"
@@ -938,7 +963,8 @@ func (dirs paths) readCachedQuotaContext(ctx context.Context, member membership,
 		if age := time.Now().UnixMilli() - cached.At; cached.At >= member.Permit.From && age >= 0 && age <= maxAge.Milliseconds() {
 			if (migrated || schemaMigrated) && slotKey != "" {
 				if unlock, lockErr := dirs.lockExclusive(ctx, quotaLockFile, lockTimeout); lockErr == nil {
-					s, freshLegacy, stillPlaintext, freshErr := dirs.loadQuotaStore()
+					qDirs := dirs.withHeldLock(quotaLockFile)
+					s, freshLegacy, stillPlaintext, freshErr := qDirs.loadQuotaStore()
 					if freshErr == nil {
 						if s.Slots == nil {
 							s.Slots = map[string]quotaCache{}
@@ -952,14 +978,14 @@ func (dirs paths) readCachedQuotaContext(ctx context.Context, member membership,
 							}
 							s.Slots[slotKey] = freshCached
 							s.Schema = multiSlotVersion
-							_ = dirs.migrateLegacyStorage(quotaCacheFile, s)
+							_ = qDirs.migrateLegacyStorage(quotaCacheFile, s)
 							cached = freshCached
 						} else if schemaMigrated {
 							if c, ok := s.Slots[slotKey]; ok && c.Binding == binding && c.Raw != "" {
 								cached = c
 							} else if freshLegacy != nil && freshLegacy.Binding == binding && freshLegacy.Raw != "" {
 								s.Slots[slotKey] = *freshLegacy
-								_ = dirs.saveQuotaStore(s)
+								_ = qDirs.saveQuotaStore(s)
 								cached = *freshLegacy
 							}
 						}
@@ -992,10 +1018,11 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 	cached := quotaCache{At: time.Now().UnixMilli(), Raw: string(raw), Binding: binding}
 	if unlock, lockErr := dirs.lockExclusive(ctx, quotaLockFile, stateLockTimeout); lockErr == nil {
 		defer unlock()
-		if guardErr := dirs.guard(member, login, time.Now()); guardErr != nil {
+		qDirs := dirs.withHeldLock(quotaLockFile)
+		if guardErr := qDirs.guard(member, login, time.Now()); guardErr != nil {
 			return quotaCache{}, guardErr
 		}
-		store, legacy, _, loadErr := dirs.loadQuotaStore()
+		store, legacy, _, loadErr := qDirs.loadQuotaStore()
 		if loadErr != nil {
 			if !errors.Is(loadErr, os.ErrNotExist) {
 				return cached, nil
@@ -1014,7 +1041,7 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 		if slotKey != "" {
 			store.Slots[slotKey] = cached
 		}
-		_ = dirs.saveQuotaStore(store)
+		_ = qDirs.saveQuotaStore(store)
 		return cached, nil
 	}
 	if guardErr := dirs.guard(member, login, time.Now()); guardErr != nil {

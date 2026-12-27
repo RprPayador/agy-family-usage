@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -777,5 +778,217 @@ func TestRemoveFileWithRetryAndStateCleanupErrors(t *testing.T) {
 				t.Fatalf("expected %s to be removed despite personal.dat failure, statErr=%v", name, statErr)
 			}
 		}
+	})
+}
+
+func seedWindowsLegacyPlaintextDir(t *testing.T, dirs paths, member membership, now time.Time) {
+	t.Helper()
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writePlain := func(name string, v any) {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(dirs.data, name), raw, 0600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	writePlain(authorizationFile, member)
+	writePlain(stateFile, stateData{
+		LastState: "sent",
+		Sent:      now.Add(-time.Hour).UnixMilli(),
+		Interval:  300,
+		Version:   "0.4.17",
+	})
+	writePlain(historyFile, bookFile{
+		Binding: digest(member.Upload),
+		Pools: map[string][]bookWindow{
+			"gemini": {
+				{
+					Start: now.Add(-2 * time.Hour).UnixMilli(),
+					End:   now.Add(-time.Minute).UnixMilli(),
+					amount: amount{
+						Input:  0.75,
+						Output: 0.50,
+					},
+				},
+			},
+		},
+	})
+	proofID := digest("win-legacy-desktop-resp-1")
+	writePlain(anchorFile, anchorBook{
+		Login: anchorBinding(account),
+		Proofs: map[string]desktopProof{
+			proofID: {
+				Owner: digest(proofID + account),
+				From:  now.Add(-10 * time.Minute).UnixNano(),
+				At:    now.Add(-9 * time.Minute).UnixNano(),
+				Until: now.Add(-8 * time.Minute).UnixNano(),
+			},
+		},
+	})
+	writePlain(quotaCacheFile, quotaCache{
+		At:      now.UnixMilli(),
+		Raw:     `{"models":[]}`,
+		Binding: member.localBinding(account),
+	})
+	writePlain(verifiedCallsFile, verifiedCallBook{
+		Login: verifiedCallsBinding(account),
+		Calls: map[string]call{
+			"win-legacy-call-1": {
+				ID:     "win-legacy-call-1",
+				Model:  "gemini-2.5-pro",
+				At:     now.Add(-5 * time.Minute).UTC(),
+				tokens: tokens{Input: 120, Output: 30},
+			},
+		},
+	})
+}
+
+func assertWindowsLegacyLedgersPreserved(t *testing.T, dirs paths, member membership) {
+	t.Helper()
+	if !dirs.hasValidStorageSeal() {
+		t.Fatal("expected valid storage-sealed.dat after Windows migration")
+	}
+	store, _, err := dirs.loadMemberships()
+	if err != nil || len(store.Slots) == 0 {
+		t.Fatalf("loadMemberships after migration failed: slots=%d err=%v", len(store.Slots), err)
+	}
+	st, _, err := dirs.loadSlotState(loginSlotKey(account), true)
+	if err != nil || st.Sent == 0 {
+		t.Fatalf("expected state.dat to be preserved, got %+v err=%v", st, err)
+	}
+	book := dirs.loadBookForSlot(member, loginSlotKey(account))
+	if book == nil || len(book.Pools["gemini"]) == 0 {
+		t.Fatalf("expected history.json pool window to be preserved, got %+v", book)
+	}
+	anchors := dirs.loadAnchors()
+	if len(anchors.Proofs) == 0 {
+		t.Fatalf("expected anchors.json proofs to be preserved, got %+v", anchors)
+	}
+	if cached, ok := dirs.readCachedQuota(member, account, time.Hour); !ok || cached.Raw == "" {
+		t.Fatalf("expected quota.json cache to be preserved, got ok=%v cached=%+v", ok, cached)
+	}
+	vc, ok := dirs.loadVerifiedCalls()
+	if !ok || len(vc.Calls) == 0 {
+		t.Fatalf("expected verified-calls.json calls to be preserved, got ok=%v vc=%+v", ok, vc)
+	}
+}
+
+func TestWindowsLegacyPlaintextUpgradeNoSelfConflict(t *testing.T) {
+	stubAuthenticatedSealer(t)
+	now := time.Now().Truncate(time.Second)
+
+	t.Run("held sync.lock with readCachedQuotaContext migrates all six plaintext files without timeout", func(t *testing.T) {
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		member := testWindowsMembership("tok-win-sync-quota")
+		seedWindowsLegacyPlaintextDir(t, dirs, member, now)
+
+		unlock, err := dirs.lock()
+		if err != nil {
+			t.Fatalf("acquire sync.lock: %v", err)
+		}
+		sDirs := dirs.withHeldLock(syncLockFile)
+		started := time.Now()
+		cached, ok := sDirs.readCachedQuotaContext(context.Background(), member, account, time.Hour, stateLockTimeout)
+		elapsed := time.Since(started)
+		unlock()
+		if !ok || cached.Raw == "" {
+			t.Fatalf("readCachedQuotaContext failed: ok=%v cached=%+v", ok, cached)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("readCachedQuotaContext under sync.lock took %v (possible lock self-conflict)", elapsed)
+		}
+		assertWindowsLegacyLedgersPreserved(t, dirs, member)
+	})
+
+	t.Run("held sync.lock with loadAnchorsContext migrates all six plaintext files without timeout", func(t *testing.T) {
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		member := testWindowsMembership("tok-win-sync-anchors")
+		seedWindowsLegacyPlaintextDir(t, dirs, member, now)
+
+		unlock, err := dirs.lock()
+		if err != nil {
+			t.Fatalf("acquire sync.lock: %v", err)
+		}
+		sDirs := dirs.withHeldLock(syncLockFile)
+		started := time.Now()
+		anchors := sDirs.loadAnchorsContext(context.Background())
+		elapsed := time.Since(started)
+		unlock()
+		if len(anchors.Proofs) == 0 {
+			t.Fatalf("loadAnchorsContext returned empty proofs: %+v", anchors)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("loadAnchorsContext under sync.lock took %v (possible lock self-conflict)", elapsed)
+		}
+		assertWindowsLegacyLedgersPreserved(t, dirs, member)
+	})
+
+	t.Run("held sync.lock with mergeAndPersistVerifiedCallsWithErr migrates all six plaintext files without timeout", func(t *testing.T) {
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		member := testWindowsMembership("tok-win-sync-vc")
+		seedWindowsLegacyPlaintextDir(t, dirs, member, now)
+
+		unlock, err := dirs.lock()
+		if err != nil {
+			t.Fatalf("acquire sync.lock: %v", err)
+		}
+		sDirs := dirs.withHeldLock(syncLockFile)
+		started := time.Now()
+		merged, err := sDirs.mergeAndPersistVerifiedCallsWithErr(context.Background(), account, nil, nil, now.Add(-time.Hour), now)
+		elapsed := time.Since(started)
+		unlock()
+		if err != nil || len(merged) == 0 {
+			t.Fatalf("mergeAndPersistVerifiedCallsWithErr failed: merged=%+v err=%v", merged, err)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("mergeAndPersistVerifiedCallsWithErr under sync.lock took %v (possible lock self-conflict)", elapsed)
+		}
+		assertWindowsLegacyLedgersPreserved(t, dirs, member)
+	})
+
+	t.Run("syncRun succeeds after migration and preserves all ledgers", func(t *testing.T) {
+		family := newFakeFamily(now)
+		server := httptest.NewServer(family)
+		t.Cleanup(server.Close)
+
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		member := membership{
+			Server: server.URL,
+			Scope:  scope{CLI: true, Desktop: true},
+			redemption: redemption{
+				Permit: family.permit,
+				Upload: family.upload,
+			},
+		}
+		seedWindowsLegacyPlaintextDir(t, dirs, member, now)
+
+		// Trigger first migration while holding sync.lock (as syncRun does), then run full syncRun.
+		unlock, err := dirs.lock()
+		if err != nil {
+			t.Fatalf("acquire sync.lock: %v", err)
+		}
+		sDirs := dirs.withHeldLock(syncLockFile)
+		_ = sDirs.loadAnchorsContext(context.Background())
+		unlock()
+
+		started := time.Now()
+		st := dirs.syncRun(false)
+		elapsed := time.Since(started)
+		if elapsed >= 2*time.Second {
+			t.Fatalf("syncRun took %v (possible lock self-conflict)", elapsed)
+		}
+		if st.State == "storage" || st.State == "busy" || st.State == "off" {
+			t.Fatalf("syncRun failed: %+v", st)
+		}
+		assertWindowsLegacyLedgersPreserved(t, dirs, member)
 	})
 }

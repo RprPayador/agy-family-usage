@@ -200,3 +200,35 @@ func TestProtectedStorageLockMapping(t *testing.T) {
 		t.Fatalf("protectedStorageLock(unknown.dat) = %q, want empty", got)
 	}
 }
+
+func TestPathsHeldLocksMask(t *testing.T) {
+	allLocks := []string{
+		syncLockFile,
+		desktopEvidenceLockFile,
+		verifiedCallsLockFile,
+		quotaLockFile,
+		personalViewLockFile,
+		membershipLockFile,
+	}
+	base := paths{data: t.TempDir()}
+	for _, lockFile := range allLocks {
+		if base.hasHeldLock(lockFile) {
+			t.Fatalf("base paths unexpectedly reports holding %s", lockFile)
+		}
+		withOne := base.withHeldLock(lockFile)
+		if !withOne.hasHeldLock(lockFile) {
+			t.Fatalf("withHeldLock(%s) did not set mask", lockFile)
+		}
+		if base.hasHeldLock(lockFile) {
+			t.Fatalf("withHeldLock(%s) mutated receiver value", lockFile)
+		}
+		for _, other := range allLocks {
+			if other != lockFile && withOne.hasHeldLock(other) {
+				t.Fatalf("withHeldLock(%s) unexpectedly set %s", lockFile, other)
+			}
+		}
+	}
+	if base.withHeldLock("unknown.lock").hasHeldLock("unknown.lock") {
+		t.Fatal("unknown lock file should not set any heldLockMask bit")
+	}
+}

@@ -293,7 +293,7 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	var cached personalCache
 	if unlock, lockErr := dirs.lockShared(ctx, personalViewLockFile, stateLockTimeout); lockErr == nil {
 		var loadErr error
-		cached, _, loadErr = dirs.loadPersonalSlot(personalViewFile, slotKey, binding)
+		cached, _, loadErr = dirs.withHeldLock(personalViewLockFile).loadPersonalSlot(personalViewFile, slotKey, binding)
 		unlock()
 		if loadErr == nil && cached.Binding == binding && cached.Schema == personalViewSchema &&
 			cached.At >= member.Permit.From && now-cached.At >= 0 && now-cached.At <= personalViewTTL {
@@ -380,8 +380,9 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	}
 	if len(visible) > 0 {
 		if unlock, lockErr := dirs.lockExclusive(ctx, personalViewLockFile, stateLockTimeout); lockErr == nil {
-			if dirs.guard(member, login, time.Now()) == nil {
-				_ = dirs.savePersonalSlot(personalViewFile, slotKey, resultCache)
+			pDirs := dirs.withHeldLock(personalViewLockFile)
+			if pDirs.guard(member, login, time.Now()) == nil {
+				_ = pDirs.savePersonalSlot(personalViewFile, slotKey, resultCache)
 			}
 			unlock()
 		}

@@ -472,7 +472,9 @@ func (dirs paths) migrateLegacyStorage(primaryName string, primaryValue any) err
 			return invalidStorage
 		}
 
-		unlockSecondary, secErr := dirs.tryLockSecondaryMigrationFiles(primaryName, hasEnvelopeMagic)
+		unlockSecondary, secErr := dirs.tryLockSecondaryMigrationFiles(primaryName, func(_ string, raw []byte) bool {
+			return hasEnvelopeMagic(raw)
+		})
 		if errors.Is(secErr, errLockTimeout) {
 			unlock()
 			remaining := time.Until(deadline)

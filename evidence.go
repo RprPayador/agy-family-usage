@@ -1226,8 +1226,9 @@ func (dirs paths) loadAnchorsContext(ctx context.Context) anchorBook {
 	unlock()
 	if plaintextMigrated || schemaMigrated {
 		if exUnlock, exErr := dirs.lockExclusive(ctx, desktopEvidenceLockFile, stateLockTimeout); exErr == nil {
-			if fresh, stillPlaintext, stillSchema := dirs.loadAnchorsUnlocked(); stillPlaintext || stillSchema {
-				_ = dirs.persistAnchorsUnlocked(fresh, stillPlaintext)
+			aDirs := dirs.withHeldLock(desktopEvidenceLockFile)
+			if fresh, stillPlaintext, stillSchema := aDirs.loadAnchorsUnlocked(); stillPlaintext || stillSchema {
+				_ = aDirs.persistAnchorsUnlocked(fresh, stillPlaintext)
 				book = fresh
 			} else if len(fresh.Accounts) > 0 || fresh.Login != "" {
 				book = fresh
@@ -1436,11 +1437,17 @@ func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard
 	if login == "" || conversation == "" || len(conversation) > 128 || invocation < 0 || steps < 0 {
 		return noEvidence
 	}
+	if guard != nil && !dirs.hasHeldLock(desktopEvidenceLockFile) && !dirs.isStorageEncrypted() {
+		if err := guard(); err != nil {
+			return err
+		}
+	}
 	unlock, err := dirs.lockExclusive(ctx, desktopEvidenceLockFile, desktopLockTimeout)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	dirs = dirs.withHeldLock(desktopEvidenceLockFile)
 	if desktopProfileEmail(root) != login {
 		return identityMissing
 	}
@@ -1527,6 +1534,7 @@ func (dirs paths) persistDesktopProofsContext(ctx context.Context, login string,
 		return err
 	}
 	defer unlock()
+	dirs = dirs.withHeldLock(desktopEvidenceLockFile)
 	if dirs.login() != login {
 		return identityMissing
 	}
@@ -1661,7 +1669,7 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 		}
 	}
 	binding := anchorBinding(login)
-	guard := func() error { return dirs.guard(member, login, now) }
+	guard := func() error { return dirs.withHeldLock(desktopEvidenceLockFile).guard(member, login, now) }
 	for _, src := range dirs.desktopSources() {
 		logPath := filepath.Join(src.root, "logs", "language_server.log")
 		info, err := os.Lstat(logPath)
@@ -1694,11 +1702,17 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 }
 
 func (dirs paths) persistDesktopLogEntries(ctx context.Context, root string, guard func() error, login, binding string, verified map[string]time.Time, now time.Time) error {
+	if guard != nil && !dirs.hasHeldLock(desktopEvidenceLockFile) && !dirs.isStorageEncrypted() {
+		if err := guard(); err != nil {
+			return err
+		}
+	}
 	unlock, err := dirs.lockExclusive(ctx, desktopEvidenceLockFile, stateLockTimeout)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	dirs = dirs.withHeldLock(desktopEvidenceLockFile)
 	if dirs.login() != login || desktopProfileEmail(root) != login {
 		return identityMissing
 	}
@@ -2542,6 +2556,7 @@ func (dirs paths) mergeAndPersistVerifiedCallsWithErr(ctx context.Context, login
 		return nil, err
 	}
 	defer unlock()
+	dirs = dirs.withHeldLock(verifiedCallsLockFile)
 	if dirs.login() != login {
 		return filterRejectedLiveCalls(live, rejectedIDs), nil
 	}
@@ -2655,9 +2670,10 @@ func (dirs paths) mergeVerifiedCallsReadOnlyContext(ctx context.Context, login s
 	}
 	if plaintextMigrated || schemaMigrated {
 		if exUnlock, exErr := dirs.lockExclusive(ctx, verifiedCallsLockFile, stateLockTimeout); exErr == nil {
-			if dirs.login() == login {
-				if fresh, ok, stillPlaintext, stillSchema := dirs.loadVerifiedCallsUnlocked(); ok && (stillPlaintext || stillSchema) {
-					_ = dirs.persistVerifiedCallsUnlocked(fresh, stillPlaintext)
+			vDirs := dirs.withHeldLock(verifiedCallsLockFile)
+			if vDirs.login() == login {
+				if fresh, ok, stillPlaintext, stillSchema := vDirs.loadVerifiedCallsUnlocked(); ok && (stillPlaintext || stillSchema) {
+					_ = vDirs.persistVerifiedCallsUnlocked(fresh, stillPlaintext)
 					book = fresh
 				} else if ok {
 					book = fresh
@@ -2721,5 +2737,6 @@ func (dirs paths) pruneForeignVerifiedCalls(login string) error {
 		return err
 	}
 	defer unlock()
+	dirs = dirs.withHeldLock(verifiedCallsLockFile)
 	return dirs.pruneForeignVerifiedCallsUnlocked(login)
 }

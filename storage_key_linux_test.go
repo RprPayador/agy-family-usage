@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1305,4 +1306,240 @@ func TestLinuxSealedDirForgedPlaintextStillFailsClosed(t *testing.T) {
 	if raw, readErr := os.ReadFile(anchorPath); readErr != nil || !bytes.Equal(raw, forgedAnchor) {
 		t.Fatalf("forged anchors.json was modified after rejected loadMigrating: err=%v", readErr)
 	}
+}
+
+func seedFullLegacyPlaintextDir(t *testing.T, dirs paths, member membership, now time.Time) {
+	t.Helper()
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writePlain := func(name string, v any) {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(dirs.data, name), raw, 0600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	writePlain(authorizationFile, member)
+	writePlain(stateFile, stateData{
+		LastState: "sent",
+		Sent:      now.Add(-time.Hour).UnixMilli(),
+		Interval:  300,
+		Version:   "0.4.17",
+	})
+	writePlain(historyFile, bookFile{
+		Binding: digest(member.Upload),
+		Pools: map[string][]bookWindow{
+			"gemini": {
+				{
+					Start: now.Add(-2 * time.Hour).UnixMilli(),
+					End:   now.Add(-time.Minute).UnixMilli(),
+					amount: amount{
+						Input:  0.75,
+						Output: 0.50,
+					},
+				},
+			},
+		},
+	})
+	proofID := digest("legacy-desktop-resp-1")
+	writePlain(anchorFile, anchorBook{
+		Login: anchorBinding(account),
+		Proofs: map[string]desktopProof{
+			proofID: {
+				Owner: digest(proofID + account),
+				From:  now.Add(-10 * time.Minute).UnixNano(),
+				At:    now.Add(-9 * time.Minute).UnixNano(),
+				Until: now.Add(-8 * time.Minute).UnixNano(),
+			},
+		},
+	})
+	writePlain(quotaCacheFile, quotaCache{
+		At:      now.UnixMilli(),
+		Raw:     `{"models":[]}`,
+		Binding: member.localBinding(account),
+	})
+	writePlain(verifiedCallsFile, verifiedCallBook{
+		Login: verifiedCallsBinding(account),
+		Calls: map[string]call{
+			"legacy-call-1": {
+				ID:     "legacy-call-1",
+				Model:  "gemini-2.5-pro",
+				At:     now.Add(-5 * time.Minute).UTC(),
+				tokens: tokens{Input: 120, Output: 30},
+			},
+		},
+	})
+}
+
+func assertAllLegacyLedgersMigratedAndPreserved(t *testing.T, dirs paths, member membership) {
+	t.Helper()
+	if !dirs.hasValidStorageSeal() {
+		t.Fatal("expected valid storage-sealed.dat after migration")
+	}
+	for _, name := range []string{authorizationFile, stateFile, historyFile, anchorFile, quotaCacheFile, verifiedCallsFile} {
+		if !fileHasEnvelopeMagic(filepath.Join(dirs.data, name)) {
+			t.Fatalf("expected %s to be AEAD-encrypted after migration", name)
+		}
+	}
+	store, _, err := dirs.loadMemberships()
+	if err != nil || len(store.Slots) == 0 {
+		t.Fatalf("loadMemberships after migration failed: slots=%d err=%v", len(store.Slots), err)
+	}
+	if _, _, ok := store.slotForLogin(account); !ok {
+		t.Fatal("expected account membership slot to be preserved")
+	}
+	st, _, err := dirs.loadSlotState(loginSlotKey(account), true)
+	if err != nil || st.Sent == 0 {
+		t.Fatalf("expected state.dat to be preserved, got %+v err=%v", st, err)
+	}
+	book := dirs.loadBookForSlot(member, loginSlotKey(account))
+	if book == nil || len(book.Pools["gemini"]) == 0 {
+		t.Fatalf("expected history.json pool window to be preserved, got %+v", book)
+	}
+	anchors := dirs.loadAnchors()
+	if len(anchors.Proofs) == 0 {
+		t.Fatalf("expected anchors.json proofs to be preserved, got %+v", anchors)
+	}
+	if cached, ok := dirs.readCachedQuota(member, account, time.Hour); !ok || cached.Raw == "" {
+		t.Fatalf("expected quota.json cache to be preserved, got ok=%v cached=%+v", ok, cached)
+	}
+	vc, ok := dirs.loadVerifiedCalls()
+	if !ok || len(vc.Calls) == 0 {
+		t.Fatalf("expected verified-calls.json calls to be preserved, got ok=%v vc=%+v", ok, vc)
+	}
+}
+
+func TestLinuxLegacyPlaintextUpgradeNoSelfConflict(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+	t.Setenv(linuxKeystoreEnv, linuxKeystoreMachine)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+
+	t.Run("syncRun migrates all six plaintext files without self-conflict timeout", func(t *testing.T) {
+		resetMasterKeyCache()
+		now := time.Now().Truncate(time.Second)
+		family := newFakeFamily(now)
+		server := httptest.NewServer(family)
+		t.Cleanup(server.Close)
+
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		member := membership{
+			Server: server.URL,
+			Scope:  scope{CLI: true, Desktop: true},
+			redemption: redemption{
+				Permit: family.permit,
+				Upload: family.upload,
+			},
+		}
+		seedFullLegacyPlaintextDir(t, dirs, member, now)
+
+		started := time.Now()
+		st := dirs.syncRun(false)
+		elapsed := time.Since(started)
+		if elapsed >= 2*time.Second {
+			t.Fatalf("syncRun took %v on legacy plaintext dir (possible lock self-conflict)", elapsed)
+		}
+		if st.State == "storage" || st.State == "busy" || st.State == "off" {
+			t.Fatalf("syncRun failed on legacy plaintext dir: %+v", st)
+		}
+		assertAllLegacyLedgersMigratedAndPreserved(t, dirs, member)
+	})
+
+	newAccountMember := func(now time.Time, seed string) membership {
+		return membership{
+			Server: "https://example.invalid",
+			Scope:  scope{CLI: true, Desktop: true},
+			redemption: redemption{
+				Permit: testPermit(now),
+				Upload: digest(seed),
+			},
+		}
+	}
+
+	t.Run("stopTargetWithConsent migrates without self-conflict or wiping ledgers", func(t *testing.T) {
+		resetMasterKeyCache()
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		member := newAccountMember(now, "tok-legacy-stop-target")
+		seedFullLegacyPlaintextDir(t, dirs, member, now)
+
+		started := time.Now()
+		st := dirs.stopTargetWithConsent(true, "unbound-other@example.com", false)
+		elapsed := time.Since(started)
+		if elapsed >= 2*time.Second {
+			t.Fatalf("stopTargetWithConsent took %v on legacy plaintext dir (possible lock self-conflict)", elapsed)
+		}
+		if st.State != "identity" {
+			t.Fatalf("stopTargetWithConsent(unbound) = %+v, want State=identity (must not fall through to stopAll)", st)
+		}
+		assertAllLegacyLedgersMigratedAndPreserved(t, dirs, member)
+	})
+
+	t.Run("guard under desktop-evidence.lock and quota.lock migrates without self-conflict", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+
+		// 1. recordDesktopAtGuarded with plain guard closure on legacy plaintext dir.
+		resetMasterKeyCache()
+		dirs1 := testPaths(t)
+		stubIdentity(t, account)
+		member1 := newAccountMember(now, "tok-legacy-record-desktop")
+		seedFullLegacyPlaintextDir(t, dirs1, member1, now)
+		root1 := filepath.Join(dirs1.roaming, "Antigravity")
+		writeDesktopProfile(t, dirs1, account)
+		writeDesktopLog(t, dirs1, "boot\n")
+		guard1 := func() error { return dirs1.guard(member1, account, now) }
+		started := time.Now()
+		if err := dirs1.recordDesktopAtGuarded(context.Background(), root1, guard1, account, "conv-legacy-1", 1, 0, "PreInvocation", now); err != nil {
+			t.Fatalf("recordDesktopAtGuarded failed on legacy plaintext dir: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed >= 2*time.Second {
+			t.Fatalf("recordDesktopAtGuarded took %v (possible lock self-conflict)", elapsed)
+		}
+		assertAllLegacyLedgersMigratedAndPreserved(t, dirs1, member1)
+
+		// 2. persistDesktopLogEntries with plain guard closure on legacy plaintext dir.
+		resetMasterKeyCache()
+		dirs2 := testPaths(t)
+		stubIdentity(t, account)
+		member2 := newAccountMember(now, "tok-legacy-persist-log")
+		seedFullLegacyPlaintextDir(t, dirs2, member2, now)
+		root2 := filepath.Join(dirs2.roaming, "Antigravity")
+		writeDesktopProfile(t, dirs2, account)
+		guard2 := func() error { return dirs2.guard(member2, account, now) }
+		started = time.Now()
+		if err := dirs2.persistDesktopLogEntries(context.Background(), root2, guard2, account, anchorBinding(account), map[string]time.Time{"resp-legacy-log-1": now}, now); err != nil {
+			t.Fatalf("persistDesktopLogEntries failed on legacy plaintext dir: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed >= 2*time.Second {
+			t.Fatalf("persistDesktopLogEntries took %v (possible lock self-conflict)", elapsed)
+		}
+		assertAllLegacyLedgersMigratedAndPreserved(t, dirs2, member2)
+
+		// 3. quotaWithTimeoutErr holding quota.lock and calling guard() on legacy plaintext dir.
+		resetMasterKeyCache()
+		dirs3 := testPaths(t)
+		stubIdentity(t, account)
+		member3 := newAccountMember(now, "tok-legacy-quota-guard")
+		// Expire cached quota so quotaWithTimeoutErr takes the write path (acquires quota.lock -> guard()).
+		seedFullLegacyPlaintextDir(t, dirs3, member3, now.Add(-2*time.Hour))
+		origUsageSource := usageSource
+		t.Cleanup(func() { usageSource = origUsageSource })
+		usageSource = func(context.Context, paths) []byte {
+			return []byte(`{"models":[]}`)
+		}
+		started = time.Now()
+		if _, err := dirs3.quotaWithTimeoutErr(context.Background(), member3, account, 3*time.Second); err != nil {
+			t.Fatalf("quotaWithTimeoutErr failed on legacy plaintext dir: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed >= 2*time.Second {
+			t.Fatalf("quotaWithTimeoutErr took %v (possible lock self-conflict)", elapsed)
+		}
+		assertAllLegacyLedgersMigratedAndPreserved(t, dirs3, member3)
+	})
 }
