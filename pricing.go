@@ -131,8 +131,9 @@ func validMoney(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= maxUploadUSD
 }
 
-// loadPrices prefers the Magpie models cache and falls back to the bundled
-// table so the plugin also works without Magpie installed.
+// loadPrices uses the bundled prices.json table as the authoritative baseline
+// for all known models, and supplements only unknown models from the Magpie
+// models.json cache when present and valid.
 func loadPrices(cache string) catalog {
 	prices := baseBundledPrices()
 	if strings.TrimSpace(cache) == "" {
@@ -166,27 +167,15 @@ func loadPrices(cache string) catalog {
 			if !strings.HasPrefix(id, prefix) {
 				continue
 			}
-			// Never let an invalid, negative, extreme, or incomplete models.json
-			// entry overwrite a valid bundled price.
-			if !model.Cost.valid() {
+			// Bundled prices.json is authoritative for all known models;
+			// never let unsigned external models.json entries overwrite them.
+			if _, exists := prices[id]; exists {
 				continue
 			}
-			if prev, exists := prices[id]; exists {
-				if model.Cost.Read == 0 && prev.Read > 0 {
-					model.Cost.Read = prev.Read
-				}
-				if model.Cost.Write == 0 && prev.Write > 0 {
-					model.Cost.Write = prev.Write
-				}
-				if model.Cost.Hour <= 0 && prev.Hour > 0 && (!isClaudeModel(id) || model.Cost.Input == prev.Input) {
-					model.Cost.Hour = prev.Hour
-				}
-				if len(model.Cost.Tiers) == 0 && len(prev.Tiers) > 0 {
-					model.Cost.Tiers = prev.Tiers
-				}
-				if len(model.Cost.ContextOver200k) == 0 && len(prev.ContextOver200k) > 0 {
-					model.Cost.ContextOver200k = prev.ContextOver200k
-				}
+			// Never let an invalid, negative, extreme, or incomplete models.json
+			// entry enter the catalog.
+			if !model.Cost.valid() {
+				continue
 			}
 			prices[id] = model.Cost
 		}

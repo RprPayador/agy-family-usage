@@ -289,9 +289,6 @@ func layout() (paths, error) {
 		data = validated
 	}
 	cache := filepath.Join(home, ".cache", "magpie")
-	if custom := os.Getenv("XDG_CACHE_HOME"); localPath(custom) {
-		cache = filepath.Join(custom, "magpie")
-	}
 	config := filepath.Join(home, ".config", "magpie")
 	if custom := os.Getenv("XDG_CONFIG_HOME"); localPath(custom) {
 		config = filepath.Join(custom, "magpie")

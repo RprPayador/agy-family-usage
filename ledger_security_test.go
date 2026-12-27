@@ -380,8 +380,9 @@ func TestLayoutHonorsEnvOverridesWhileIsolatingTrustedDataDir(t *testing.T) {
 	if got.config != filepath.Join(customConfig, "magpie") {
 		t.Fatalf("layout() must honor XDG_CONFIG_HOME: got %q want %q", got.config, filepath.Join(customConfig, "magpie"))
 	}
-	if got.cache != filepath.Join(customCache, "magpie") {
-		t.Fatalf("layout() must honor XDG_CACHE_HOME: got %q want %q", got.cache, filepath.Join(customCache, "magpie"))
+	wantCache := filepath.Join(home, ".cache", "magpie")
+	if got.cache != wantCache {
+		t.Fatalf("layout() must ignore XDG_CACHE_HOME: got %q want %q", got.cache, wantCache)
 	}
 	if got.defaultData != expectedDefaultData || got.trustedDataDir() != expectedDefaultData {
 		t.Fatalf("AGY_FAMILY_USAGE_DATA must not redirect defaultData/trustedDataDir: got (%q, %q) want %q",
