@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -378,22 +379,43 @@ func (dirs paths) hasValidStorageSealLocked() bool {
 	return dirs.hasValidStorageSealWithLock(true)
 }
 
+func (dirs paths) openEnvelopeWithRefresh(name string, raw []byte, locked bool) ([]byte, error) {
+	if !hasEnvelopeMagic(raw) {
+		return nil, invalidStorage
+	}
+	key, fromCache, err := getMasterKeyWithLock(dirs.data, locked)
+	if err != nil {
+		return nil, err
+	}
+	defer zeroBytes(key)
+
+	plain, err := openEnvelope(key, name, raw)
+	if err == nil || !fromCache {
+		return plain, err
+	}
+
+	refreshedKey, reloadErr := reloadMasterKeyWithLock(dirs.data, locked)
+	if reloadErr != nil {
+		return nil, invalidStorage
+	}
+	defer zeroBytes(refreshedKey)
+
+	if bytes.Equal(refreshedKey, key) {
+		return nil, invalidStorage
+	}
+	plain, err = openEnvelope(refreshedKey, name, raw)
+	if err != nil {
+		return nil, invalidStorage
+	}
+	return plain, nil
+}
+
 func (dirs paths) hasValidStorageSealWithLock(locked bool) bool {
 	raw, err := readFile(filepath.Join(dirs.data, storageSealFile), maxProtectedFileBytes)
 	if err != nil || !hasEnvelopeMagic(raw) {
 		return false
 	}
-	var key []byte
-	if locked {
-		key, err = getMasterKeyLocked(dirs.data)
-	} else {
-		key, err = getMasterKey(dirs.data)
-	}
-	if err != nil {
-		return false
-	}
-	defer zeroBytes(key)
-	plain, err := openEnvelope(key, storageSealFile, raw)
+	plain, err := dirs.openEnvelopeWithRefresh(storageSealFile, raw, locked)
 	if err != nil {
 		return false
 	}
@@ -557,15 +579,9 @@ func (dirs paths) load(name string, value any) error {
 		}
 	}
 	if hasEnvelopeMagic(raw) {
-		key, err := getMasterKey(dirs.data)
+		plain, err := dirs.openEnvelopeWithRefresh(name, raw, false)
 		if err != nil {
 			return err
-		}
-		defer zeroBytes(key)
-
-		plain, err := openEnvelope(key, name, raw)
-		if err != nil {
-			return invalidStorage
 		}
 		defer zeroBytes(plain)
 
@@ -609,15 +625,9 @@ func (dirs paths) loadMigrating(name string, value any) (migrated bool, err erro
 		}
 	}
 	if hasEnvelopeMagic(raw) {
-		key, err := getMasterKey(dirs.data)
+		plain, err := dirs.openEnvelopeWithRefresh(name, raw, false)
 		if err != nil {
 			return false, err
-		}
-		defer zeroBytes(key)
-
-		plain, err := openEnvelope(key, name, raw)
-		if err != nil {
-			return false, invalidStorage
 		}
 		defer zeroBytes(plain)
 
@@ -636,12 +646,7 @@ func (dirs paths) unseal(name string, raw []byte) ([]byte, error) {
 	if !hasEnvelopeMagic(raw) {
 		return nil, invalidStorage
 	}
-	key, err := getMasterKey(dirs.data)
-	if err != nil {
-		return nil, err
-	}
-	defer zeroBytes(key)
-	return openEnvelope(key, name, raw)
+	return dirs.openEnvelopeWithRefresh(name, raw, false)
 }
 
 func (dirs paths) clearStorageKey() {

@@ -60,10 +60,12 @@ func loadKeyFromStoreLocked(store storageKeyStore, dataDir string) ([]byte, erro
 }
 
 var (
-	unixKeyStoreMu     sync.RWMutex
-	storageKeyCreateMu sync.Mutex
-	unixKeyStore       storageKeyStore = newPlatformKeyStore()
-	masterKeyCache                     = map[string][]byte{}
+	unixKeyStoreMu      sync.RWMutex
+	storageKeyCreateMu  sync.Mutex
+	unixKeyStore        storageKeyStore = newPlatformKeyStore()
+	masterKeyCache                      = map[string][]byte{}
+	masterKeyCacheEpoch uint64
+	masterKeyCacheGen   = map[string]uint64{}
 )
 
 // canonicalDataDir normalizes dataDir by resolving symlinks along the longest
@@ -190,6 +192,27 @@ func clearMasterKeyCacheLocked() {
 		zeroBytes(v)
 		delete(masterKeyCache, k)
 	}
+	masterKeyCacheEpoch++
+	clear(masterKeyCacheGen)
+}
+
+func evictMasterKeyCacheLocked(cacheKey string) {
+	if old, ok := masterKeyCache[cacheKey]; ok {
+		zeroBytes(old)
+		delete(masterKeyCache, cacheKey)
+	}
+	masterKeyCacheGen[cacheKey]++
+}
+
+func storeMasterKeyCache(cacheKey string, store storageKeyStore, epoch, gen uint64, key []byte) {
+	unixKeyStoreMu.Lock()
+	if unixKeyStore == store && masterKeyCacheEpoch == epoch && masterKeyCacheGen[cacheKey] == gen {
+		if old, ok := masterKeyCache[cacheKey]; ok {
+			zeroBytes(old)
+		}
+		masterKeyCache[cacheKey] = bytes.Clone(key)
+	}
+	unixKeyStoreMu.Unlock()
 }
 
 func zeroBytes(b []byte) {
@@ -320,25 +343,68 @@ func masterKeyPresentWithLock(dataDir string, locked bool) bool {
 }
 
 func getMasterKey(dataDir string) ([]byte, error) {
-	return getMasterKeyWithLock(dataDir, false)
+	key, _, err := getMasterKeyWithLock(dataDir, false)
+	return key, err
 }
 
 // getMasterKeyLocked is the lock-held variant of getMasterKey for callers that
 // already hold acquireStorageKeyLock(dataDir).
 func getMasterKeyLocked(dataDir string) ([]byte, error) {
-	return getMasterKeyWithLock(dataDir, true)
+	key, _, err := getMasterKeyWithLock(dataDir, true)
+	return key, err
 }
 
-func getMasterKeyWithLock(dataDir string, locked bool) ([]byte, error) {
+func getMasterKeyWithLock(dataDir string, locked bool) ([]byte, bool, error) {
 	cacheKey := canonicalDataDir(dataDir)
 	unixKeyStoreMu.RLock()
 	if cached, ok := masterKeyCache[cacheKey]; ok && len(cached) == masterKeySize {
 		keyCopy := bytes.Clone(cached)
 		unixKeyStoreMu.RUnlock()
-		return keyCopy, nil
+		return keyCopy, true, nil
 	}
 	store := unixKeyStore
+	epoch := masterKeyCacheEpoch
+	gen := masterKeyCacheGen[cacheKey]
 	unixKeyStoreMu.RUnlock()
+
+	if store == nil {
+		return nil, false, invalidStorage
+	}
+	var (
+		key []byte
+		err error
+	)
+	if locked {
+		key, err = loadKeyFromStoreLocked(store, dataDir)
+	} else {
+		key, err = store.loadKey(dataDir)
+	}
+	if err != nil {
+		if errors.Is(err, errKeyNotFound) {
+			return nil, false, invalidStorage
+		}
+		if errors.Is(err, invalidStorage) {
+			return nil, false, err
+		}
+		return nil, false, invalidStorage
+	}
+	if len(key) != masterKeySize {
+		zeroBytes(key)
+		return nil, false, invalidStorage
+	}
+
+	storeMasterKeyCache(cacheKey, store, epoch, gen, key)
+	return key, false, nil
+}
+
+func reloadMasterKeyWithLock(dataDir string, locked bool) ([]byte, error) {
+	cacheKey := canonicalDataDir(dataDir)
+	unixKeyStoreMu.Lock()
+	evictMasterKeyCacheLocked(cacheKey)
+	store := unixKeyStore
+	epoch := masterKeyCacheEpoch
+	gen := masterKeyCacheGen[cacheKey]
+	unixKeyStoreMu.Unlock()
 
 	if store == nil {
 		return nil, invalidStorage
@@ -366,14 +432,7 @@ func getMasterKeyWithLock(dataDir string, locked bool) ([]byte, error) {
 		return nil, invalidStorage
 	}
 
-	unixKeyStoreMu.Lock()
-	if unixKeyStore == store {
-		if old, ok := masterKeyCache[cacheKey]; ok {
-			zeroBytes(old)
-		}
-		masterKeyCache[cacheKey] = bytes.Clone(key)
-	}
-	unixKeyStoreMu.Unlock()
+	storeMasterKeyCache(cacheKey, store, epoch, gen, key)
 	return key, nil
 }
 
@@ -386,6 +445,8 @@ func getOrCreateMasterKey(dataDir string) ([]byte, error) {
 		return keyCopy, nil
 	}
 	store := unixKeyStore
+	epoch := masterKeyCacheEpoch
+	gen := masterKeyCacheGen[cacheKey]
 	unixKeyStoreMu.RUnlock()
 
 	if store == nil {
@@ -397,14 +458,7 @@ func getOrCreateMasterKey(dataDir string) ([]byte, error) {
 			zeroBytes(key)
 			return nil, invalidStorage
 		}
-		unixKeyStoreMu.Lock()
-		if unixKeyStore == store {
-			if old, ok := masterKeyCache[cacheKey]; ok {
-				zeroBytes(old)
-			}
-			masterKeyCache[cacheKey] = bytes.Clone(key)
-		}
-		unixKeyStoreMu.Unlock()
+		storeMasterKeyCache(cacheKey, store, epoch, gen, key)
 		return key, nil
 	}
 	if !errors.Is(err, errKeyNotFound) {
@@ -435,6 +489,8 @@ func getOrCreateMasterKeyLocked(dataDir string) ([]byte, error) {
 		return keyCopy, nil
 	}
 	store := unixKeyStore
+	epoch := masterKeyCacheEpoch
+	gen := masterKeyCacheGen[cacheKey]
 	unixKeyStoreMu.RUnlock()
 
 	if store == nil {
@@ -458,23 +514,13 @@ func getOrCreateMasterKeyLocked(dataDir string) ([]byte, error) {
 		return nil, invalidStorage
 	}
 
-	unixKeyStoreMu.Lock()
-	if unixKeyStore == store {
-		if old, ok := masterKeyCache[cacheKey]; ok {
-			zeroBytes(old)
-		}
-		masterKeyCache[cacheKey] = bytes.Clone(key)
-	}
-	unixKeyStoreMu.Unlock()
+	storeMasterKeyCache(cacheKey, store, epoch, gen, key)
 	return key, nil
 }
 
 func evictMasterKeyCache(cacheKey string) {
 	unixKeyStoreMu.Lock()
-	if old, ok := masterKeyCache[cacheKey]; ok {
-		zeroBytes(old)
-		delete(masterKeyCache, cacheKey)
-	}
+	evictMasterKeyCacheLocked(cacheKey)
 	unixKeyStoreMu.Unlock()
 }
 
@@ -493,10 +539,7 @@ func deleteMasterKey(dataDir string) {
 
 	unixKeyStoreMu.Lock()
 	store := unixKeyStore
-	if old, ok := masterKeyCache[cacheKey]; ok {
-		zeroBytes(old)
-		delete(masterKeyCache, cacheKey)
-	}
+	evictMasterKeyCacheLocked(cacheKey)
 	unixKeyStoreMu.Unlock()
 	if store != nil {
 		_ = store.deleteKey(dataDir)
