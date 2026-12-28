@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2016,6 +2018,143 @@ func TestPersistDesktopLogEntriesGuardBlocksAfterFullAndSingleSlotStop(t *testin
 		// After all concurrent workers and stop finish, anchors.json must not exist.
 		if _, err := os.Stat(filepath.Join(dirs.data, anchorFile)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("anchors.json resurrected during concurrent stop: %v", err)
+		}
+	})
+}
+
+func TestHashDesktopLogCompletePrefixOverlongTrailingPartialAndCompleteLines(t *testing.T) {
+	sha256Hex := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:])
+	}
+
+	t.Run("complete_prefix_followed_by_overlong_trailing_partial_line", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+		stubAuditSources(t, nil, winINetProxyConfig{})
+
+		root := filepath.Join(dirs.roaming, "Antigravity")
+		logPath := filepath.Join(root, "logs", "language_server.log")
+
+		completePrefix := desktopResponseLine(now.Add(-2*time.Minute), "resp-before-overlong-eof1")
+		// Overlong (>128 KiB) unterminated trailing line containing foreign/boundary keywords.
+		overlongPartial := fmt.Sprintf("ERROR: logging before google.Init: I%s       1 server_oauth.go:215] applyAuthResult: email=other@example.invalid, [auth-login] payload=%s",
+			desktopStamp(now.Add(-time.Minute)), strings.Repeat("x", desktopLogBufBytes+4096))
+		writeDesktopLog(t, dirs, completePrefix+overlongPartial)
+
+		gotBytes, gotDigest, gotState, err := hashDesktopLogCompletePrefix(logPath, account)
+		if err != nil {
+			t.Fatalf("hashDesktopLogCompletePrefix returned unexpected error: %v", err)
+		}
+		if gotBytes != int64(len(completePrefix)) {
+			t.Fatalf("completeBytes = %d, want %d", gotBytes, len(completePrefix))
+		}
+		if wantDigest := sha256Hex(completePrefix); gotDigest != wantDigest {
+			t.Fatalf("prefixDigest = %s, want %s", gotDigest, wantDigest)
+		}
+		if gotState != desktopAuthDefaultTrusted {
+			t.Fatalf("authState = %v, want %v (uncommitted partial line must not advance authState)", gotState, desktopAuthDefaultTrusted)
+		}
+
+		// PreInvocation must succeed and persist acct.Pending anchored at the complete prefix.
+		if err := dirs.recordDesktopAtGuarded(context.Background(), root, nil, account, "conv-overlong-eof", 1, 0, "PreInvocation", now); err != nil {
+			t.Fatalf("recordDesktopAtGuarded PreInvocation failed: %v", err)
+		}
+		key := digest(root + "\x00conv-overlong-eof\x001\x000")
+		book := dirs.loadAnchors()
+		acct := book.Accounts[anchorBinding(account)]
+		pending, ok := acct.Pending[key]
+		if !ok {
+			t.Fatalf("expected acct.Pending[%s] to be saved, got %+v", key, acct.Pending)
+		}
+		if pending.Bytes != int64(len(completePrefix)) || pending.Prefix != sha256Hex(completePrefix) {
+			t.Fatalf("unexpected pending anchor: got %+v, want bytes=%d prefix=%s", pending, len(completePrefix), sha256Hex(completePrefix))
+		}
+
+		// Once the overlong foreign line flushes '\n' and a subsequent response arrives,
+		// PostInvocation verifies the delta and rejects the response due to the foreign line.
+		postAt := now.Add(2 * time.Second)
+		writeDesktopLog(t, dirs, completePrefix+overlongPartial+"\r\n"+desktopResponseLine(now.Add(time.Second), "resp-after-foreign-flush1"))
+		if err := dirs.recordDesktopAtGuarded(context.Background(), root, nil, account, "conv-overlong-eof", 1, 0, "PostInvocation", postAt); err != nil {
+			t.Fatalf("recordDesktopAtGuarded PostInvocation failed: %v", err)
+		}
+		afterBook := dirs.loadAnchors()
+		afterAcct := afterBook.Accounts[anchorBinding(account)]
+		if _, leaked := afterAcct.Proofs[digest("resp-after-foreign-flush1")]; leaked {
+			t.Fatal("foreign overlong line flushed before PostInvocation must block proof creation")
+		}
+	})
+
+	t.Run("only_overlong_trailing_partial_line_returns_no_evidence", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+		stubAuditSources(t, nil, winINetProxyConfig{})
+
+		root := filepath.Join(dirs.roaming, "Antigravity")
+		logPath := filepath.Join(root, "logs", "language_server.log")
+		writeDesktopLog(t, dirs, strings.Repeat("a", desktopLogBufBytes+8192))
+
+		gotBytes, _, _, err := hashDesktopLogCompletePrefix(logPath, account)
+		if !errors.Is(err, noEvidence) || gotBytes != 0 {
+			t.Fatalf("expected noEvidence with completeBytes=0, got bytes=%d err=%v", gotBytes, err)
+		}
+		if err := dirs.recordDesktopAtGuarded(context.Background(), root, nil, account, "conv-only-partial", 1, 0, "PreInvocation", now); !errors.Is(err, noEvidence) {
+			t.Fatalf("expected PreInvocation to return noEvidence, got %v", err)
+		}
+	})
+
+	t.Run("overlong_complete_line_hashed_and_advances_auth_state", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+
+		root := filepath.Join(dirs.roaming, "Antigravity")
+		logPath := filepath.Join(root, "logs", "language_server.log")
+
+		prefix := desktopResponseLine(now.Add(-3*time.Minute), "resp-before-overlong-ok01")
+		overlongBenign := fmt.Sprintf("ERROR: logging before google.Init: I%s       1 worker.go:12] blob=%s\n",
+			desktopStamp(now.Add(-2*time.Minute)), strings.Repeat("b", desktopLogBufBytes+4096))
+		suffix := desktopResponseLine(now.Add(-time.Minute), "resp-after-overlong-ok001")
+		overlongTail := "tail=" + strings.Repeat("z", desktopLogBufBytes+2048)
+
+		// Complete overlong benign line followed by another complete line and an overlong partial tail.
+		completePart := prefix + overlongBenign + suffix
+		writeDesktopLog(t, dirs, completePart+overlongTail)
+
+		gotBytes, gotDigest, gotState, err := hashDesktopLogCompletePrefix(logPath, account)
+		if err != nil {
+			t.Fatalf("hashDesktopLogCompletePrefix failed: %v", err)
+		}
+		if gotBytes != int64(len(completePart)) {
+			t.Fatalf("completeBytes = %d, want %d", gotBytes, len(completePart))
+		}
+		if wantDigest := sha256Hex(completePart); gotDigest != wantDigest {
+			t.Fatalf("prefixDigest = %s, want %s", gotDigest, wantDigest)
+		}
+		if gotState != desktopAuthDefaultTrusted {
+			t.Fatalf("authState = %v, want %v", gotState, desktopAuthDefaultTrusted)
+		}
+
+		// Complete overlong foreign line advances authState to desktopAuthForeignBlocked.
+		overlongForeign := fmt.Sprintf("ERROR: logging before google.Init: I%s       1 server_oauth.go:215] applyAuthResult: email=other@example.invalid, pad=%s\n",
+			desktopStamp(now.Add(-time.Minute)), strings.Repeat("c", desktopLogBufBytes+4096))
+		fullForeign := prefix + overlongForeign
+		writeDesktopLog(t, dirs, fullForeign)
+
+		gotBytes, gotDigest, gotState, err = hashDesktopLogCompletePrefix(logPath, account)
+		if err != nil {
+			t.Fatalf("hashDesktopLogCompletePrefix (foreign) failed: %v", err)
+		}
+		if gotBytes != int64(len(fullForeign)) || gotDigest != sha256Hex(fullForeign) {
+			t.Fatalf("unexpected bytes/digest for overlong foreign line: got (%d, %s), want (%d, %s)", gotBytes, gotDigest, len(fullForeign), sha256Hex(fullForeign))
+		}
+		if gotState != desktopAuthForeignBlocked {
+			t.Fatalf("authState = %v, want %v", gotState, desktopAuthForeignBlocked)
 		}
 	})
 }

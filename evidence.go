@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"hash"
 	"io"
 	"net/url"
 	"os"
@@ -87,6 +88,7 @@ var (
 
 	errStepDBTooLarge   = errors.New("step database exceeds snapshot size limit")
 	errStepDBNotRegular = errors.New("step database path is not a regular file")
+	statStepDBFn        = statStepDB
 )
 
 var (
@@ -531,9 +533,10 @@ type cachedStepRecord struct {
 }
 
 type stepReadDiag struct {
-	missingMeta        int
-	stepsTruncated     bool
-	genBudgetTruncated bool
+	missingMeta          int
+	stepsTruncated       bool
+	genBudgetTruncated   bool
+	snapshotInconsistent bool
 }
 
 type stepDBCacheEntry struct {
@@ -774,7 +777,7 @@ func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, 
 	}
 	maybeCleanupStaleStepTempDirs(time.Now())
 
-	beforeFP, _, err := statStepDB(path)
+	beforeFP, _, err := statStepDBFn(path)
 	if err != nil {
 		retryable := !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errStepDBNotRegular)
 		return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
@@ -811,7 +814,7 @@ func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, 
 		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
 	}
 
-	afterFP, _, afterErr := statStepDB(path)
+	afterFP, _, afterErr := statStepDBFn(path)
 	consistent := afterErr == nil && afterFP == beforeFP
 
 	dbCtx, cancel := newConversationDBContext(ctx)
@@ -985,7 +988,7 @@ func stepsWithDiag(ctx context.Context, path string, since, now time.Time, accep
 	if err := ctx.Err(); err != nil {
 		return nil, stepReadDiag{}, err
 	}
-	fp, latestMod, err := statStepDB(path)
+	fp, latestMod, err := statStepDBFn(path)
 	if err != nil {
 		return nil, stepReadDiag{}, err
 	}
@@ -1040,6 +1043,9 @@ func stepsWithDiag(ctx context.Context, path string, since, now time.Time, accep
 		}
 		if !consistent && attempt < stepsMaxAttempts-1 && ctx.Err() == nil {
 			continue
+		}
+		if !consistent {
+			diag.snapshotInconsistent = true
 		}
 		calls, missingMeta := filterStepRecords(records, since, now, checkAccept)
 		diag.missingMeta = missingMeta
@@ -1322,15 +1328,24 @@ func hashDesktopLogCompletePrefix(path, login string) (int64, string, desktopAut
 			return 0, "", desktopAuthForeignBlocked, noEvidence
 		}
 		if errors.Is(readErr, bufio.ErrBufferFull) {
-			_, _ = hasher.Write(line)
-			completeBytes += int64(len(line))
+			lineHasher, cloneErr := hasher.(hash.Cloner).Clone()
+			if cloneErr != nil {
+				return 0, "", desktopAuthForeignBlocked, cloneErr
+			}
+			_, _ = lineHasher.Write(line)
+			lineBytes := int64(len(line))
 			overlongForeign, overlongBoundary, overErr := scanOverlongDesktopLine(reader, line, &scanned, maxDesktopLogBytes, func(chunk []byte) {
-				_, _ = hasher.Write(chunk)
-				completeBytes += int64(len(chunk))
+				_, _ = lineHasher.Write(chunk)
+				lineBytes += int64(len(chunk))
 			})
+			if errors.Is(overErr, io.EOF) {
+				break
+			}
 			if overErr != nil {
 				return 0, "", desktopAuthForeignBlocked, noEvidence
 			}
+			hasher = lineHasher
+			completeBytes += lineBytes
 			if overlongForeign {
 				authState = advanceDesktopAuthState(authState, desktopAuthForeign)
 			} else if overlongBoundary {
@@ -2335,6 +2350,9 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 			}
 			if diag.genBudgetTruncated {
 				skips["gen-metadata-budget"]++
+			}
+			if diag.snapshotInconsistent {
+				skips["db-snapshot-inconsistent"]++
 			}
 			for _, row := range rows {
 				if isDesktop {

@@ -763,3 +763,84 @@ func TestStepsSkipsCopyingLockedSHMSidecar(t *testing.T) {
 		t.Fatalf("unexpected calls recovered with unreadable -shm: %+v", got)
 	}
 }
+
+func TestStepsSnapshotInconsistentAfterMaxAttemptsPropagatesDiagAndPartial(t *testing.T) {
+	globalStepDBCache.clear()
+	now := time.Now().Truncate(time.Second)
+	since := now.Add(-time.Hour)
+	dirs, member, _ := joinedPanel(t, now)
+	base := now.Truncate(5 * time.Minute).Add(-15 * time.Minute)
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+
+	writeLog(t, cli, account, "resp-inconsistent-ok-0001")
+	writeStep(t, cli, "conv-inconsistent", "resp-inconsistent-ok-0001", "gemini-4-neon-d", base, tokens{Input: 1000, Output: 200})
+	dbPath := filepath.Join(cli, "conversations", "conv-inconsistent.db")
+
+	var statCalls int64
+	origStat := statStepDBFn
+	t.Cleanup(func() { statStepDBFn = origStat })
+	statStepDBFn = func(path string) (stepDBFingerprint, time.Time, error) {
+		fp, latestMod, err := origStat(path)
+		if err != nil {
+			return fp, latestMod, err
+		}
+		if filepath.Clean(path) == filepath.Clean(dbPath) {
+			statCalls++
+			fp.wal.mod += statCalls
+		}
+		return fp, latestMod, nil
+	}
+
+	// 1. Direct stepsWithDiag check: 3 inconsistent attempts return valid calls,
+	// set diag.snapshotInconsistent=true, and do not populate globalStepDBCache.
+	beforeCopies := stepSnapshotCopies.Load()
+	got, diag, err := stepsWithDiag(t.Context(), dbPath, since, now, func(call) bool { return true })
+	if err != nil {
+		t.Fatalf("expected nil error on inconsistent snapshot exhaustion, got %v", err)
+	}
+	if !diag.snapshotInconsistent {
+		t.Fatalf("expected diag.snapshotInconsistent=true, got %+v", diag)
+	}
+	if len(got) != 1 || got[0].ID != "resp-inconsistent-ok-0001" {
+		t.Fatalf("expected valid call preserved on inconsistent snapshot, got %+v", got)
+	}
+	if copies := stepSnapshotCopies.Load() - beforeCopies; copies != stepsMaxAttempts {
+		t.Fatalf("expected %d snapshot copy attempts, got %d", stepsMaxAttempts, copies)
+	}
+	globalStepDBCache.mu.Lock()
+	_, cached := globalStepDBCache.entries[stepCacheKey(dbPath)]
+	globalStepDBCache.mu.Unlock()
+	if cached {
+		t.Fatal("inconsistent snapshot must not be written to globalStepDBCache")
+	}
+
+	// 2. evidenceWithConflicts records db-snapshot-inconsistent while keeping valid calls.
+	calls, skips, _ := dirs.evidenceWithConflicts(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+	if len(calls) != 1 || calls["resp-inconsistent-ok-0001"].Model != "gemini-4-neon" {
+		t.Fatalf("expected valid call collected, got %+v", calls)
+	}
+	if skips["db-snapshot-inconsistent"] != 1 {
+		t.Fatalf("expected skips[db-snapshot-inconsistent]=1, got %v", skips)
+	}
+
+	// 3. member.go syncRun propagates skip and marks Partial=true.
+	status := dirs.syncRun(false)
+	if status.State != "sent" {
+		t.Fatalf("expected sent state, got %+v", status)
+	}
+	if status.Skipped["db-snapshot-inconsistent"] != 1 {
+		t.Fatalf("expected Skipped[db-snapshot-inconsistent]=1, got %v", status.Skipped)
+	}
+	panel := dirs.panelStatus()
+	if len(panel.Personal) != 1 || !panel.Personal[0].Partial {
+		t.Fatalf("expected member.go personal sample Partial=true, got %+v", panel.Personal)
+	}
+
+	// 4. personal.go live fallback scan also marks Partial=true.
+	_ = os.Remove(filepath.Join(dirs.data, personalFile))
+	_ = os.Remove(filepath.Join(dirs.data, personalViewFile))
+	live := dirs.scanPersonalReadOnly(t.Context(), member, account, panel.Report, nil, now.UnixMilli())
+	if len(live) != 1 || !live[0].Partial {
+		t.Fatalf("expected personal.go live window Partial=true, got %+v", live)
+	}
+}
