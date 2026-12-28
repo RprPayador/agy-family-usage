@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -761,4 +763,412 @@ func TestPersistDesktopLogEntriesGuardDoesNotRecreateMasterKeyAfterStop(t *testi
 	if store.createCalls != createsAfterStop || masterKeyPresent(dirs.data) {
 		t.Fatalf("master key was recreated after stop: createCalls=%d (was %d), present=%v", store.createCalls, createsAfterStop, masterKeyPresent(dirs.data))
 	}
+}
+
+type blockingLoadKeyStore struct {
+	*memoryKeyStore
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingLoadKeyStore) loadKey(dataDir string) ([]byte, error) {
+	key, err := s.memoryKeyStore.loadKey(dataDir)
+	if err == nil {
+		s.once.Do(func() {
+			close(s.entered)
+			<-s.release
+		})
+	}
+	return key, err
+}
+
+func TestMasterKeyCacheGenerationPreventsGhostKeyBackfill(t *testing.T) {
+	cases := []struct {
+		name string
+		call func(dataDir string) ([]byte, error)
+	}{
+		{
+			name: "getMasterKey",
+			call: func(dataDir string) ([]byte, error) {
+				return getMasterKey(dataDir)
+			},
+		},
+		{
+			name: "getOrCreateMasterKey",
+			call: func(dataDir string) ([]byte, error) {
+				return getOrCreateMasterKey(dataDir)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := newMemoryKeyStore()
+			store := &blockingLoadKeyStore{
+				memoryKeyStore: base,
+				entered:        make(chan struct{}),
+				release:        make(chan struct{}),
+			}
+			defer setUnixKeyStore(store)()
+
+			dataDir := filepath.Join(t.TempDir(), "ghost-key-dir")
+			if err := ensureDataDir(dataDir); err != nil {
+				t.Fatalf("ensureDataDir: %v", err)
+			}
+			k1, err := base.createKey(dataDir)
+			if err != nil {
+				t.Fatalf("createKey: %v", err)
+			}
+			defer zeroBytes(k1)
+
+			// Ensure cache is empty so the caller takes the lockless loadKey path.
+			resetMasterKeyCache()
+
+			loadDone := make(chan error, 1)
+			go func() {
+				key, loadErr := tc.call(dataDir)
+				if key != nil {
+					zeroBytes(key)
+				}
+				loadDone <- loadErr
+			}()
+
+			select {
+			case <-store.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for loadKey to block")
+			}
+
+			// Concurrent deleteMasterKey completes deletion and both evictions
+			// while the in-flight loadKey goroutine still holds K1.
+			deleteMasterKey(dataDir)
+
+			// Unblock the stale loadKey goroutine so it attempts to backfill cache.
+			close(store.release)
+
+			select {
+			case loadErr := <-loadDone:
+				if loadErr != nil {
+					t.Fatalf("%s returned unexpected error: %v", tc.name, loadErr)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for %s to finish", tc.name)
+			}
+
+			cacheKey := canonicalDataDir(dataDir)
+			unixKeyStoreMu.RLock()
+			cachedKey, cached := masterKeyCache[cacheKey]
+			unixKeyStoreMu.RUnlock()
+			if cached {
+				t.Fatalf("ghost key was backfilled into masterKeyCache (len=%d)", len(cachedKey))
+			}
+			if masterKeyPresent(dataDir) {
+				t.Fatal("masterKeyPresent = true after deleteMasterKey, want false")
+			}
+		})
+	}
+
+	t.Run("concurrent read write delete stress", func(t *testing.T) {
+		store := newMemoryKeyStore()
+		defer setUnixKeyStore(store)()
+
+		dataDir := filepath.Join(t.TempDir(), "stress-dir")
+		if err := ensureDataDir(dataDir); err != nil {
+			t.Fatalf("ensureDataDir: %v", err)
+		}
+
+		const workers = 8
+		const iters = 40
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			id := w
+			go func() {
+				defer wg.Done()
+				for i := 0; i < iters; i++ {
+					switch (id + i) % 3 {
+					case 0:
+						if key, err := getMasterKey(dataDir); err == nil {
+							zeroBytes(key)
+						}
+					case 1:
+						if key, err := getOrCreateMasterKey(dataDir); err == nil {
+							zeroBytes(key)
+						}
+					case 2:
+						deleteMasterKey(dataDir)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+
+		// Final delete must leave both store and cache completely clean.
+		deleteMasterKey(dataDir)
+		cacheKey := canonicalDataDir(dataDir)
+		unixKeyStoreMu.RLock()
+		_, cached := masterKeyCache[cacheKey]
+		unixKeyStoreMu.RUnlock()
+		if cached {
+			t.Fatal("masterKeyCache entry remained after final deleteMasterKey")
+		}
+		if masterKeyPresent(dataDir) {
+			t.Fatal("masterKeyPresent = true after final deleteMasterKey")
+		}
+	})
+}
+
+type lockedTrackingKeyStore struct {
+	*memoryKeyStore
+	lockedLoadCalls atomic.Int32
+	plainLoadCalls  atomic.Int32
+}
+
+func (s *lockedTrackingKeyStore) loadKey(dataDir string) ([]byte, error) {
+	s.plainLoadCalls.Add(1)
+	return s.memoryKeyStore.loadKey(dataDir)
+}
+
+func (s *lockedTrackingKeyStore) loadKeyLocked(dataDir string) ([]byte, error) {
+	s.lockedLoadCalls.Add(1)
+	return s.memoryKeyStore.loadKey(dataDir)
+}
+
+func TestUnixStorageDecryptionRefreshesStaleKeyCacheAfterExternalRotation(t *testing.T) {
+	seedRotatedFixture := func(t *testing.T) (paths, *lockedTrackingKeyStore, []byte, []byte, stateData, anchorBook) {
+		t.Helper()
+		base := newMemoryKeyStore()
+		store := &lockedTrackingKeyStore{memoryKeyStore: base}
+		t.Cleanup(setUnixKeyStore(store))
+
+		dirs := paths{data: filepath.Join(t.TempDir(), "rotated-dir")}
+		if err := ensureDataDir(dirs.data); err != nil {
+			t.Fatalf("ensureDataDir: %v", err)
+		}
+
+		// Write initial files with K1 so K1 is populated in masterKeyCache.
+		initialState := stateData{LastState: "sent", Sent: 100, Interval: 300, Version: "0.4.20"}
+		initialAnchor := anchorBook{Login: "bind-k1"}
+		if err := dirs.save(stateFile, initialState); err != nil {
+			t.Fatalf("save state with K1: %v", err)
+		}
+		if err := dirs.save(anchorFile, initialAnchor); err != nil {
+			t.Fatalf("save anchor with K1: %v", err)
+		}
+		if err := dirs.writeStorageSeal(); err != nil {
+			t.Fatalf("writeStorageSeal with K1: %v", err)
+		}
+
+		k1, err := base.loadKey(dirs.data)
+		if err != nil {
+			t.Fatalf("load K1: %v", err)
+		}
+		t.Cleanup(func() { zeroBytes(k1) })
+
+		// Simulate external process rotating the keystore key to K2 and rewriting
+		// disk envelopes with K2 while leaving this process's masterKeyCache on K1.
+		k2, err := generateRandomKey()
+		if err != nil {
+			t.Fatalf("generate K2: %v", err)
+		}
+		t.Cleanup(func() { zeroBytes(k2) })
+		if bytes.Equal(k1, k2) {
+			k2[0] ^= 0xff
+		}
+
+		base.mu.Lock()
+		base.keys[filepath.Clean(dirs.data)] = bytes.Clone(k2)
+		base.mu.Unlock()
+
+		rotatedState := stateData{LastState: "waiting", Sent: 200, Interval: 600, Version: "0.4.21"}
+		rotatedAnchor := anchorBook{Login: "bind-k2"}
+		if err := dirs.saveWithKey(stateFile, rotatedState, k2); err != nil {
+			t.Fatalf("saveWithKey state with K2: %v", err)
+		}
+		if err := dirs.saveWithKey(anchorFile, rotatedAnchor, k2); err != nil {
+			t.Fatalf("saveWithKey anchor with K2: %v", err)
+		}
+		if err := dirs.saveWithKey(storageSealFile, newStorageSealMarker(), k2); err != nil {
+			t.Fatalf("saveWithKey seal with K2: %v", err)
+		}
+
+		// Confirm cache still holds stale K1 before the test path runs.
+		cacheKey := canonicalDataDir(dirs.data)
+		unixKeyStoreMu.RLock()
+		cached := bytes.Clone(masterKeyCache[cacheKey])
+		unixKeyStoreMu.RUnlock()
+		if !bytes.Equal(cached, k1) {
+			t.Fatalf("expected stale K1 in masterKeyCache before rotation recovery")
+		}
+		return dirs, store, k1, k2, rotatedState, rotatedAnchor
+	}
+
+	assertCacheAndSaveUseK2 := func(t *testing.T, dirs paths, k1, k2 []byte) {
+		t.Helper()
+		cacheKey := canonicalDataDir(dirs.data)
+		unixKeyStoreMu.RLock()
+		cached := bytes.Clone(masterKeyCache[cacheKey])
+		unixKeyStoreMu.RUnlock()
+		if !bytes.Equal(cached, k2) {
+			t.Fatalf("masterKeyCache was not updated to K2 after reload")
+		}
+
+		// Subsequent dirs.save must encrypt using K2, not stale K1.
+		nextState := stateData{LastState: "sent", Sent: 300, Interval: 120, Version: "0.4.22"}
+		if err := dirs.save(stateFile, nextState); err != nil {
+			t.Fatalf("subsequent save after rotation failed: %v", err)
+		}
+		raw, err := os.ReadFile(filepath.Join(dirs.data, stateFile))
+		if err != nil {
+			t.Fatalf("read saved state: %v", err)
+		}
+		if _, err := openEnvelope(k1, stateFile, raw); err == nil {
+			t.Fatal("subsequent save unexpectedly encrypted with stale K1")
+		}
+		plain, err := openEnvelope(k2, stateFile, raw)
+		if err != nil {
+			t.Fatalf("subsequent save ciphertext failed to open with K2: %v", err)
+		}
+		zeroBytes(plain)
+	}
+
+	t.Run("dirs.load refreshes stale cache", func(t *testing.T) {
+		dirs, _, k1, k2, wantState, _ := seedRotatedFixture(t)
+		var got stateData
+		if err := dirs.load(stateFile, &got); err != nil {
+			t.Fatalf("dirs.load after external rotation failed: %v", err)
+		}
+		if got.LastState != wantState.LastState || got.Sent != wantState.Sent || got.Interval != wantState.Interval || got.Version != wantState.Version {
+			t.Fatalf("dirs.load state = %+v, want %+v", got, wantState)
+		}
+		assertCacheAndSaveUseK2(t, dirs, k1, k2)
+	})
+
+	t.Run("dirs.loadMigrating refreshes stale cache", func(t *testing.T) {
+		dirs, _, k1, k2, _, wantAnchor := seedRotatedFixture(t)
+		var got anchorBook
+		migrated, err := dirs.loadMigrating(anchorFile, &got)
+		if err != nil || migrated {
+			t.Fatalf("dirs.loadMigrating after external rotation = (%v, %v), want (false, nil)", migrated, err)
+		}
+		if got.Login != wantAnchor.Login {
+			t.Fatalf("dirs.loadMigrating anchor login = %q, want %q", got.Login, wantAnchor.Login)
+		}
+		assertCacheAndSaveUseK2(t, dirs, k1, k2)
+	})
+
+	t.Run("dirs.unseal refreshes stale cache", func(t *testing.T) {
+		dirs, _, k1, k2, wantState, _ := seedRotatedFixture(t)
+		raw, err := os.ReadFile(filepath.Join(dirs.data, stateFile))
+		if err != nil {
+			t.Fatalf("read state raw: %v", err)
+		}
+		plain, err := dirs.unseal(stateFile, raw)
+		if err != nil {
+			t.Fatalf("dirs.unseal after external rotation failed: %v", err)
+		}
+		defer zeroBytes(plain)
+		var got stateData
+		if !dirs.decodeProtected(stateFile, plain, &got) || got.LastState != wantState.LastState || got.Sent != wantState.Sent || got.Interval != wantState.Interval || got.Version != wantState.Version {
+			t.Fatalf("dirs.unseal decoded state = %+v, want %+v", got, wantState)
+		}
+		assertCacheAndSaveUseK2(t, dirs, k1, k2)
+	})
+
+	t.Run("dirs.hasValidStorageSealWithLock(false) refreshes stale cache", func(t *testing.T) {
+		dirs, store, k1, k2, _, _ := seedRotatedFixture(t)
+		plainBefore := store.plainLoadCalls.Load()
+		if !dirs.hasValidStorageSealWithLock(false) {
+			t.Fatal("hasValidStorageSealWithLock(false) = false after external rotation, want true")
+		}
+		if got := store.plainLoadCalls.Load() - plainBefore; got != 1 {
+			t.Fatalf("expected exactly 1 unlocked loadKey reload, got %d", got)
+		}
+		assertCacheAndSaveUseK2(t, dirs, k1, k2)
+	})
+
+	t.Run("dirs.hasValidStorageSealWithLock(true) refreshes via loadKeyLocked without deadlock", func(t *testing.T) {
+		dirs, store, k1, k2, _, _ := seedRotatedFixture(t)
+		unlock, err := acquireStorageKeyLock(dirs.data)
+		if err != nil {
+			t.Fatalf("acquireStorageKeyLock: %v", err)
+		}
+		lockedBefore := store.lockedLoadCalls.Load()
+		plainBefore := store.plainLoadCalls.Load()
+		valid := dirs.hasValidStorageSealWithLock(true)
+		unlock()
+
+		if !valid {
+			t.Fatal("hasValidStorageSealWithLock(true) = false after external rotation, want true")
+		}
+		if got := store.lockedLoadCalls.Load() - lockedBefore; got != 1 {
+			t.Fatalf("expected exactly 1 loadKeyLocked reload, got %d", got)
+		}
+		if got := store.plainLoadCalls.Load() - plainBefore; got != 0 {
+			t.Fatalf("expected 0 unlocked loadKey calls when locked=true, got %d", got)
+		}
+		assertCacheAndSaveUseK2(t, dirs, k1, k2)
+	})
+
+	t.Run("external key deletion evicts stale cache without creating new key", func(t *testing.T) {
+		dirs, store, _, _, _, _ := seedRotatedFixture(t)
+		// Simulate external `stop --all`: key removed from keystore, not recreated yet.
+		if err := store.deleteKey(dirs.data); err != nil {
+			t.Fatalf("deleteKey: %v", err)
+		}
+		createsBefore := store.createCalls
+
+		var got stateData
+		if err := dirs.load(stateFile, &got); !errors.Is(err, invalidStorage) {
+			t.Fatalf("dirs.load after external key deletion = %v, want invalidStorage", err)
+		}
+		cacheKey := canonicalDataDir(dirs.data)
+		unixKeyStoreMu.RLock()
+		_, cached := masterKeyCache[cacheKey]
+		unixKeyStoreMu.RUnlock()
+		if cached {
+			t.Fatal("stale masterKeyCache entry was not evicted when reload hit errKeyNotFound")
+		}
+		if store.createCalls != createsBefore {
+			t.Fatalf("reload unexpectedly created a new key: createCalls=%d (was %d)", store.createCalls, createsBefore)
+		}
+	})
+
+	t.Run("tampered ciphertext triggers at most one reload and does not loop", func(t *testing.T) {
+		store := newMemoryKeyStore()
+		defer setUnixKeyStore(store)()
+
+		dirs := paths{data: filepath.Join(t.TempDir(), "tamper-once-dir")}
+		if err := dirs.save(stateFile, stateData{LastState: "sent", Interval: 300}); err != nil {
+			t.Fatalf("save state: %v", err)
+		}
+		statePath := filepath.Join(dirs.data, stateFile)
+		raw, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatalf("read state: %v", err)
+		}
+		// Tamper with the auth tag so decryption fails while envelope magic remains intact.
+		tampered := bytes.Clone(raw)
+		tampered[len(tampered)-1] ^= 0xff
+		if err := os.WriteFile(statePath, tampered, 0600); err != nil {
+			t.Fatalf("write tampered state: %v", err)
+		}
+
+		store.mu.Lock()
+		loadsBefore := store.loadCalls
+		store.mu.Unlock()
+
+		var got stateData
+		if err := dirs.load(stateFile, &got); !errors.Is(err, invalidStorage) {
+			t.Fatalf("dirs.load on tampered ciphertext = %v, want invalidStorage", err)
+		}
+
+		store.mu.Lock()
+		loadsAfter := store.loadCalls
+		store.mu.Unlock()
+		if delta := loadsAfter - loadsBefore; delta != 1 {
+			t.Fatalf("expected exactly 1 reload loadKey call on tampered ciphertext with cached key, got %d", delta)
+		}
+	})
 }
