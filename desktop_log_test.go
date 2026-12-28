@@ -1862,7 +1862,7 @@ func TestPersistDesktopLogEntriesGuardBlocksAfterFullAndSingleSlotStop(t *testin
 			t.Fatal("expected membership slot before stop")
 		}
 		member := slot.Member
-		guard := func() error { return dirs.guard(member, account, now) }
+		guard := func(d paths) error { return d.guard(member, account, now) }
 
 		// Confirm initial log proof persistence works while member is active.
 		seen := map[string]desktopLogStamp{}
@@ -1955,7 +1955,7 @@ func TestPersistDesktopLogEntriesGuardBlocksAfterFullAndSingleSlotStop(t *testin
 		if !ok {
 			t.Fatal("expected slot A before single-slot stop")
 		}
-		guardA := func() error { return dirs.guard(slotA.Member, acctA, now) }
+		guardA := func(d paths) error { return d.guard(slotA.Member, acctA, now) }
 
 		// Remove only slot A via stopTargetWithConsent.
 		if st := dirs.stopTargetWithConsent(true, acctA, false); st.State != "off" {

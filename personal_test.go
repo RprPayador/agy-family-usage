@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -950,5 +951,113 @@ func TestViewOnlyHookRecordsLocalDesktopAnchorsWithoutUploading(test *testing.T)
 	dirsCLI.handleHookPayload(prePayload, now.Add(-10*time.Second))
 	if got := dirsCLI.loadAnchors(); len(got.Pending) != 0 || len(got.Proofs) != 0 {
 		test.Fatalf("CLI-only hook unexpectedly recorded desktop anchors: %+v", got)
+	}
+}
+
+func TestPersonalSlotLockedConcurrentWritesAndReadsNoLostUpdates(test *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs, memberA, _ := joinedPanel(test, now)
+
+	const otherAccount = "bob@example.invalid"
+	slotA := loginSlotKey(account)
+	slotB := loginSlotKey(otherAccount)
+	bindingA := memberA.localBinding(account)
+	bindingB := digest("binding-bob-concurrent")
+
+	reset := now.Add(24 * time.Hour)
+	used := 12.0
+	reportA := &familyReport{
+		Group:         "Ultra",
+		Now:           now.UnixMilli(),
+		UploadAllowed: true,
+		Pools:         []memberPool{{Name: "Gemini", Start: reset.UnixMilli() - week, Reset: reset.UnixMilli(), Read: now.UnixMilli(), Used: &used}},
+		Members:       []memberRow{{Name: "Alice", You: true}},
+	}
+
+	const rounds = 12
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+
+	// Writer 1: mirrors syncRun holding sync.lock -> acquiring personal-view.lock via savePersonalSlotLocked.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range rounds {
+			unlockSync, err := dirs.lockExclusive(context.Background(), syncLockFile, stateLockTimeout)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			cache := personalCache{At: now.UnixMilli() + int64(i), Binding: bindingA}
+			saveErr := dirs.withHeldLock(syncLockFile).savePersonalSlotLocked(context.Background(), personalFile, slotA, cache)
+			unlockSync()
+			if saveErr != nil {
+				errCh <- saveErr
+				return
+			}
+		}
+	}()
+
+	// Writer 2: concurrent writer acquiring personal-view.lock directly for a distinct slot.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range rounds {
+			cache := personalCache{At: now.UnixMilli() + int64(i), Binding: bindingB}
+			if err := dirs.savePersonalSlotLocked(context.Background(), personalFile, slotB, cache); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	// Readers: concurrent personal() and scanPersonalReadOnly() calls.
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range rounds {
+			_ = dirs.personal(memberA, account, reportA, now.UnixMilli(), 300)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range rounds {
+			_ = dirs.scanPersonalReadOnly(context.Background(), memberA, account, reportA, nil, now.UnixMilli())
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			test.Fatalf("concurrent personal.dat access failed: %v", err)
+		}
+	}
+
+	gotA, _, errA := dirs.loadPersonalSlotSafe(context.Background(), personalFile, slotA, bindingA)
+	if errA != nil || gotA.Binding != bindingA || gotA.At != now.UnixMilli()+int64(rounds-1) {
+		test.Fatalf("slotA lost update: got=%+v err=%v", gotA, errA)
+	}
+	gotB, _, errB := dirs.loadPersonalSlotSafe(context.Background(), personalFile, slotB, bindingB)
+	if errB != nil || gotB.Binding != bindingB || gotB.At != now.UnixMilli()+int64(rounds-1) {
+		test.Fatalf("slotB lost update: got=%+v err=%v", gotB, errB)
+	}
+
+	// Holding personal-view.lock must cause savePersonalSlotLocked with a short context deadline
+	// to skip writing without mutating personal.dat.
+	unlockView, err := dirs.lockExclusive(context.Background(), personalViewLockFile, stateLockTimeout)
+	if err != nil {
+		test.Fatalf("lockExclusive(personal-view.lock): %v", err)
+	}
+	shortCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	err = dirs.savePersonalSlotLocked(shortCtx, personalFile, slotA, personalCache{At: now.UnixMilli() + 9999, Binding: bindingA})
+	cancel()
+	unlockView()
+	if err == nil {
+		test.Fatal("expected savePersonalSlotLocked to fail when personal-view.lock is held")
+	}
+	afterTimeout, _, errAfter := dirs.loadPersonalSlotSafe(context.Background(), personalFile, slotA, bindingA)
+	if errAfter != nil || afterTimeout.At != now.UnixMilli()+int64(rounds-1) {
+		test.Fatalf("personal.dat was modified despite lock timeout: got=%+v err=%v", afterTimeout, errAfter)
 	}
 }

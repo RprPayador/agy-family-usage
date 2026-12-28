@@ -1493,7 +1493,7 @@ func TestLinuxLegacyPlaintextUpgradeNoSelfConflict(t *testing.T) {
 		root1 := filepath.Join(dirs1.roaming, "Antigravity")
 		writeDesktopProfile(t, dirs1, account)
 		writeDesktopLog(t, dirs1, "boot\n")
-		guard1 := func() error { return dirs1.guard(member1, account, now) }
+		guard1 := func(d paths) error { return d.guard(member1, account, now) }
 		started := time.Now()
 		if err := dirs1.recordDesktopAtGuarded(context.Background(), root1, guard1, account, "conv-legacy-1", 1, 0, "PreInvocation", now); err != nil {
 			t.Fatalf("recordDesktopAtGuarded failed on legacy plaintext dir: %v", err)
@@ -1511,7 +1511,7 @@ func TestLinuxLegacyPlaintextUpgradeNoSelfConflict(t *testing.T) {
 		seedFullLegacyPlaintextDir(t, dirs2, member2, now)
 		root2 := filepath.Join(dirs2.roaming, "Antigravity")
 		writeDesktopProfile(t, dirs2, account)
-		guard2 := func() error { return dirs2.guard(member2, account, now) }
+		guard2 := func(d paths) error { return d.guard(member2, account, now) }
 		started = time.Now()
 		if err := dirs2.persistDesktopLogEntries(context.Background(), root2, guard2, account, anchorBinding(account), map[string]time.Time{"resp-legacy-log-1": now}, now); err != nil {
 			t.Fatalf("persistDesktopLogEntries failed on legacy plaintext dir: %v", err)
@@ -1541,5 +1541,472 @@ func TestLinuxLegacyPlaintextUpgradeNoSelfConflict(t *testing.T) {
 			t.Fatalf("quotaWithTimeoutErr took %v (possible lock self-conflict)", elapsed)
 		}
 		assertAllLegacyLedgersMigratedAndPreserved(t, dirs3, member3)
+	})
+}
+
+func TestLinuxDesktopGuardPreLockRespectsDesktopEvidenceLock(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+	t.Setenv(linuxKeystoreEnv, linuxKeystoreMachine)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+
+	newAccountMember := func(now time.Time, seed string) membership {
+		return membership{
+			Server: "https://example.invalid",
+			Scope:  scope{CLI: true, Desktop: true},
+			redemption: redemption{
+				Permit: testPermit(now),
+				Upload: digest(seed),
+			},
+		}
+	}
+
+	updatePlaintextAnchorProof := func(t *testing.T, dirs paths, respID string, now time.Time) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dirs.data, anchorFile))
+		if err != nil {
+			t.Fatalf("read plaintext anchors.json: %v", err)
+		}
+		if hasEnvelopeMagic(raw) {
+			t.Fatal("anchors.json was encrypted while desktop-evidence.lock was held exclusively")
+		}
+		var book anchorBook
+		if err := json.Unmarshal(raw, &book); err != nil {
+			t.Fatalf("unmarshal plaintext anchors.json: %v", err)
+		}
+		if book.Proofs == nil {
+			book.Proofs = map[string]desktopProof{}
+		}
+		book.Proofs[digest(respID)] = desktopProof{
+			At:    now.UnixNano(),
+			Until: now.Add(time.Minute).UnixNano(),
+		}
+		if err := writeJSON(filepath.Join(dirs.data, anchorFile), book); err != nil {
+			t.Fatalf("write updated plaintext anchors.json: %v", err)
+		}
+	}
+
+	t.Run("recordDesktopAtGuarded waits for desktop-evidence.lock before migrating anchors.json", func(t *testing.T) {
+		resetMasterKeyCache()
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		member := newAccountMember(now, "tok-prelock-record")
+		seedFullLegacyPlaintextDir(t, dirs, member, now)
+		root := filepath.Join(dirs.roaming, "Antigravity")
+		writeDesktopProfile(t, dirs, account)
+		writeDesktopLog(t, dirs, "boot\n")
+
+		unlockDesktop, err := dirs.lockExclusive(context.Background(), desktopEvidenceLockFile, stateLockTimeout)
+		if err != nil {
+			t.Fatalf("lockExclusive(desktop-evidence.lock): %v", err)
+		}
+
+		var mu sync.Mutex
+		var heldStates []bool
+		preLockEntered := make(chan struct{}, 1)
+		guard := func(d paths) error {
+			held := d.hasHeldLock(desktopEvidenceLockFile)
+			mu.Lock()
+			heldStates = append(heldStates, held)
+			mu.Unlock()
+			if !held {
+				select {
+				case preLockEntered <- struct{}{}:
+				default:
+				}
+			}
+			return d.guard(member, account, now)
+		}
+
+		done := make(chan error, 1)
+		started := time.Now()
+		go func() {
+			done <- dirs.recordDesktopAtGuarded(context.Background(), root, guard, account, "conv-prelock-race", 1, 0, "PreInvocation", now)
+		}()
+
+		select {
+		case <-preLockEntered:
+		case <-time.After(2 * time.Second):
+			unlockDesktop()
+			t.Fatal("timed out waiting for pre-lock guard invocation")
+		}
+
+		// Give the goroutine time to reach tryLockSecondaryMigrationFiles while we still hold desktop-evidence.lock.
+		time.Sleep(120 * time.Millisecond)
+		select {
+		case err := <-done:
+			unlockDesktop()
+			t.Fatalf("recordDesktopAtGuarded finished while desktop-evidence.lock was still held: err=%v", err)
+		default:
+		}
+
+		const concurrentResp = "resp-concurrent-anchor-record"
+		updatePlaintextAnchorProof(t, dirs, concurrentResp, now)
+		unlockDesktop()
+
+		if err := <-done; err != nil {
+			t.Fatalf("recordDesktopAtGuarded failed after lock release: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed >= 3*time.Second {
+			t.Fatalf("recordDesktopAtGuarded took %v (possible lock self-conflict)", elapsed)
+		}
+
+		mu.Lock()
+		gotStates := append([]bool(nil), heldStates...)
+		mu.Unlock()
+		if len(gotStates) < 2 || gotStates[0] || !gotStates[len(gotStates)-1] {
+			t.Fatalf("unexpected desktop-evidence held lock states across guard calls: %v (want [false, ..., true])", gotStates)
+		}
+
+		assertAllLegacyLedgersMigratedAndPreserved(t, dirs, member)
+		anchors := dirs.loadAnchors()
+		if _, ok := anchors.Proofs[digest(concurrentResp)]; !ok {
+			t.Fatalf("concurrent anchor proof %q was overwritten during migration: %+v", concurrentResp, anchors.Proofs)
+		}
+		if len(anchors.Pending) == 0 {
+			t.Fatalf("expected PreInvocation pending entry to be recorded: %+v", anchors)
+		}
+	})
+
+	t.Run("persistDesktopLogEntries waits for desktop-evidence.lock before migrating anchors.json", func(t *testing.T) {
+		resetMasterKeyCache()
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		member := newAccountMember(now, "tok-prelock-persist")
+		seedFullLegacyPlaintextDir(t, dirs, member, now)
+		root := filepath.Join(dirs.roaming, "Antigravity")
+		writeDesktopProfile(t, dirs, account)
+
+		unlockDesktop, err := dirs.lockExclusive(context.Background(), desktopEvidenceLockFile, stateLockTimeout)
+		if err != nil {
+			t.Fatalf("lockExclusive(desktop-evidence.lock): %v", err)
+		}
+
+		var mu sync.Mutex
+		var heldStates []bool
+		preLockEntered := make(chan struct{}, 1)
+		guard := func(d paths) error {
+			held := d.hasHeldLock(desktopEvidenceLockFile)
+			mu.Lock()
+			heldStates = append(heldStates, held)
+			mu.Unlock()
+			if !held {
+				select {
+				case preLockEntered <- struct{}{}:
+				default:
+				}
+			}
+			return d.guard(member, account, now)
+		}
+
+		done := make(chan error, 1)
+		started := time.Now()
+		go func() {
+			done <- dirs.persistDesktopLogEntries(context.Background(), root, guard, account, anchorBinding(account), map[string]time.Time{"resp-persist-log-new": now}, now)
+		}()
+
+		select {
+		case <-preLockEntered:
+		case <-time.After(2 * time.Second):
+			unlockDesktop()
+			t.Fatal("timed out waiting for pre-lock guard invocation")
+		}
+
+		time.Sleep(120 * time.Millisecond)
+		select {
+		case err := <-done:
+			unlockDesktop()
+			t.Fatalf("persistDesktopLogEntries finished while desktop-evidence.lock was still held: err=%v", err)
+		default:
+		}
+
+		const concurrentResp = "resp-concurrent-anchor-log"
+		updatePlaintextAnchorProof(t, dirs, concurrentResp, now)
+		unlockDesktop()
+
+		if err := <-done; err != nil {
+			t.Fatalf("persistDesktopLogEntries failed after lock release: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed >= 3*time.Second {
+			t.Fatalf("persistDesktopLogEntries took %v (possible lock self-conflict)", elapsed)
+		}
+
+		mu.Lock()
+		gotStates := append([]bool(nil), heldStates...)
+		mu.Unlock()
+		if len(gotStates) < 2 || gotStates[0] || !gotStates[len(gotStates)-1] {
+			t.Fatalf("unexpected desktop-evidence held lock states across guard calls: %v (want [false, ..., true])", gotStates)
+		}
+
+		assertAllLegacyLedgersMigratedAndPreserved(t, dirs, member)
+		anchors := dirs.loadAnchors()
+		if _, ok := anchors.Proofs[digest(concurrentResp)]; !ok {
+			t.Fatalf("concurrent anchor proof %q was overwritten during migration: %+v", concurrentResp, anchors.Proofs)
+		}
+		if _, ok := anchors.Proofs[digest("resp-persist-log-new")]; !ok {
+			t.Fatalf("new desktop log proof was not persisted: %+v", anchors.Proofs)
+		}
+	})
+}
+
+func TestLinuxPersonalCacheLockingAndSharedLockMigration(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+	t.Setenv(linuxKeystoreEnv, linuxKeystoreMachine)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+
+	t.Run("scanPersonalReadOnly never writes under shared lock and migrates after exclusive upgrade", func(t *testing.T) {
+		resetMasterKeyCache()
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		viewMember := membership{
+			Server: "https://example.invalid",
+			Scope:  scope{},
+			redemption: redemption{
+				Permit: testPermit(now),
+				Upload: digest("tok-shared-view-migrate"),
+			},
+		}
+		seedFullLegacyPlaintextDir(t, dirs, viewMember, now)
+
+		reset := now.Add(24 * time.Hour)
+		start := reset.Add(-time.Duration(week) * time.Millisecond)
+		binding := viewMember.localBinding(account)
+		legacyView := personalCache{
+			Schema:  personalViewSchema,
+			At:      now.UnixMilli(),
+			Binding: binding,
+			Samples: []personalSample{
+				{
+					personalWindow: personalWindow{
+						Pool:  "Gemini",
+						Start: start.UnixMilli(),
+						Reset: reset.UnixMilli(),
+						Buckets: []personalBucket{
+							{At: now.Add(-10 * time.Minute).UnixMilli(), Model: "gemini-4-neon", Requests: 2, Input: 200, Output: 20, USD: 0.01},
+						},
+					},
+				},
+			},
+		}
+		if err := writeJSON(filepath.Join(dirs.data, personalViewFile), legacyView); err != nil {
+			t.Fatalf("write legacy personal-view.dat: %v", err)
+		}
+
+		used := 10.0
+		report := &familyReport{
+			Group:         "Ultra",
+			Now:           now.UnixMilli(),
+			UploadAllowed: true,
+			Pools:         []memberPool{{Name: "Gemini", Start: start.UnixMilli(), Reset: reset.UnixMilli(), Read: now.UnixMilli(), Used: &used}},
+			Members:       []memberRow{{Name: "Owner", You: true, ViewOnly: true}},
+		}
+
+		// Hold personal-view.lock in shared mode.
+		unlockShared, err := dirs.lockShared(context.Background(), personalViewLockFile, stateLockTimeout)
+		if err != nil {
+			t.Fatalf("lockShared(personal-view.lock): %v", err)
+		}
+
+		// 1. With a short context deadline, exclusive upgrade times out, yet scanPersonalReadOnly
+		// still returns the decoded read-only view without performing any disk writes.
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		gotShort := dirs.scanPersonalReadOnly(shortCtx, viewMember, account, report, nil, now.UnixMilli())
+		shortCancel()
+		if len(gotShort) != 1 || len(gotShort[0].Buckets) != 1 || gotShort[0].Buckets[0].Requests != 2 {
+			unlockShared()
+			t.Fatalf("expected cached personalWindow while exclusive lock timed out, got %+v", gotShort)
+		}
+		rawView, err := os.ReadFile(filepath.Join(dirs.data, personalViewFile))
+		if err != nil {
+			unlockShared()
+			t.Fatalf("read personal-view.dat: %v", err)
+		}
+		if hasEnvelopeMagic(rawView) {
+			unlockShared()
+			t.Fatal("personal-view.dat was encrypted while a shared personal-view.lock was still held")
+		}
+		if _, err := os.Stat(filepath.Join(dirs.data, storageSealFile)); !errors.Is(err, os.ErrNotExist) {
+			unlockShared()
+			t.Fatalf("storage-seal.json was created while a shared personal-view.lock was still held: %v", err)
+		}
+
+		// 2. With normal context, scanPersonalReadOnly must wait to upgrade to exclusive lock
+		// until our shared lock is released, then atomically migrate and seal the directory.
+		resCh := make(chan []personalWindow, 1)
+		go func() {
+			resCh <- dirs.scanPersonalReadOnly(context.Background(), viewMember, account, report, nil, now.UnixMilli())
+		}()
+
+		time.Sleep(120 * time.Millisecond)
+		rawViewDuring, err := os.ReadFile(filepath.Join(dirs.data, personalViewFile))
+		if err != nil {
+			unlockShared()
+			t.Fatalf("read personal-view.dat during shared lock: %v", err)
+		}
+		if hasEnvelopeMagic(rawViewDuring) {
+			unlockShared()
+			t.Fatal("scanPersonalReadOnly encrypted personal-view.dat before shared lock was released")
+		}
+		if _, err := os.Stat(filepath.Join(dirs.data, storageSealFile)); !errors.Is(err, os.ErrNotExist) {
+			unlockShared()
+			t.Fatalf("storage-seal.json appeared before shared lock was released: %v", err)
+		}
+
+		// Release shared lock so exclusive upgrade can proceed.
+		unlockShared()
+
+		got := <-resCh
+		if len(got) != 1 || len(got[0].Buckets) != 1 || got[0].Buckets[0].Requests != 2 {
+			t.Fatalf("unexpected scanPersonalReadOnly result after upgrade: %+v", got)
+		}
+		rawViewAfter, err := os.ReadFile(filepath.Join(dirs.data, personalViewFile))
+		if err != nil || !hasEnvelopeMagic(rawViewAfter) {
+			t.Fatalf("expected personal-view.dat to be AEAD-encrypted after exclusive upgrade: err=%v magic=%v", err, hasEnvelopeMagic(rawViewAfter))
+		}
+		if !dirs.hasValidStorageSeal() {
+			t.Fatal("expected storage-seal.json to be written after exclusive upgrade migration")
+		}
+	})
+
+	t.Run("syncRun savePersonalSlotLocked coordinates with concurrent legacy migration and personal readers", func(t *testing.T) {
+		resetMasterKeyCache()
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		memberA := membership{
+			Server: "https://example.invalid",
+			Scope:  scope{CLI: true},
+			redemption: redemption{
+				Permit: testPermit(now),
+				Upload: digest("tok-personal-race-a"),
+			},
+		}
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatalf("mkdir data dir: %v", err)
+		}
+		if err := writeJSON(filepath.Join(dirs.data, authorizationFile), memberA); err != nil {
+			t.Fatalf("write legacy authorization.json: %v", err)
+		}
+
+		const otherAccount = "bob@example.invalid"
+		slotB := loginSlotKey(otherAccount)
+		bindingA := memberA.localBinding(account)
+		bindingB := digest("binding-bob-personal-race")
+
+		cacheA := personalCache{
+			At:      now.UnixMilli(),
+			Binding: bindingA,
+		}
+		if err := writeJSON(filepath.Join(dirs.data, personalFile), cacheA); err != nil {
+			t.Fatalf("write legacy personal.dat: %v", err)
+		}
+		cacheB := personalCache{
+			At:      now.UnixMilli(),
+			Binding: bindingB,
+		}
+
+		reset := now.Add(24 * time.Hour)
+		used := 5.0
+		reportA := &familyReport{
+			Group:         "Ultra",
+			Now:           now.UnixMilli(),
+			UploadAllowed: true,
+			Pools:         []memberPool{{Name: "Gemini", Start: reset.UnixMilli() - week, Reset: reset.UnixMilli(), Read: now.UnixMilli(), Used: &used}},
+			Members:       []memberRow{{Name: "Alice", You: true}},
+		}
+
+		// First verify that while personal-view.lock is held exclusively, scanPersonalReadOnly
+		// with a short deadline cannot bypass the lock to trigger plaintext migration writes.
+		unlockView, err := dirs.lockExclusive(context.Background(), personalViewLockFile, stateLockTimeout)
+		if err != nil {
+			t.Fatalf("lockExclusive(personal-view.lock): %v", err)
+		}
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		_ = dirs.scanPersonalReadOnly(shortCtx, memberA, account, reportA, nil, now.UnixMilli())
+		shortCancel()
+		rawPersonalWhileLocked, err := os.ReadFile(filepath.Join(dirs.data, personalFile))
+		if err != nil {
+			unlockView()
+			t.Fatalf("read personal.dat while locked: %v", err)
+		}
+		if hasEnvelopeMagic(rawPersonalWhileLocked) {
+			unlockView()
+			t.Fatal("scanPersonalReadOnly migrated personal.dat without holding personal-view.lock")
+		}
+		unlockView()
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 4)
+
+		// Goroutine 1: syncRun-style writer holding sync.lock -> acquiring personal-view.lock.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			unlockSync, err := dirs.lock()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer unlockSync()
+			errCh <- dirs.withHeldLock(syncLockFile).savePersonalSlotLocked(context.Background(), personalFile, slotB, cacheB)
+		}()
+
+		// Goroutine 2: concurrent legacy migration via loadMemberships (acquires personal-view.lock
+		// via tryLockSecondaryMigrationFiles to encrypt personal.dat).
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var m membership
+			if err := dirs.load(authorizationFile, &m); err != nil && !errors.Is(err, invalidStorage) {
+				errCh <- err
+			}
+		}()
+
+		// Goroutine 3 & 4: concurrent personal() and scanPersonalReadOnly() calls.
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = dirs.personal(memberA, account, reportA, now.UnixMilli(), 300)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = dirs.scanPersonalReadOnly(context.Background(), memberA, account, reportA, nil, now.UnixMilli())
+		}()
+
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			if err != nil {
+				t.Fatalf("concurrent personal.dat operation failed: %v", err)
+			}
+		}
+
+		if !dirs.hasValidStorageSeal() {
+			t.Fatal("expected legacy directory to be sealed after concurrent personal.dat operations")
+		}
+		gotB, _, err := dirs.loadPersonalSlotSafe(context.Background(), personalFile, slotB, bindingB)
+		if err != nil || gotB.Binding != bindingB {
+			t.Fatalf("slotB lost during concurrent save/migration: got=%+v err=%v", gotB, err)
+		}
+		store, legacy, err := dirs.loadPersonalStore(personalFile)
+		if err != nil {
+			t.Fatalf("loadPersonalStore(personal.dat): %v", err)
+		}
+		foundA := legacy != nil && legacy.Binding == bindingA
+		if !foundA {
+			for _, v := range store.Slots {
+				if v.Binding == bindingA {
+					foundA = true
+					break
+				}
+			}
+		}
+		if !foundA {
+			t.Fatalf("legacy slotA entry was lost during concurrent save/migration: store=%+v legacy=%+v", store, legacy)
+		}
 	})
 }
