@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,28 +17,8 @@ const (
 	createNoWindow = 0x08000000
 )
 
-type Engine struct {
-	Data, Client, Version, Key string
-}
-
-func (engine Engine) folder() string {
-	return filepath.Join(engine.Data, "plugin-updates")
-}
-
-func (release Release) binary() string {
-	return release.Client + "-" + release.Version + "-" + release.SHA256[:16] + ReleaseExtForPlatform(release.effectivePlatform())
-}
-
-func (release Release) descriptor() string {
-	return release.Client + "-" + release.Version + "-" + release.SHA256[:16] + ".json"
-}
-
 func hideBundleWindow(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
-}
-
-func (engine Engine) startFile() string {
-	return engine.Client + ".json"
 }
 
 func (engine Engine) Install(ctx context.Context, release Release, data []byte) error {
@@ -76,47 +55,16 @@ func (engine Engine) Install(ctx context.Context, release Release, data []byte) 
 	return writeBeside(folder, engine.startFile(), descriptor)
 }
 
-func (release Release) matchesFile(path string) bool {
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() != release.Size {
-		return false
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer file.Close()
-	return release.matches(file)
-}
-
-func (engine Engine) Run(args []string) (int, bool) {
-	if engine.Key == "" {
-		return 0, false
+func (engine Engine) Launch(args []string) LaunchResult {
+	release, binary, ok := engine.activeRelease()
+	if !ok {
+		return LaunchResult{}
 	}
 	folder := engine.folder()
-	path := filepath.Join(folder, engine.startFile())
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
-		return 0, false
-	}
-	raw, err := os.ReadFile(path)
-	var release Release
-	if err != nil || json.Unmarshal(raw, &release) != nil || !release.Trusted(engine.Client, engine.Version, engine.Key) {
-		return 0, false
-	}
-	binary := filepath.Join(folder, release.binary())
-	if !release.matchesFile(binary) {
-		return 0, false
-	}
 	command := exec.Command(binary, args...)
 	command.Dir = folder
 	command.Env = sanitizedChildEnv(os.Environ(), pluginRootFromExe(), true)
 	command.Stdin, command.Stdout, command.Stderr = os.Stdin, os.Stdout, os.Stderr
 	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
-	err = command.Run()
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		return exit.ExitCode(), true
-	}
-	return 0, err == nil
+	return runStagedCommand(release.Version, command)
 }

@@ -194,7 +194,7 @@ func TestAutoUpgradeServerAndLocalSwitch(t *testing.T) {
 			if st.Update != "" {
 				t.Fatalf("force=%v: expected empty st.Update when suppressed, got %q", force, st.Update)
 			}
-			if familyupdate.Newer(st.Update, version) {
+			if dirs.watchNeedsRestart(st.Update) {
 				t.Fatalf("force=%v: watch restart condition must stay false when server autoUpgrade=false", force)
 			}
 			if st.ServerAutoUpgrade == nil || *st.ServerAutoUpgrade {
@@ -318,6 +318,126 @@ func TestAutoUpgradeServerAndLocalSwitch(t *testing.T) {
 		if err := json.Unmarshal(rawPtr, &staged); err != nil || staged.Version != nextVer {
 			t.Fatalf("staged pointer = %+v (err=%v), want version %s", staged, err, nextVer)
 		}
+
+		// Watch restart detection must fire even without a due syncRun.
+		if !dirs.watchNeedsRestart("") {
+			t.Fatal("expected watchNeedsRestart(\"\") to be true after manualUpgrade stages newer binary")
+		}
+
+		// Subsequent syncRun(false) and syncRun(true) must preserve st.Update,
+		// not regress to AvailableUpdate, and not re-request /v1/update.
+		for _, force := range []bool{false, true} {
+			after := dirs.syncRun(force)
+			if updateHits.Load() != 1 {
+				t.Fatalf("force=%v: expected no extra /v1/update requests after manualUpgrade, got %d", force, updateHits.Load())
+			}
+			if after.Update != nextVer {
+				t.Fatalf("force=%v: st.Update = %q, want preserved %q", force, after.Update, nextVer)
+			}
+			if after.AvailableUpdate != "" {
+				t.Fatalf("force=%v: st.AvailableUpdate = %q, want empty when staged matches offered version", force, after.AvailableUpdate)
+			}
+			if !dirs.watchNeedsRestart(after.Update) {
+				t.Fatalf("force=%v: expected watchNeedsRestart to remain true", force)
+			}
+		}
+	})
+
+	t.Run("manual_upgrade_preserved_when_newer_version_advertised_later", func(t *testing.T) {
+		const newerVer = "0.4.100"
+		var offeredTarget atomic.Value
+		offeredTarget.Store("")
+
+		dirs, updateHits, _ := setupHarness(t, func(*http.Request) clientPolicy {
+			target := offeredTarget.Load().(string)
+			if target != "" {
+				return clientPolicy{
+					IntervalSeconds: 300,
+					UploadAllowed:   false,
+					AutoUpgrade:     boolPtr(false),
+					TargetVersion:   target,
+					Update:          nil,
+				}
+			}
+			return clientPolicy{
+				IntervalSeconds: 300,
+				UploadAllowed:   false,
+				Update:          &rel,
+			}
+		})
+		if err := dirs.setLocalAutoUpgrade(false); err != nil {
+			t.Fatalf("setLocalAutoUpgrade(false) failed: %v", err)
+		}
+
+		up := dirs.manualUpgrade()
+		if up.UpgradeResult != "installed" || up.Update != nextVer || updateHits.Load() != 1 {
+			t.Fatalf("manualUpgrade = %+v (hits=%d), want installed %s", up, updateHits.Load(), nextVer)
+		}
+
+		// Server later advertises an even newer release while local auto-upgrade is OFF.
+		offeredTarget.Store(newerVer)
+		st := dirs.syncRun(true)
+		if st.Update != nextVer {
+			t.Fatalf("st.Update = %q, want preserved staged %q", st.Update, nextVer)
+		}
+		if st.AvailableUpdate != newerVer {
+			t.Fatalf("st.AvailableUpdate = %q, want newer %q", st.AvailableUpdate, newerVer)
+		}
+		if !dirs.watchNeedsRestart(st.Update) {
+			t.Fatal("expected watchNeedsRestart to stay true for staged release")
+		}
+	})
+
+	t.Run("manual_upgrade_reports_storage_error_when_state_save_fails", func(t *testing.T) {
+		t.Run("non_installed_sets_state_and_upgradeResult_to_storage", func(t *testing.T) {
+			var statePath string
+			dirs, _, _ := setupHarness(t, func(*http.Request) clientPolicy {
+				// Replace state.dat with a directory after loadSlotState has completed
+				// so saveSlotState fails deterministically across Unix and Windows.
+				_ = os.Remove(statePath)
+				_ = os.Mkdir(statePath, 0700)
+				return clientPolicy{
+					IntervalSeconds: 300,
+					UploadAllowed:   false,
+					AutoUpgrade:     boolPtr(false),
+					Update:          nil,
+				}
+			})
+			statePath = filepath.Join(dirs.data, stateFile)
+
+			up := dirs.manualUpgrade()
+			if up.State != invalidStorage.Error() {
+				t.Fatalf("manualUpgrade().State = %q, want %q", up.State, invalidStorage.Error())
+			}
+			if up.UpgradeResult != invalidStorage.Error() {
+				t.Fatalf("manualUpgrade().UpgradeResult = %q, want %q", up.UpgradeResult, invalidStorage.Error())
+			}
+		})
+
+		t.Run("installed_sets_state_to_storage_while_preserving_installed_result", func(t *testing.T) {
+			var statePath string
+			dirs, _, _ := setupHarness(t, func(*http.Request) clientPolicy {
+				_ = os.Remove(statePath)
+				_ = os.Mkdir(statePath, 0700)
+				return clientPolicy{
+					IntervalSeconds: 300,
+					UploadAllowed:   false,
+					Update:          &rel,
+				}
+			})
+			statePath = filepath.Join(dirs.data, stateFile)
+
+			up := dirs.manualUpgrade()
+			if up.State != invalidStorage.Error() {
+				t.Fatalf("manualUpgrade().State = %q, want %q", up.State, invalidStorage.Error())
+			}
+			if up.UpgradeResult != "installed" {
+				t.Fatalf("manualUpgrade().UpgradeResult = %q, want %q", up.UpgradeResult, "installed")
+			}
+			if !dirs.watchNeedsRestart("") {
+				t.Fatal("expected watchNeedsRestart(\"\") to detect installed binary even when state save failed")
+			}
+		})
 	})
 
 	t.Run("server_autoUpgrade_false_with_manualTarget_true_installs_when_local_on", func(t *testing.T) {
@@ -513,5 +633,137 @@ func TestPolicyAutoUpgradeDecodeBackwardCompat(t *testing.T) {
 	}
 	if pol.TargetVersion != "0.4.22" {
 		t.Fatalf("TargetVersion = %q, want 0.4.22", pol.TargetVersion)
+	}
+}
+
+func TestWatchDoesNotRespawnLoopWhenStagedBinaryExecFails(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPub := releasePublicKey
+	releasePublicKey = hex.EncodeToString(pub)
+	t.Cleanup(func() { releasePublicKey = oldPub })
+
+	const stagedVer = "0.4.99"
+	const newerVer = "0.4.100"
+
+	// Isolate env audit so local dev proxies/hosts never block syncRun in tests.
+	prevEnv := environSource
+	prevHosts := hostsFileReader
+	prevWinINet := winINetProxyProbe
+	environSource = func() []string { return nil }
+	hostsFileReader = func() ([]byte, error) { return nil, nil }
+	winINetProxyProbe = func() (winINetProxyConfig, error) { return winINetProxyConfig{}, nil }
+	t.Cleanup(func() {
+		environSource = prevEnv
+		hostsFileReader = prevHosts
+		winINetProxyProbe = prevWinINet
+	})
+
+	// Stage a signed, SHA256-verified newer release whose payload cannot be
+	// executed by the OS (simulating noexec mount or Defender/AppLocker block).
+	badPayload := []byte("not-an-executable-binary-image")
+	rel, err := familyupdate.DescribeFor(familyupdate.PlatformID(), clientKind, stagedVer, bytes.NewReader(badPayload), priv)
+	if err != nil {
+		t.Fatalf("DescribeFor failed: %v", err)
+	}
+	descriptor, err := json.Marshal(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	family := newFakeFamily(now)
+	var policyHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/v1/policy" {
+			policyHits.Add(1)
+			rw.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(rw).Encode(clientPolicy{
+				IntervalSeconds: 300,
+				UploadAllowed:   false,
+				TargetVersion:   stagedVer,
+				Update:          &rel,
+			})
+			return
+		}
+		family.ServeHTTP(rw, req)
+	}))
+	t.Cleanup(srv.Close)
+
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	if _, err := dirs.join(srv.URL+"#"+family.secret+family.permit.Code, scope{}); err != nil {
+		t.Fatalf("join failed: %v", err)
+	}
+	// Enable plugin manifest so dirs.enabled() == true inside watchLoop.
+	pluginDir := filepath.Join(dirs.home, ".gemini", "config", "plugins", "agy-usage")
+	if err := os.MkdirAll(pluginDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"), []byte(`{"name":"agy-usage"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	updateDir := filepath.Join(dirs.data, "plugin-updates")
+	if err := os.MkdirAll(updateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	binName := rel.Client + "-" + rel.Version + "-" + rel.SHA256[:16] + familyupdate.ReleaseExtForPlatform(familyupdate.PlatformID())
+	if err := os.WriteFile(filepath.Join(updateDir, binName), badPayload, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(updateDir, clientKind+".json"), descriptor, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := dirs.engine().ActiveVersion(); got != stagedVer {
+		t.Fatalf("ActiveVersion() = %q, want %q", got, stagedVer)
+	}
+
+	var parentSpawns atomic.Int32
+	var childSpawns atomic.Int32
+	var childLaunch familyupdate.LaunchResult
+
+	parentStop := make(chan struct{})
+	defer close(parentStop)
+
+	// Parent watch detects the staged release and triggers a single respawn.
+	dirs.watchLoop("", 5*time.Millisecond, func() {
+		parentSpawns.Add(1)
+		// Simulate the respawned child process entering main() with "watch".
+		childLaunch = dirs.engine().Launch([]string{"watch"})
+		if childLaunch.Ran {
+			t.Errorf("expected child Launch.Ran=false on unexecutable binary, got %+v", childLaunch)
+			return
+		}
+		if childLaunch.Err == nil || childLaunch.Version != stagedVer {
+			t.Errorf("expected child Launch error for %s, got %+v", stagedVer, childLaunch)
+			return
+		}
+		childStop := make(chan struct{})
+		time.AfterFunc(45*time.Millisecond, func() { close(childStop) })
+		dirs.watchLoop(childLaunch.Version, 5*time.Millisecond, func() {
+			childSpawns.Add(1)
+		}, childStop)
+	}, parentStop)
+
+	if parentSpawns.Load() != 1 {
+		t.Fatalf("parentSpawns = %d, want 1", parentSpawns.Load())
+	}
+	if childSpawns.Load() != 0 {
+		t.Fatalf("childSpawns = %d, want 0 (must not enter respawn loop on exec failure)", childSpawns.Load())
+	}
+	if policyHits.Load() < 1 {
+		t.Fatalf("expected child watchLoop to execute at least one due syncRun, got %d policy hits", policyHits.Load())
+	}
+	if dirs.watchNeedsRestartBeyond("", stagedVer) {
+		t.Fatalf("watchNeedsRestartBeyond(\"\", %q) = true, want false", stagedVer)
+	}
+	if dirs.watchNeedsRestartBeyond(stagedVer, stagedVer) {
+		t.Fatalf("watchNeedsRestartBeyond(%q, %q) = true, want false", stagedVer, stagedVer)
+	}
+	if !dirs.watchNeedsRestartBeyond(newerVer, stagedVer) {
+		t.Fatalf("watchNeedsRestartBeyond(%q, %q) = false, want true for strictly newer release", newerVer, stagedVer)
 	}
 }

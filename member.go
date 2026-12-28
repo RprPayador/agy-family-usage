@@ -697,22 +697,33 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		saved.ServerAutoUpgrade = normalizeServerAutoUpgrade(plan.AutoUpgrade)
 		st.ServerAutoUpgrade = boolPtr(serverAuto)
 		st.AutoUpgrade = boolPtr(localAuto)
-		saved.Update = ""
+		stagedVer := dirs.engine().ActiveVersion()
+		saved.Update = stagedVer
 		saved.AvailableUpdate = ""
 		saved.ManualTarget = false
 		if (serverAuto || plan.ManualTarget) && localAuto {
 			if plan.Update != nil && releasePublicKey != "" {
-				saved.Update = "failed"
-				if member.installUpdate(ctx, dirs.engine(), *plan.Update) == nil {
-					saved.Update = plan.Update.Version
-				} else if plan.ManualTarget {
-					saved.AvailableUpdate = detectAvailableUpdate(plan, version, releasePublicKey)
-					saved.ManualTarget = saved.AvailableUpdate != ""
+				if stagedVer == "" || familyupdate.Newer(plan.Update.Version, stagedVer) {
+					if member.installUpdate(ctx, dirs.engine(), *plan.Update) == nil {
+						saved.Update = plan.Update.Version
+					} else if stagedVer == "" {
+						saved.Update = "failed"
+						if plan.ManualTarget {
+							saved.AvailableUpdate = detectAvailableUpdate(plan, version, releasePublicKey)
+							saved.ManualTarget = saved.AvailableUpdate != ""
+						}
+					} else if avail := detectAvailableUpdate(plan, version, releasePublicKey); familyupdate.Newer(avail, stagedVer) {
+						saved.AvailableUpdate = avail
+						saved.ManualTarget = plan.ManualTarget
+					}
 				}
 			}
 		} else {
-			saved.AvailableUpdate = detectAvailableUpdate(plan, version, releasePublicKey)
-			saved.ManualTarget = plan.ManualTarget && saved.AvailableUpdate != ""
+			avail := detectAvailableUpdate(plan, version, releasePublicKey)
+			if stagedVer == "" || familyupdate.Newer(avail, stagedVer) {
+				saved.AvailableUpdate = avail
+				saved.ManualTarget = plan.ManualTarget && saved.AvailableUpdate != ""
+			}
 		}
 		st.Update = saved.Update
 		st.AvailableUpdate = saved.AvailableUpdate
@@ -1015,7 +1026,12 @@ func (dirs paths) manualUpgrade() reportStatus {
 			st.UpgradeResult = "failed"
 		}
 	}
-	_ = dirs.saveSlotState(canonicalKey, saved, false)
+	if dirs.saveSlotState(canonicalKey, saved, false) != nil {
+		st.State = invalidStorage.Error()
+		if st.UpgradeResult != "installed" {
+			st.UpgradeResult = invalidStorage.Error()
+		}
+	}
 	return st
 }
 

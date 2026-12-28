@@ -74,7 +74,27 @@ func (w *desktopProofWatcher) step(dirs paths, active bool, now time.Time) bool 
 	return true
 }
 
+func (dirs paths) watchNeedsRestart(statusUpdate string) bool {
+	return dirs.watchNeedsRestartBeyond(statusUpdate, "")
+}
+
+func (dirs paths) watchNeedsRestartBeyond(statusUpdate, skipVersion string) bool {
+	baseline := version
+	if familyupdate.Newer(skipVersion, baseline) {
+		baseline = skipVersion
+	}
+	return familyupdate.Newer(statusUpdate, baseline) || familyupdate.Newer(dirs.engine().ActiveVersion(), baseline)
+}
+
 func (dirs paths) watch() {
+	dirs.watchWithSkipVersion("")
+}
+
+func (dirs paths) watchWithSkipVersion(skipVersion string) {
+	dirs.watchLoop(skipVersion, 3*time.Second, spawnWatch, nil)
+}
+
+func (dirs paths) watchLoop(skipVersion string, tickInterval time.Duration, spawn func(), stopCh <-chan struct{}) {
 	handle, err := dirs.lockNamed("watch.lock")
 	if err != nil {
 		return
@@ -83,11 +103,14 @@ func (dirs paths) watch() {
 	restart := false
 	defer func() {
 		closeLock(handle)
-		if restart {
-			spawnWatch()
+		if restart && spawn != nil {
+			spawn()
 		}
 	}()
-	ticker := time.NewTicker(3 * time.Second)
+	if tickInterval <= 0 {
+		tickInterval = 3 * time.Second
+	}
+	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 	lastActive := time.Now()
 	var desktopWatcher desktopProofWatcher
@@ -101,9 +124,13 @@ func (dirs paths) watch() {
 			lastActive = now
 		}
 		desktopWatcher.step(dirs, active, now)
+		if dirs.watchNeedsRestartBeyond("", skipVersion) {
+			restart = true
+			return
+		}
 		if dirs.due(now) {
 			status := dirs.syncRun(false)
-			if familyupdate.Newer(status.Update, version) {
+			if dirs.watchNeedsRestartBeyond(status.Update, skipVersion) {
 				restart = true
 				return
 			}
@@ -114,7 +141,15 @@ func (dirs paths) watch() {
 		if !active && now.Sub(lastActive) > time.Hour+time.Minute {
 			return
 		}
-		<-ticker.C
+		if stopCh == nil {
+			<-ticker.C
+		} else {
+			select {
+			case <-ticker.C:
+			case <-stopCh:
+				return
+			}
+		}
 	}
 }
 
