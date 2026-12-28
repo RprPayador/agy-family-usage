@@ -184,8 +184,13 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 	slotKey := loginSlotKey(login)
 	replacedLegacy := false
 	var prevMember membership
+	var oldLocalBindings []string
 	if oldKey, oldSlot, hadOld := store.slotForLogin(login); hadOld {
 		prevMember = oldSlot.Member
+		if oldSlot.LocalBinding != "" {
+			oldLocalBindings = append(oldLocalBindings, oldSlot.LocalBinding)
+		}
+		oldLocalBindings = append(oldLocalBindings, oldSlot.LegacyLocalBindings...)
 		if oldSlot.Legacy {
 			replacedLegacy = true
 		}
@@ -197,6 +202,7 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 		Binding:         slotKey,
 		AnchorBinding:   anchorBinding(login),
 		VerifiedBinding: verifiedCallsBinding(login),
+		LocalBinding:    member.localBinding(login),
 		Member:          member,
 	}
 	saveErr := mDirs.saveMemberships(store)
@@ -214,14 +220,13 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 	if err := dirs.deleteSlotState(slotKey, replacedLegacy); err != nil && cleanupErr == nil {
 		cleanupErr = err
 	}
-	oldLocalBinding := ""
 	if prevMember != (membership{}) {
-		oldLocalBinding = prevMember.localBinding(login)
+		oldLocalBindings = append(oldLocalBindings, prevMember.localBinding(login))
 	}
-	if err := dirs.deletePersonalSlot(personalFile, slotKey, oldLocalBinding); err != nil && cleanupErr == nil {
+	if err := dirs.deletePersonalSlot(personalFile, slotKey, oldLocalBindings...); err != nil && cleanupErr == nil {
 		cleanupErr = err
 	}
-	if err := dirs.deletePersonalSlot(personalViewFile, slotKey, oldLocalBinding); err != nil && cleanupErr == nil {
+	if err := dirs.deletePersonalSlot(personalViewFile, slotKey, oldLocalBindings...); err != nil && cleanupErr == nil {
 		cleanupErr = err
 	}
 	if cleanupErr != nil {
@@ -351,7 +356,16 @@ func (dirs paths) stopSlot(slotKey, login, reason string) reportStatus {
 	}
 	anchorKey := slot.AnchorBinding
 	verifiedKey := slot.VerifiedBinding
-	localBinding := ""
+	var localBindings []string
+	addBinding := func(b string) {
+		if b != "" && !slices.Contains(localBindings, b) {
+			localBindings = append(localBindings, b)
+		}
+	}
+	addBinding(slot.LocalBinding)
+	for _, b := range slot.LegacyLocalBindings {
+		addBinding(b)
+	}
 	if n := normalize(login); n != "" {
 		if anchorKey == "" {
 			anchorKey = anchorBinding(n)
@@ -359,7 +373,7 @@ func (dirs paths) stopSlot(slotKey, login, reason string) reportStatus {
 		if verifiedKey == "" {
 			verifiedKey = verifiedCallsBinding(n)
 		}
-		localBinding = slot.Member.localBinding(n)
+		addBinding(slot.Member.localBinding(n))
 	}
 	uploadDigest := ""
 	if slot.Member.Upload != "" {
@@ -367,9 +381,9 @@ func (dirs paths) stopSlot(slotKey, login, reason string) reportStatus {
 	}
 	dirs.deleteSlotState(slotKey, slot.Legacy)
 	dirs.deleteBookForSlot(slotKey, uploadDigest)
-	dirs.deleteSlotQuota(slotKey, localBinding)
-	dirs.deletePersonalSlot(personalFile, slotKey, localBinding)
-	dirs.deletePersonalSlot(personalViewFile, slotKey, localBinding)
+	dirs.deleteSlotQuota(slotKey, localBindings...)
+	dirs.deletePersonalSlot(personalFile, slotKey, localBindings...)
+	dirs.deletePersonalSlot(personalViewFile, slotKey, localBindings...)
 	dirs.deleteAnchorAccountUnlocked(anchorKey)
 	dirs.deleteVerifiedCallsAccountUnlocked(verifiedKey)
 	return reportStatus{State: reason}
@@ -402,13 +416,19 @@ func (dirs paths) stopTargetWithConsent(consent bool, target string, all bool) r
 	if errors.Is(loadErr, errLockTimeout) {
 		return reportStatus{State: "busy"}
 	}
-	if errors.Is(loadErr, os.ErrNotExist) || len(store.Slots) == 0 {
-		return dirs.stopAll("off")
-	}
-	if loadErr != nil {
+	if errors.Is(loadErr, os.ErrNotExist) {
 		return dirs.stopAll("off")
 	}
 	trimmed := strings.TrimSpace(target)
+	if loadErr != nil {
+		if trimmed != "" {
+			return reportStatus{State: invalidStorage.Error()}
+		}
+		return dirs.stopAll("off")
+	}
+	if len(store.Slots) == 0 {
+		return dirs.stopAll("off")
+	}
 	if trimmed != "" {
 		slotKey, slot, ok := store.slotForTarget(trimmed)
 		if !ok {
@@ -481,7 +501,8 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	member := slot.Member
 	canonicalKey := loginSlotKey(login)
 	wasLegacy := slot.Legacy
-	needsMembershipMigration := wasLegacy || migratedMembership || slotKey != canonicalKey || slot.AnchorBinding == "" || slot.VerifiedBinding == ""
+	currentLocalBinding := member.localBinding(login)
+	needsMembershipMigration := wasLegacy || migratedMembership || slotKey != canonicalKey || slot.AnchorBinding == "" || slot.VerifiedBinding == "" || slot.LocalBinding != currentLocalBinding
 	st.Server, st.Until, st.Scope = member.Server, member.Permit.Until, member.Scope
 	st.HistoryFrom = member.Permit.HistoryFrom
 	allowLegacyState := wasLegacy || len(store.Slots) == 1
@@ -536,6 +557,12 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		freshSlot.Legacy = false
 		freshSlot.AnchorBinding = anchorBinding(login)
 		freshSlot.VerifiedBinding = verifiedCallsBinding(login)
+		freshLocalBinding := freshSlot.Member.localBinding(login)
+		oldLocalBinding := freshSlot.LocalBinding
+		freshSlot.LocalBinding = freshLocalBinding
+		if oldLocalBinding != "" && oldLocalBinding != freshLocalBinding {
+			freshSlot.addLegacyLocalBinding(oldLocalBinding)
+		}
 		freshStore.Slots[canonicalKey] = freshSlot
 		saveErr := mDirs.saveMemberships(freshStore)
 		unlockMembership()

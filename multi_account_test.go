@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1087,5 +1088,400 @@ func TestMultiAccountDecodeProtectedFailClosedOnMismatch(t *testing.T) {
 	}
 	if err := dirs.load(stateFile, &st); err != nil || st.LastState != "sent" {
 		t.Fatalf("expected empty-login single-slot state fallback to succeed, got err=%v state=%+v", err, st)
+	}
+}
+
+func TestMultiAccountStopSlotStorageErrorDoesNotWipeOtherAccounts(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice@example.invalid"
+	const acctB = "bob@example.invalid"
+
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-stop-guard")
+	srvA := httptest.NewServer(famA)
+	t.Cleanup(srvA.Close)
+	famB := newFakeFamilyForAccount(now, acctB, "FamilyB", "fam-b-stop-guard")
+	srvB := httptest.NewServer(famB)
+	t.Cleanup(srvB.Close)
+
+	var currentLogin atomic.Value
+	currentLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return currentLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true, Desktop: true}); err != nil {
+		t.Fatal(err)
+	}
+	currentLogin.Store(acctB)
+	if _, err := dirs.join(srvB.URL+"#"+famB.secret+famB.permit.Code, scope{CLI: true, Desktop: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	store, _, err := dirs.loadMemberships()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slotA := loginSlotKey(acctA)
+	slotB := loginSlotKey(acctB)
+	memberA := store.Slots[slotA].Member
+	memberB := store.Slots[slotB].Member
+
+	if err := dirs.saveSlotState(slotA, stateData{LastState: "sent", Interval: 300}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.saveQuotaStore(quotaStore{
+		Schema: multiSlotVersion,
+		Slots: map[string]quotaCache{
+			slotA: {At: now.UnixMilli(), Raw: string(quotaDocumentFor(now, acctA, 0.80)), Binding: memberA.localBinding(acctA)},
+			slotB: {At: now.UnixMilli(), Raw: string(quotaDocumentFor(now, acctB, 0.50)), Binding: memberB.localBinding(acctB)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.savePersonalSlot(personalFile, slotA, personalCache{At: now.UnixMilli(), Binding: memberA.localBinding(acctA)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.savePersonalSlot(personalViewFile, slotA, personalCache{Schema: personalViewSchema, At: now.UnixMilli(), Binding: memberA.localBinding(acctA)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirs.saveBookForSlot(slotA, &bookFile{Binding: digest(memberA.Upload), Pools: map[string][]bookWindow{}}); err != nil {
+		t.Fatal(err)
+	}
+	currentLogin.Store(acctA)
+	writeDesktopProfile(t, dirs, acctA)
+	writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-5*time.Minute), "resp-guard-a-000001"))
+	if err := dirs.persistDesktopLogProofs(now, map[string]desktopLogStamp{}); err != nil {
+		t.Fatal(err)
+	}
+	dirs.mergeAndPersistVerifiedCalls(acctA, map[string]call{
+		"resp-guard-vc-a-0001": {ID: "resp-guard-vc-a-0001", Model: "gemini-4-carbon", At: now.Add(-5 * time.Minute), tokens: tokens{Input: 10000, Output: 2000}},
+	}, nil, now.Add(-time.Hour), now)
+
+	// Corrupt membership.dat to simulate invalidStorage / locked keyring load failure.
+	corrupted := []byte("corrupted-membership-ciphertext")
+	if err := os.WriteFile(filepath.Join(dirs.data, authorizationFile), corrupted, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	protectedFiles := []string{
+		authorizationFile,
+		stateFile,
+		quotaCacheFile,
+		personalFile,
+		personalViewFile,
+		historyFile,
+		anchorFile,
+		verifiedCallsFile,
+	}
+	assertFilesExist := func(step string) {
+		t.Helper()
+		for _, name := range protectedFiles {
+			if _, err := os.Stat(filepath.Join(dirs.data, name)); err != nil {
+				t.Fatalf("%s: expected %s to remain intact, got err=%v", step, name, err)
+			}
+		}
+	}
+
+	// Targeted stop by slot hash must fail closed with "storage" and never wipe other accounts.
+	if st := dirs.stopTargetWithConsent(true, slotB, false); st.State != invalidStorage.Error() {
+		t.Fatalf("expected stopTargetWithConsent(slotHash) to return %q, got %+v", invalidStorage.Error(), st)
+	}
+	assertFilesExist("after targeted stop by slot hash on storage error")
+
+	// Targeted stop by email must also fail closed with "storage" and never wipe other accounts.
+	if st := dirs.stopTargetWithConsent(true, acctB, false); st.State != invalidStorage.Error() {
+		t.Fatalf("expected stopTargetWithConsent(email) to return %q, got %+v", invalidStorage.Error(), st)
+	}
+	assertFilesExist("after targeted stop by email on storage error")
+
+	// Untargeted stop (empty target) preserves legacy stopAll compatibility on corrupt storage.
+	if st := dirs.stopTargetWithConsent(true, "", false); st.State != "off" {
+		t.Fatalf("expected untargeted stopTargetWithConsent to fall back to stopAll, got %+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(dirs.data, authorizationFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected untargeted stopAll to remove %s, got err=%v", authorizationFile, err)
+	}
+}
+
+func TestMultiAccountStopSlotDeletesLegacyQuotaKey(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice@example.invalid"
+	const acctB = "bob@example.invalid"
+
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-legacy-quota")
+	srvA := httptest.NewServer(famA)
+	t.Cleanup(srvA.Close)
+	famB := newFakeFamilyForAccount(now, acctB, "FamilyB", "fam-b-legacy-quota")
+	srvB := httptest.NewServer(famB)
+	t.Cleanup(srvB.Close)
+
+	var currentLogin atomic.Value
+	currentLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return currentLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	currentLogin.Store(acctB)
+	if _, err := dirs.join(srvB.URL+"#"+famB.secret+famB.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	store, _, err := dirs.loadMemberships()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slotA := loginSlotKey(acctA)
+	slotB := loginSlotKey(acctB)
+	bindingA := store.Slots[slotA].Member.localBinding(acctA)
+	bindingB := store.Slots[slotB].Member.localBinding(acctB)
+	legacyKeyB := digest("legacy-quota\x00" + bindingB)
+
+	if err := dirs.saveQuotaStore(quotaStore{
+		Schema: multiSlotVersion,
+		Slots: map[string]quotaCache{
+			slotA:      {At: now.UnixMilli(), Raw: string(quotaDocumentFor(now, acctA, 0.80)), Binding: bindingA},
+			slotB:      {At: now.UnixMilli(), Raw: string(quotaDocumentFor(now, acctB, 0.50)), Binding: bindingB},
+			legacyKeyB: {At: now.UnixMilli(), Raw: string(quotaDocumentFor(now, acctB, 0.45)), Binding: bindingB},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// While logged in as A, stop B by slot hash.
+	currentLogin.Store(acctA)
+	if st := dirs.stopTargetWithConsent(true, slotB, false); st.State != "off" {
+		t.Fatalf("expected stopTargetWithConsent(slotB) to succeed, got %+v", st)
+	}
+
+	qs, legacy, _, err := dirs.loadQuotaStore()
+	if err != nil || legacy != nil {
+		t.Fatalf("expected v2 quota store after stopping B, got err=%v legacy=%+v", err, legacy)
+	}
+	if _, ok := qs.Slots[slotB]; ok {
+		t.Fatalf("expected slotB quota entry deleted, still present: %+v", qs.Slots)
+	}
+	if _, ok := qs.Slots[legacyKeyB]; ok {
+		t.Fatalf("expected legacy-quota key for B deleted, still present: %+v", qs.Slots)
+	}
+	gotA, ok := qs.Slots[slotA]
+	if !ok || gotA.Binding != bindingA {
+		t.Fatalf("expected slotA quota entry intact, got ok=%v entry=%+v", ok, gotA)
+	}
+	for k, entry := range qs.Slots {
+		if strings.Contains(entry.Raw, acctB) {
+			t.Fatalf("found residual plaintext email for B in quota slot %s", k)
+		}
+	}
+}
+
+func TestMultiAccountStopSlotByHashUsesPersistedLocalBindingAndSurvivesSaltRotation(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice@example.invalid"
+	const acctB = "bob@example.invalid"
+
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-local-binding")
+	srvA := httptest.NewServer(famA)
+	t.Cleanup(srvA.Close)
+	famB := newFakeFamilyForAccount(now, acctB, "FamilyB", "fam-b-local-binding")
+	srvB := httptest.NewServer(famB)
+	t.Cleanup(srvB.Close)
+
+	var currentLogin atomic.Value
+	currentLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return currentLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true, Desktop: true}); err != nil {
+		t.Fatal(err)
+	}
+	currentLogin.Store(acctB)
+	if _, err := dirs.join(srvB.URL+"#"+famB.secret+famB.permit.Code, scope{CLI: true, Desktop: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	slotA := loginSlotKey(acctA)
+	slotB := loginSlotKey(acctB)
+
+	store, _, err := dirs.loadMemberships()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindingA := store.Slots[slotA].Member.localBinding(acctA)
+	bindingB1 := store.Slots[slotB].Member.localBinding(acctB)
+	if store.Slots[slotA].LocalBinding != bindingA || store.Slots[slotB].LocalBinding != bindingB1 {
+		t.Fatalf("expected join to persist LocalBinding, got A=%q (want %q) B=%q (want %q)",
+			store.Slots[slotA].LocalBinding, bindingA, store.Slots[slotB].LocalBinding, bindingB1)
+	}
+
+	// Simulate pre-upgrade v2 slot missing LocalBinding and verify syncRun backfills it.
+	slotBEntry := store.Slots[slotB]
+	slotBEntry.LocalBinding = ""
+	store.Slots[slotB] = slotBEntry
+	if err := dirs.saveMemberships(store); err != nil {
+		t.Fatal(err)
+	}
+	currentLogin.Store(acctB)
+	dirs.syncRun(false)
+
+	store, _, err = dirs.loadMemberships()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.Slots[slotB].LocalBinding != bindingB1 {
+		t.Fatalf("expected syncRun to backfill LocalBinding=%q, got %q", bindingB1, store.Slots[slotB].LocalBinding)
+	}
+
+	// Simulate SessionSalt rotation followed by syncRun: LocalBinding updates to B2 and B1 is retained in LegacyLocalBindings.
+	slotBEntry = store.Slots[slotB]
+	slotBEntry.Member.SessionSalt = "rotated-session-salt-v2"
+	store.Slots[slotB] = slotBEntry
+	if err := dirs.saveMemberships(store); err != nil {
+		t.Fatal(err)
+	}
+	bindingB2 := slotBEntry.Member.localBinding(acctB)
+	if bindingB2 == bindingB1 {
+		t.Fatal("expected SessionSalt rotation to change localBinding")
+	}
+	dirs.syncRun(false)
+
+	store, _, err = dirs.loadMemberships()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.Slots[slotB].LocalBinding != bindingB2 {
+		t.Fatalf("expected syncRun to refresh LocalBinding to %q, got %q", bindingB2, store.Slots[slotB].LocalBinding)
+	}
+	if !slices.Contains(store.Slots[slotB].LegacyLocalBindings, bindingB1) {
+		t.Fatalf("expected syncRun to retain pre-rotation binding %q in LegacyLocalBindings, got %v", bindingB1, store.Slots[slotB].LegacyLocalBindings)
+	}
+
+	// Verify privacy invariant: no raw email addresses in membership.dat.
+	rawMembership, err := os.ReadFile(filepath.Join(dirs.data, authorizationFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawMembership), acctA) || strings.Contains(string(rawMembership), acctB) {
+		t.Fatal("raw email address leaked into membership.dat")
+	}
+
+	// Seed A and B quota (including both pre- and post-rotation legacy-quota keys for B),
+	// personal/personal-view (including legacy-personal keys for B), anchors, and verified calls.
+	legacyQuotaB1 := digest("legacy-quota\x00" + bindingB1)
+	legacyQuotaB2 := digest("legacy-quota\x00" + bindingB2)
+	if err := dirs.saveQuotaStore(quotaStore{
+		Schema: multiSlotVersion,
+		Slots: map[string]quotaCache{
+			slotA:         {At: now.UnixMilli(), Raw: string(quotaDocumentFor(now, acctA, 0.80)), Binding: bindingA},
+			slotB:         {At: now.UnixMilli(), Raw: string(quotaDocumentFor(now, acctB, 0.50)), Binding: bindingB2},
+			legacyQuotaB1: {At: now.UnixMilli(), Raw: string(quotaDocumentFor(now, acctB, 0.45)), Binding: bindingB1},
+			legacyQuotaB2: {At: now.UnixMilli(), Raw: string(quotaDocumentFor(now, acctB, 0.40)), Binding: bindingB2},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyPersonalB1 := digest("legacy-personal\x00" + bindingB1)
+	legacyPersonalB2 := digest("legacy-personal\x00" + bindingB2)
+	for _, pFile := range []string{personalFile, personalViewFile} {
+		schema := 0
+		if pFile == personalViewFile {
+			schema = personalViewSchema
+		}
+		if err := dirs.save(pFile, personalStore{
+			Schema: multiSlotVersion,
+			Slots: map[string]personalCache{
+				slotA:            {Schema: schema, At: now.UnixMilli(), Binding: bindingA},
+				slotB:            {Schema: schema, At: now.UnixMilli(), Binding: bindingB2},
+				legacyPersonalB1: {Schema: schema, At: now.UnixMilli(), Binding: bindingB1},
+				legacyPersonalB2: {Schema: schema, At: now.UnixMilli(), Binding: bindingB2},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	currentLogin.Store(acctA)
+	writeDesktopProfile(t, dirs, acctA)
+	writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-5*time.Minute), "resp-lb-a-000001"))
+	if err := dirs.persistDesktopLogProofs(now, map[string]desktopLogStamp{}); err != nil {
+		t.Fatal(err)
+	}
+	dirs.mergeAndPersistVerifiedCalls(acctA, map[string]call{
+		"resp-lb-vc-a-0001": {ID: "resp-lb-vc-a-0001", Model: "gemini-4-carbon", At: now.Add(-5 * time.Minute), tokens: tokens{Input: 10000, Output: 2000}},
+	}, nil, now.Add(-time.Hour), now)
+
+	currentLogin.Store(acctB)
+	writeDesktopProfile(t, dirs, acctB)
+	writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-4*time.Minute), "resp-lb-b-000001"))
+	if err := dirs.persistDesktopLogProofs(now, map[string]desktopLogStamp{}); err != nil {
+		t.Fatal(err)
+	}
+	dirs.mergeAndPersistVerifiedCalls(acctB, map[string]call{
+		"resp-lb-vc-b-0001": {ID: "resp-lb-vc-b-0001", Model: "gemini-4-neon-d", At: now.Add(-4 * time.Minute), tokens: tokens{Input: 15000, Output: 3000}},
+	}, nil, now.Add(-time.Hour), now)
+
+	// Logged out (login == ""), stop B by slot hash.
+	currentLogin.Store("")
+	if st := dirs.stopTargetWithConsent(true, slotB, false); st.State != "off" {
+		t.Fatalf("expected stopTargetWithConsent(slotB) while logged out to succeed, got %+v", st)
+	}
+
+	// Verify all B entries (quota, legacy-quota B1 & B2, personal & personal-view B1 & B2, anchors, verified calls) are removed,
+	// while all A entries remain intact.
+	qs, _, _, err := dirs.loadQuotaStore()
+	if err != nil {
+		t.Fatalf("loadQuotaStore: %v", err)
+	}
+	for _, k := range []string{slotB, legacyQuotaB1, legacyQuotaB2} {
+		if _, ok := qs.Slots[k]; ok {
+			t.Fatalf("expected quota key %s removed after stopping B", k)
+		}
+	}
+	if _, ok := qs.Slots[slotA]; !ok {
+		t.Fatalf("expected quota slotA preserved, got %+v", qs.Slots)
+	}
+
+	for _, pFile := range []string{personalFile, personalViewFile} {
+		ps, _, err := dirs.loadPersonalStore(pFile)
+		if err != nil {
+			t.Fatalf("loadPersonalStore(%s): %v", pFile, err)
+		}
+		for _, k := range []string{slotB, legacyPersonalB1, legacyPersonalB2} {
+			if _, ok := ps.Slots[k]; ok {
+				t.Fatalf("expected %s key %s removed after stopping B", pFile, k)
+			}
+		}
+		if _, ok := ps.Slots[slotA]; !ok {
+			t.Fatalf("expected %s slotA preserved, got %+v", pFile, ps.Slots)
+		}
+	}
+
+	ab := dirs.loadAnchors()
+	if _, exists := ab.Accounts[anchorBinding(acctB)]; exists {
+		t.Fatalf("expected B anchors removed, still present: %+v", ab.Accounts)
+	}
+	if _, exists := ab.Accounts[anchorBinding(acctA)].Proofs[digest("resp-lb-a-000001")]; !exists {
+		t.Fatalf("expected A anchors preserved, got %+v", ab.Accounts)
+	}
+
+	vc, ok := dirs.loadVerifiedCalls()
+	if !ok {
+		t.Fatal("expected verified calls preserved for A")
+	}
+	if _, exists := vc.Accounts[verifiedCallsBinding(acctB)]; exists {
+		t.Fatalf("expected B verified calls removed, still present: %+v", vc.Accounts)
+	}
+	if _, exists := vc.Accounts[verifiedCallsBinding(acctA)]["resp-lb-vc-a-0001"]; !exists {
+		t.Fatalf("expected A verified calls preserved, got %+v", vc.Accounts)
 	}
 }
