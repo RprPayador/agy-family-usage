@@ -104,6 +104,7 @@ type amount struct {
 	Unpriced     int           `json:"unpriced"`
 	Incomplete   bool          `json:"incomplete"`
 	Overlap      bool          `json:"overlap,omitempty"`
+	Retained     bool          `json:"retained,omitempty"`
 	Models       []modelAmount `json:"models,omitempty"`
 }
 
@@ -136,6 +137,7 @@ func (bill *amount) addModel(model string, part amount) {
 			bill.Models[index].Unpriced += part.Unpriced
 			bill.Models[index].Incomplete = bill.Models[index].Incomplete || part.Incomplete || part.Overlap
 			bill.Models[index].Overlap = bill.Models[index].Overlap || part.Overlap
+			bill.Models[index].Retained = bill.Models[index].Retained || part.Retained
 			return
 		}
 	}
@@ -171,6 +173,7 @@ func (bill *amount) compactModels(limit int) {
 			other.Unpriced += entry.Unpriced
 			other.Incomplete = other.Incomplete || entry.Incomplete || entry.Overlap
 			other.Overlap = other.Overlap || entry.Overlap
+			other.Retained = other.Retained || entry.Retained
 			hasOther = true
 			continue
 		}
@@ -206,6 +209,7 @@ func (bill *amount) compactModels(limit int) {
 		other.Unpriced += extra.Unpriced
 		other.Incomplete = other.Incomplete || extra.Incomplete || extra.Overlap
 		other.Overlap = other.Overlap || extra.Overlap
+		other.Retained = other.Retained || extra.Retained
 	}
 	other.Incomplete = other.Incomplete || other.Overlap
 	bill.Models = append(named[:keep:keep], other)
@@ -409,7 +413,6 @@ type quotaSignal struct {
 type memberUse struct {
 	Pool              string        `json:"pool"`
 	At                int64         `json:"at"`
-	Retained          bool          `json:"retained,omitempty"`
 	TotalTokens       int64         `json:"totalTokens,omitempty"`
 	EstimatedTokens   bool          `json:"estimatedTokens,omitempty"`
 	WindowPct         *float64      `json:"windowPct,omitempty"`
@@ -437,13 +440,17 @@ type memberRow struct {
 }
 
 type familyReport struct {
-	Group         string                 `json:"group"`
-	Now           int64                  `json:"now"`
-	UploadAllowed bool                   `json:"uploadAllowed"`
-	AutoUpgrade   *bool                  `json:"autoUpgrade,omitempty"`
-	Pools         []memberPool           `json:"pools"`
-	Members       []memberRow            `json:"members"`
-	Limits        map[string]memberLimit `json:"limits,omitempty"`
+	Group         string `json:"group"`
+	Now           int64  `json:"now"`
+	UploadAllowed bool   `json:"uploadAllowed"`
+	// AutoUpgrade is currently emitted only by the admin Report in magpie-plus
+	// and omitted from /v1/check (memberReport). When nil, the panel falls back
+	// to local.serverAutoUpgrade from /v1/policy; surfacing policy changes
+	// immediately on panel refresh requires a companion change in magpie-plus.
+	AutoUpgrade *bool                  `json:"autoUpgrade,omitempty"`
+	Pools       []memberPool           `json:"pools"`
+	Members     []memberRow            `json:"members"`
+	Limits      map[string]memberLimit `json:"limits,omitempty"`
 }
 
 type clientPolicy struct {

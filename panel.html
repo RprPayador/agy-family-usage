@@ -1110,6 +1110,7 @@ const messages = {
   offline: "家庭服务暂时无法连接。",
   rejected: "本机上报快照被服务端校验拒绝（常见原因为系统时间偏差或快照数据异常），已跳过无效缓存，将在下次同步重新采集。",
   "proxy-env-blocked": "检测到异常的 API 端点覆盖或 hosts 劫持配置，已暂停采集与上报。请清理异常环境变量或 hosts 条目后重试。",
+  "update-failed": "插件自动升级失败，将在后续同步中重试；如持续失败请检查网络连接或手动重新安装官方版本。",
   evidence: "本机暂时没有符合授权和周周期的可核验调用。",
   quota: "目前没有可核验的共享周额度读数。",
   "quota:no_exe": isMac
@@ -1300,7 +1301,7 @@ function reportedPoolAmount(family, targetPool) {
     ? { amount, partial, tracked, missingMembers, tokens: totalTok, estimatedTokens: estTok }
     : { amount: null, partial, tracked, missingMembers, tokens: totalTok, estimatedTokens: estTok };
 }
-const auditNames = { ok: "一致", review: "需要复核", limited: "证据有限", learning: "积累样本中" };
+const auditNames = { ok: "一致", review: "需要复核", warning: "异常告警", anomaly: "异常告警", limited: "证据有限", learning: "积累样本中" };
 function auditSummary(audit) {
   if (!audit) return "";
   const status = auditNames[audit.status] || "状态未知";
@@ -2476,7 +2477,10 @@ function drawFamilyDashboard(family, pools, now) {
 let hasRenderedReport = false;
 let lastFamily = null;
 function renderUpdateControls(local, family) {
-  const serverDisabled = family?.autoUpgrade === false || (family?.autoUpgrade !== true && local?.serverAutoUpgrade === false);
+  const serverAutoUpgrade = typeof family?.autoUpgrade === "boolean"
+    ? family.autoUpgrade
+    : local?.serverAutoUpgrade;
+  const serverDisabled = serverAutoUpgrade === false;
   const localEnabled = local?.autoUpgrade !== false;
   const avail = typeof local?.availableUpdate === "string" && local.availableUpdate ? local.availableUpdate : "";
   const updateText = local?.update === "failed"

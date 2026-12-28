@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -202,6 +203,195 @@ func TestRequestPreUploadValidationAndHTTP400Classification(t *testing.T) {
 		err := member.post(t.Context(), "/v1/usage", member.Upload, validSnap, nil)
 		if !errors.Is(err, offline) {
 			t.Fatalf("HTTP 503 err = %v, want offline", err)
+		}
+	})
+}
+
+func TestDecodeResponsePreservesRetainedAndAutoUpgrade(t *testing.T) {
+	t.Run("member_and_model_retained_preserved", func(t *testing.T) {
+		raw := []byte(`{
+			"group": "test-family",
+			"now": 1766133480000,
+			"uploadAllowed": true,
+			"pools": [],
+			"members": [{
+				"name": "alice",
+				"usage": [{
+					"pool": "Gemini",
+					"at": 1766133400000,
+					"input": 3.0,
+					"output": 4.0,
+					"cache": 0.5,
+					"retained": true,
+					"models": [
+						{"model": "gemini-4-neon", "input": 2.0, "output": 3.0, "cache": 0.5, "retained": true},
+						{"model": "gemini-4-carbon", "input": 1.0, "output": 1.0, "cache": 0}
+					]
+				}]
+			}]
+		}`)
+		var got familyReport
+		if !decodeResponse(raw, &got) {
+			t.Fatalf("decodeResponse returned false for valid familyReport")
+		}
+		if len(got.Members) != 1 || len(got.Members[0].Usage) != 1 {
+			t.Fatalf("unexpected decoded members/usage: %+v", got.Members)
+		}
+		u := got.Members[0].Usage[0]
+		if !u.Retained {
+			t.Fatalf("expected top-level memberUse.Retained = true")
+		}
+		if len(u.Models) != 2 {
+			t.Fatalf("len(u.Models) = %d, want 2", len(u.Models))
+		}
+		if !u.Models[0].Retained {
+			t.Fatalf("expected model[0] (%s) Retained = true", u.Models[0].Model)
+		}
+		if u.Models[1].Retained {
+			t.Fatalf("expected model[1] (%s) Retained = false", u.Models[1].Model)
+		}
+
+		// Verify re-encoding keeps model-level retained:true and omits false.
+		encoded, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("json.Marshal(got) failed: %v", err)
+		}
+		var roundTrip familyReport
+		if !decodeResponse(encoded, &roundTrip) {
+			t.Fatalf("decodeResponse failed on round-trip JSON")
+		}
+		rtUse := roundTrip.Members[0].Usage[0]
+		if !rtUse.Retained || !rtUse.Models[0].Retained || rtUse.Models[1].Retained {
+			t.Fatalf("round-trip Retained mismatch: top=%v m0=%v m1=%v", rtUse.Retained, rtUse.Models[0].Retained, rtUse.Models[1].Retained)
+		}
+	})
+
+	t.Run("autoUpgrade_tristate_decoding", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			payload string
+			wantNil bool
+			wantVal bool
+		}{
+			{
+				name:    "omitted",
+				payload: `{"group":"g","now":1766133480000,"uploadAllowed":true,"pools":[],"members":[]}`,
+				wantNil: true,
+			},
+			{
+				name:    "true",
+				payload: `{"group":"g","now":1766133480000,"uploadAllowed":true,"autoUpgrade":true,"pools":[],"members":[]}`,
+				wantVal: true,
+			},
+			{
+				name:    "false",
+				payload: `{"group":"g","now":1766133480000,"uploadAllowed":true,"autoUpgrade":false,"pools":[],"members":[]}`,
+				wantVal: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var got familyReport
+				if !decodeResponse([]byte(tc.payload), &got) {
+					t.Fatalf("decodeResponse failed for %s", tc.name)
+				}
+				if tc.wantNil {
+					if got.AutoUpgrade != nil {
+						t.Fatalf("got AutoUpgrade = %v, want nil", *got.AutoUpgrade)
+					}
+					return
+				}
+				if got.AutoUpgrade == nil || *got.AutoUpgrade != tc.wantVal {
+					t.Fatalf("got AutoUpgrade = %v, want %v", got.AutoUpgrade, tc.wantVal)
+				}
+			})
+		}
+	})
+}
+
+func TestAmountRetainedAggregationInAddModelAndCompactModels(t *testing.T) {
+	t.Run("addModel_merges_retained_with_or", func(t *testing.T) {
+		var bill amount
+		bill.addModel("gemini-4-neon", amount{Input: 1.0})
+		bill.addModel("gemini-4-neon", amount{Input: 2.0, Retained: true})
+		bill.addModel("gemini-4-carbon", amount{Input: 1.0, Retained: true})
+		bill.addModel("gemini-4-carbon", amount{Input: 2.0})
+		bill.addModel("gemini-4-plain", amount{Input: 1.0})
+
+		byName := map[string]modelAmount{}
+		for _, m := range bill.Models {
+			byName[m.Model] = m
+		}
+		if !byName["gemini-4-neon"].Retained {
+			t.Fatalf("expected gemini-4-neon Retained = true after merging retained part")
+		}
+		if !byName["gemini-4-carbon"].Retained {
+			t.Fatalf("expected gemini-4-carbon Retained = true to remain sticky")
+		}
+		if byName["gemini-4-plain"].Retained {
+			t.Fatalf("expected gemini-4-plain Retained = false")
+		}
+	})
+
+	t.Run("compactModels_preserves_retained_into_other", func(t *testing.T) {
+		var bill amount
+		// Model 1 is lowest spend so it will be folded into "other".
+		bill.addModel("low-retained", amount{Input: 0.01, Retained: true})
+		for i := 1; i <= maxBillModels+5; i++ {
+			bill.addModel(fmt.Sprintf("top-model-%03d", i), amount{Input: float64(i)})
+		}
+		var otherFound bool
+		for _, m := range bill.Models {
+			if m.Model == otherModelName {
+				otherFound = true
+				if !m.Retained {
+					t.Fatalf("expected %q bucket Retained = true after folding retained model", otherModelName)
+				}
+			}
+		}
+		if !otherFound {
+			t.Fatalf("expected %q bucket after compaction", otherModelName)
+		}
+		if !bill.validForUpload() {
+			t.Fatalf("compacted bill failed validForUpload()")
+		}
+	})
+
+	t.Run("compactModels_preserves_preexisting_other_retained", func(t *testing.T) {
+		var bill amount
+		bill.addModel(otherModelName, amount{Input: 0.5, Retained: true})
+		for i := 1; i <= maxBillModels+2; i++ {
+			bill.addModel(fmt.Sprintf("m-%03d", i), amount{Input: float64(i)})
+		}
+		for _, m := range bill.Models {
+			if m.Model == otherModelName {
+				if !m.Retained {
+					t.Fatalf("expected preexisting %q Retained = true to be preserved", otherModelName)
+				}
+				return
+			}
+		}
+		t.Fatalf("expected %q bucket after compaction", otherModelName)
+	})
+
+	t.Run("upload_payload_omits_false_retained", func(t *testing.T) {
+		snap := snapshot{
+			Basis: basis,
+			At:    time.Now().UnixMilli(),
+			Windows: []window{{
+				Pool: "Gemini",
+				amount: amount{
+					Input:  1.5,
+					Models: []modelAmount{{Model: "gemini-4-neon", amount: amount{Input: 1.5}}},
+				},
+			}},
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatalf("json.Marshal(snap) failed: %v", err)
+		}
+		if strings.Contains(string(raw), `"retained"`) {
+			t.Fatalf("expected false Retained to be omitted from upload JSON, got %s", string(raw))
 		}
 	})
 }
