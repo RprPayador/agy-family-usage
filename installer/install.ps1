@@ -590,69 +590,6 @@ function Test-SafeArchiveEntryName {
     return $true
 }
 
-function Expand-ZipArchiveSafe {
-    param(
-        [Parameter(Mandatory = $true)][string]$ZipPath,
-        [Parameter(Mandatory = $true)][string]$StageDir
-    )
-    Add-Type -AssemblyName System.IO.Compression
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [IO.Directory]::CreateDirectory($StageDir) | Out-Null
-    $stageRootFull = [IO.Path]::GetFullPath($StageDir)
-    if (-not $stageRootFull.EndsWith([IO.Path]::DirectorySeparatorChar)) {
-        $stageRootFull += [IO.Path]::DirectorySeparatorChar
-    }
-
-    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
-    try {
-        $totalUncompressed = 0L
-        foreach ($entry in $archive.Entries) {
-            if (-not (Test-SafeArchiveEntryName -EntryName $entry.FullName)) {
-                throw "压缩包包含不安全路径条目（拒绝解压）: $($entry.FullName)"
-            }
-            $unixMode = (($entry.ExternalAttributes -shr 16) -band 0xF000)
-            if ($unixMode -eq 0xA000) {
-                throw "压缩包包含符号链接条目（拒绝解压）: $($entry.FullName)"
-            }
-            $totalUncompressed += $entry.Length
-            if ($totalUncompressed -gt $MaxExtractedBytes) {
-                throw "压缩包解压后总大小超过安全上限 ($MaxExtractedBytes 字节)"
-            }
-            $relative = $entry.FullName.Replace('/', [IO.Path]::DirectorySeparatorChar)
-            $destPath = [IO.Path]::GetFullPath((Join-Path $StageDir $relative))
-            if (-not $destPath.StartsWith($stageRootFull, [StringComparison]::OrdinalIgnoreCase)) {
-                throw "压缩包条目路径越界（拒绝解压）: $($entry.FullName)"
-            }
-        }
-
-        foreach ($entry in $archive.Entries) {
-            $relative = $entry.FullName.Replace('/', [IO.Path]::DirectorySeparatorChar)
-            $destPath = [IO.Path]::GetFullPath((Join-Path $StageDir $relative))
-            if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\') -or [string]::IsNullOrEmpty($entry.Name)) {
-                [IO.Directory]::CreateDirectory($destPath) | Out-Null
-                continue
-            }
-            $parent = [IO.Path]::GetDirectoryName($destPath)
-            if ($parent) { [IO.Directory]::CreateDirectory($parent) | Out-Null }
-            $inStream = $entry.Open()
-            $outStream = [System.IO.File]::Open($destPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-            try {
-                $inStream.CopyTo($outStream)
-            } finally {
-                $outStream.Dispose()
-                $inStream.Dispose()
-            }
-        }
-    } finally {
-        $archive.Dispose()
-    }
-
-    $reparse = Get-ChildItem -LiteralPath $StageDir -Recurse -Force | Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }
-    if ($reparse) {
-        throw '暂存目录检测到非法符号链接或重解析点，已拒绝'
-    }
-}
-
 function ConvertTo-SemVerParts {
     param([string]$Version)
     if ([string]::IsNullOrWhiteSpace($Version)) { return $null }

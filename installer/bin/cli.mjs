@@ -1248,49 +1248,6 @@ try {
   }
 }
 
-async function extractZipToDir(zipPath, targetDir, target) {
-  await validateTargetDirForReplacement(targetDir, target);
-
-  const stagingRoot = await mkdtemp(path.join(os.tmpdir(), 'agy-usage-stage-'));
-  try {
-    await extractZipSafelyToStaging(zipPath, stagingRoot);
-
-    let payloadDir = stagingRoot;
-    const hasRootManifest = await fileExists(path.join(stagingRoot, 'plugin.json'));
-    if (!hasRootManifest) {
-      const entries = await readdir(stagingRoot, { withFileTypes: true });
-      const dirs = entries.filter((e) => e.isDirectory());
-      if (dirs.length === 1) {
-        const nested = path.join(stagingRoot, dirs[0].name);
-        if (await fileExists(path.join(nested, 'plugin.json'))) {
-          payloadDir = nested;
-        }
-      }
-    }
-
-    if (
-      !(await fileExists(path.join(payloadDir, 'plugin.json'))) ||
-      !(await fileExists(path.join(payloadDir, 'manifest.json'))) ||
-      !(await fileExists(path.join(payloadDir, target.binaryName)))
-    ) {
-      throw new Error(`压缩包内容不完整，缺少 plugin.json、manifest.json 或 ${target.binaryName}`);
-    }
-
-    await validateTargetDirForReplacement(targetDir, target);
-    await mkdir(path.dirname(targetDir), { recursive: true });
-    await rm(targetDir, { recursive: true, force: true });
-    await mkdir(targetDir, { recursive: true });
-    await cp(payloadDir, targetDir, { recursive: true, force: true });
-
-    if (!target.isWindows) {
-      await chmod(path.join(targetDir, target.binaryName), 0o755);
-      clearMacQuarantine(targetDir);
-    }
-  } finally {
-    await rm(stagingRoot, { recursive: true, force: true }).catch(() => {});
-  }
-}
-
 function parseVersionParts(version) {
   if (typeof version !== 'string') return null;
   const parts = version.split('.');
@@ -1939,7 +1896,6 @@ export {
   deployVerifiedPayload,
   extractAndVerifyArchive,
   extractZipSafelyToStaging,
-  extractZipToDir,
   findAgyExe,
   findAgyInFilteredPath,
   inspectZipBuffer,
