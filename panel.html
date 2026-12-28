@@ -2479,12 +2479,13 @@ function renderUpdateControls(local, family) {
   const serverDisabled = family?.autoUpgrade === false || (family?.autoUpgrade !== true && local?.serverAutoUpgrade === false);
   const localEnabled = local?.autoUpgrade !== false;
   const avail = typeof local?.availableUpdate === "string" && local.availableUpdate ? local.availableUpdate : "";
+  const manualTarget = Boolean(local?.manualTarget && avail);
   const updateText = local?.update === "failed"
     ? (serverDisabled || !localEnabled ? "升级失败" : "升级失败，将重试")
     : local?.update
       ? `已下载 ${local.update}`
       : avail
-        ? `发现新版本 ${avail}`
+        ? (manualTarget ? `管理员已定向推送 ${avail}` : `发现新版本 ${avail}`)
         : "";
   const policyText = serverDisabled
     ? "已关闭静默自动升级"
@@ -2500,7 +2501,11 @@ function renderUpdateControls(local, family) {
   const toggle = node("autoUpgradeToggle");
   toggle.checked = localEnabled;
   const badge = node("autoUpgradeBadge");
-  if (serverDisabled && !localEnabled) {
+  if (manualTarget && !localEnabled) {
+    badge.hidden = false;
+    badge.className = "tag warning";
+    badge.textContent = `管理员定向推送 ${avail}（本机已关闭自动更新）`;
+  } else if (serverDisabled && !localEnabled) {
     badge.hidden = false;
     badge.className = "tag warning";
     badge.textContent = "服务端与本机均已关闭静默自动升级";
@@ -2518,9 +2523,11 @@ function renderUpdateControls(local, family) {
   }
   const btn = node("checkUpgrade");
   btn.textContent = avail ? `立即升级 ${avail}` : "检查更新";
-  btn.title = serverDisabled
-    ? "服务端已关闭静默自动升级，点击可手动向服务端检查是否下发更新"
-    : "手动检查并安装已签名的插件更新";
+  btn.title = manualTarget
+    ? `管理员已定向推送版本 ${avail}，点击立即下载并安装`
+    : serverDisabled
+      ? "服务端已关闭静默自动升级，点击可手动向服务端检查是否下发更新"
+      : "手动检查并安装已签名的插件更新";
 }
 
 function draw(result) {

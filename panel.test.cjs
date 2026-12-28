@@ -1122,6 +1122,16 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     await capture("auto-upgrade-local-off-sidebar", 360, "light");
     await capture("auto-upgrade-local-off-wide", 1080, "dark");
 
+    // 4b. Admin targeted upgrade (manualTarget:true) with local switch OFF shows targeted notice.
+    await refresh({
+      ...base,
+      local: { ...local, version: "0.4.21", autoUpgrade: false, serverAutoUpgrade: false, availableUpdate: "0.4.22", manualTarget: true }
+    });
+    assert.match(await find("#version").innerText(), /管理员已定向推送 0\.4\.22/);
+    assert.equal(await find("#autoUpgradeBadge").isVisible(), true);
+    assert.match(await find("#autoUpgradeBadge").innerText(), /管理员定向推送 0\.4\.22（本机已关闭自动更新）/);
+    assert.equal(await find("#checkUpgrade").innerText(), "立即升级 0.4.22");
+
     // 5. Explicit manual upgrade click installs signed update while keeping local switch OFF.
     await next({
       local: { ...local, version: "0.4.21", autoUpgrade: false, serverAutoUpgrade: true, update: "0.4.22", upgradeResult: "installed" },
