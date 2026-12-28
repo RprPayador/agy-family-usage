@@ -2245,11 +2245,9 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 			}
 		}
 	}
-	var saved map[string]desktopProof
 	desktopRoots := map[string]string{}
 	desktopLogs := map[string]desktopLogResult{}
 	if selected.Desktop {
-		loadedSaved := false
 		for _, src := range dirs.desktopSources() {
 			info, err := os.Stat(src.dir)
 			if err != nil || !info.IsDir() {
@@ -2257,10 +2255,6 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 			}
 			sources = append(sources, src.dir)
 			desktopRoots[src.dir] = src.root
-			if !loadedSaved {
-				readJSON(filepath.Join(dirs.config, "family-desktop.json"), 16<<20, &saved)
-				loadedSaved = true
-			}
 			if dirs.login() == login {
 				res := desktopLogOwnership(src.root, login, since, now)
 				if dirs.login() == login {
@@ -2303,9 +2297,6 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 				if isDesktop {
 					response := digest(row.ID)
 					if anchorProofs[response].accepts(response, login, row) {
-						return true
-					}
-					if saved[response].accepts(response, login, row) {
 						return true
 					}
 					if event, inLog := dl.verified[row.ID]; inLog && desktopLogEventAccepts(event, row) {

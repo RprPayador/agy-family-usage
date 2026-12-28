@@ -379,8 +379,12 @@ func TestLayoutHonorsEnvOverridesWhileIsolatingTrustedDataDir(t *testing.T) {
 	if got.data != customData {
 		t.Fatalf("layout() must honor AGY_FAMILY_USAGE_DATA: got %q want %q", got.data, customData)
 	}
-	if got.config != filepath.Join(customConfig, "magpie") {
-		t.Fatalf("layout() must honor XDG_CONFIG_HOME: got %q want %q", got.config, filepath.Join(customConfig, "magpie"))
+	wantConfig := filepath.Join(home, ".config", "magpie")
+	if got.config != wantConfig {
+		t.Fatalf("layout() must ignore XDG_CONFIG_HOME for config: got %q want %q", got.config, wantConfig)
+	}
+	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" && got.roaming != customConfig {
+		t.Fatalf("layout() must preserve XDG_CONFIG_HOME for Linux roaming: got %q want %q", got.roaming, customConfig)
 	}
 	wantCache := filepath.Join(home, ".cache", "magpie")
 	if got.cache != wantCache {
@@ -390,6 +394,154 @@ func TestLayoutHonorsEnvOverridesWhileIsolatingTrustedDataDir(t *testing.T) {
 		t.Fatalf("AGY_FAMILY_USAGE_DATA must not redirect defaultData/trustedDataDir: got (%q, %q) want %q",
 			got.defaultData, got.trustedDataDir(), expectedDefaultData)
 	}
+}
+
+func TestPlaintextFamilyDesktopJSONBypassRejected(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	since := now.Add(-time.Hour)
+
+	writeForgedFamilyDesktop := func(t *testing.T, dir string, forgedWindowID, forgedLogEventID string, at time.Time) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		windowDigest := digest(forgedWindowID)
+		logEvtDigest := digest(forgedLogEventID)
+		forged := map[string]desktopProof{
+			windowDigest: {
+				Owner: digest(windowDigest + account),
+				From:  at.Add(-time.Minute).UnixNano(),
+				At:    at.UnixNano(),
+				Until: at.Add(time.Minute).UnixNano(),
+			},
+			logEvtDigest: {
+				Owner:    digest(logEvtDigest + account),
+				From:     at.Add(-time.Minute).UnixNano(),
+				At:       at.Add(200 * time.Millisecond).UnixNano(),
+				Until:    at.Add(time.Minute).UnixNano(),
+				LogEvent: true,
+			},
+		}
+		if err := writeJSON(filepath.Join(dir, "family-desktop.json"), forged); err != nil {
+			t.Fatalf("write forged family-desktop.json: %v", err)
+		}
+	}
+
+	t.Run("default-config-dir", func(t *testing.T) {
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+
+		const (
+			forgedWindowID   = "resp-forged-window-0001"
+			forgedLogEventID = "resp-forged-logevt-0001"
+			anchoredValidID  = "resp-anchored-valid-001"
+			liveLogValidID   = "resp-livelog-valid-0001"
+		)
+		callAt := now.Add(-10 * time.Minute)
+		writeForgedFamilyDesktop(t, dirs.config, forgedWindowID, forgedLogEventID, callAt)
+
+		desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
+		writeStep(t, desktop, "conv-forged-win", forgedWindowID, "gemini-4-carbon", callAt, tokens{Input: 100000, Output: 20000})
+		writeStep(t, desktop, "conv-forged-log", forgedLogEventID, "gemini-4-carbon", callAt, tokens{Input: 100000, Output: 20000})
+		writeStep(t, desktop, "conv-anchored", anchoredValidID, "gemini-4-carbon", callAt, tokens{Input: 100000, Output: 20000})
+		writeStep(t, desktop, "conv-livelog", liveLogValidID, "gemini-4-carbon", callAt, tokens{Input: 100000, Output: 20000})
+
+		// Legitimate live log attribution for liveLogValidID.
+		writeDesktopLog(t, dirs, desktopResponseLine(callAt.Add(200*time.Millisecond), liveLogValidID))
+
+		// Legitimate encrypted anchors.json attribution for anchoredValidID.
+		anchoredDigest := digest(anchoredValidID)
+		book := anchorBook{
+			Login: anchorBinding(account),
+			Proofs: map[string]desktopProof{
+				anchoredDigest: {
+					Owner: digest(anchoredDigest + account),
+					From:  callAt.Add(-time.Minute).UnixNano(),
+					At:    callAt.UnixNano(),
+					Until: callAt.Add(time.Minute).UnixNano(),
+				},
+			},
+		}
+		if err := dirs.save(anchorFile, book); err != nil {
+			t.Fatalf("save encrypted anchors.json: %v", err)
+		}
+
+		calls, skips, _ := dirs.evidenceWithConflicts(t.Context(), scope{Desktop: true}, account, dirs.loadAnchors(), since, now)
+		if _, ok := calls[forgedWindowID]; ok {
+			t.Fatalf("forged window proof in family-desktop.json was accepted: %+v", calls)
+		}
+		if _, ok := calls[forgedLogEventID]; ok {
+			t.Fatalf("forged LogEvent proof in family-desktop.json was accepted: %+v", calls)
+		}
+		if skips["unverified-conversation"] != 2 {
+			t.Fatalf("expected 2 unverified-conversation skips for forged desktop calls, got %v", skips)
+		}
+		if _, ok := calls[anchoredValidID]; !ok {
+			t.Fatalf("legitimate encrypted anchors.json call was rejected: %+v skips=%v", calls, skips)
+		}
+		if _, ok := calls[liveLogValidID]; !ok {
+			t.Fatalf("legitimate live language_server.log call was rejected: %+v skips=%v", calls, skips)
+		}
+	})
+
+	t.Run("xdg-config-home-redirect", func(t *testing.T) {
+		home := t.TempDir()
+		customConfig := filepath.Join(t.TempDir(), "attacker-xdg-config")
+		if runtime.GOOS == "windows" {
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+			t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+		} else {
+			t.Setenv("HOME", home)
+			t.Setenv("XDG_DATA_HOME", filepath.Join(t.TempDir(), "xdg-data"))
+		}
+		t.Setenv("AGY_FAMILY_USAGE_DATA", "")
+		t.Setenv("XDG_CONFIG_HOME", customConfig)
+
+		dirs, err := layout()
+		if err != nil {
+			t.Fatalf("layout() failed: %v", err)
+		}
+		wantConfig := filepath.Join(home, ".config", "magpie")
+		if dirs.config != wantConfig {
+			t.Fatalf("layout().config redirected by XDG_CONFIG_HOME: got %q want %q", dirs.config, wantConfig)
+		}
+
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+
+		const (
+			forgedWindowID   = "resp-xdg-forged-win-001"
+			forgedLogEventID = "resp-xdg-forged-log-001"
+			liveLogValidID   = "resp-xdg-livelog-ok-001"
+		)
+		callAt := now.Add(-10 * time.Minute)
+		// Place forged plaintext family-desktop.json in both the attacker-controlled
+		// XDG_CONFIG_HOME directory and the default config directory.
+		writeForgedFamilyDesktop(t, filepath.Join(customConfig, "magpie"), forgedWindowID, forgedLogEventID, callAt)
+		writeForgedFamilyDesktop(t, dirs.config, forgedWindowID, forgedLogEventID, callAt)
+
+		desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
+		writeStep(t, desktop, "conv-xdg-win", forgedWindowID, "gemini-4-carbon", callAt, tokens{Input: 100000, Output: 20000})
+		writeStep(t, desktop, "conv-xdg-log", forgedLogEventID, "gemini-4-carbon", callAt, tokens{Input: 100000, Output: 20000})
+		writeStep(t, desktop, "conv-xdg-live", liveLogValidID, "gemini-4-carbon", callAt, tokens{Input: 100000, Output: 20000})
+		writeDesktopLog(t, dirs, desktopResponseLine(callAt.Add(200*time.Millisecond), liveLogValidID))
+
+		calls, skips, _ := dirs.evidenceWithConflicts(t.Context(), scope{Desktop: true}, account, anchorBook{}, since, now)
+		if _, ok := calls[forgedWindowID]; ok {
+			t.Fatalf("forged window proof under XDG_CONFIG_HOME was accepted: %+v", calls)
+		}
+		if _, ok := calls[forgedLogEventID]; ok {
+			t.Fatalf("forged LogEvent proof under XDG_CONFIG_HOME was accepted: %+v", calls)
+		}
+		if skips["unverified-conversation"] != 2 {
+			t.Fatalf("expected 2 unverified-conversation skips, got %v", skips)
+		}
+		if _, ok := calls[liveLogValidID]; !ok {
+			t.Fatalf("legitimate live desktop log call under custom XDG_CONFIG_HOME was rejected: %+v skips=%v", calls, skips)
+		}
+	})
 }
 
 func TestConflictAndForeignOwnerSuppressAndEvictPersistedCalls(t *testing.T) {
