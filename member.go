@@ -693,17 +693,24 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		saved.ServerAutoUpgrade = normalizeServerAutoUpgrade(plan.AutoUpgrade)
 		st.ServerAutoUpgrade = boolPtr(serverAuto)
 		st.AutoUpgrade = boolPtr(localAuto)
-		saved.Update = ""
+		stagedVer := dirs.engine().ActiveVersion()
+		saved.Update = stagedVer
 		saved.AvailableUpdate = ""
-		if serverAuto && localAuto {
-			if plan.Update != nil && releasePublicKey != "" {
-				saved.Update = "failed"
+		if localAuto && plan.Update != nil && releasePublicKey != "" {
+			if stagedVer == "" || familyupdate.Newer(plan.Update.Version, stagedVer) {
 				if member.installUpdate(ctx, dirs.engine(), *plan.Update) == nil {
 					saved.Update = plan.Update.Version
+				} else if stagedVer == "" {
+					saved.Update = "failed"
+				} else if avail := detectAvailableUpdate(plan, version, releasePublicKey); familyupdate.Newer(avail, stagedVer) {
+					saved.AvailableUpdate = avail
 				}
 			}
 		} else {
-			saved.AvailableUpdate = detectAvailableUpdate(plan, version, releasePublicKey)
+			avail := detectAvailableUpdate(plan, version, releasePublicKey)
+			if stagedVer == "" || familyupdate.Newer(avail, stagedVer) {
+				saved.AvailableUpdate = avail
+			}
 		}
 		st.Update = saved.Update
 		st.AvailableUpdate = saved.AvailableUpdate
@@ -993,7 +1000,12 @@ func (dirs paths) manualUpgrade() reportStatus {
 			st.UpgradeResult = "failed"
 		}
 	}
-	_ = dirs.saveSlotState(canonicalKey, saved, false)
+	if dirs.saveSlotState(canonicalKey, saved, false) != nil {
+		st.State = invalidStorage.Error()
+		if st.UpgradeResult != "installed" {
+			st.UpgradeResult = invalidStorage.Error()
+		}
+	}
 	return st
 }
 

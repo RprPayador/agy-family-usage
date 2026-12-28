@@ -162,14 +162,14 @@ func TestAutoUpgradeServerAndLocalSwitch(t *testing.T) {
 		}
 	}
 
-	t.Run("server_autoUpgrade_false_suppresses_silent_upgrade_even_with_signed_release_and_targetVersion", func(t *testing.T) {
+	t.Run("server_autoUpgrade_false_with_nil_update_records_availableUpdate_only", func(t *testing.T) {
 		dirs, updateHits, _ := setupHarness(t, func(*http.Request) clientPolicy {
 			return clientPolicy{
 				IntervalSeconds: 300,
 				UploadAllowed:   false,
 				AutoUpgrade:     boolPtr(false),
 				TargetVersion:   nextVer,
-				Update:          &rel,
+				Update:          nil,
 			}
 		})
 
@@ -182,13 +182,13 @@ func TestAutoUpgradeServerAndLocalSwitch(t *testing.T) {
 		for _, force := range []bool{false, true} {
 			st := dirs.syncRun(force)
 			if updateHits.Load() != 0 {
-				t.Fatalf("force=%v: expected 0 /v1/update requests when server autoUpgrade=false, got %d", force, updateHits.Load())
+				t.Fatalf("force=%v: expected 0 /v1/update requests when server omits update, got %d", force, updateHits.Load())
 			}
 			if st.Update != "" {
-				t.Fatalf("force=%v: expected empty st.Update when suppressed, got %q", force, st.Update)
+				t.Fatalf("force=%v: expected empty st.Update when server omits update, got %q", force, st.Update)
 			}
-			if familyupdate.Newer(st.Update, version) {
-				t.Fatalf("force=%v: watch restart condition must stay false when server autoUpgrade=false", force)
+			if dirs.watchNeedsRestart(st.Update) {
+				t.Fatalf("force=%v: watch restart condition must stay false when server omits update", force)
 			}
 			if st.ServerAutoUpgrade == nil || *st.ServerAutoUpgrade {
 				t.Fatalf("force=%v: expected ServerAutoUpgrade=false, got %+v", force, st.ServerAutoUpgrade)
@@ -200,7 +200,7 @@ func TestAutoUpgradeServerAndLocalSwitch(t *testing.T) {
 
 		// Staged plugin-updates directory must remain absent.
 		if _, err := os.Stat(filepath.Join(dirs.data, "plugin-updates", clientKind+".json")); !os.IsNotExist(err) {
-			t.Fatalf("expected no staged update pointer when server autoUpgrade=false, err=%v", err)
+			t.Fatalf("expected no staged update pointer when server omits update, err=%v", err)
 		}
 
 		// currentStatus reflects persisted ServerAutoUpgrade=false and AvailableUpdate.
@@ -211,6 +211,83 @@ func TestAutoUpgradeServerAndLocalSwitch(t *testing.T) {
 		if cur.AvailableUpdate != nextVer {
 			t.Fatalf("currentStatus().AvailableUpdate = %q, want %q", cur.AvailableUpdate, nextVer)
 		}
+	})
+
+	t.Run("server_autoUpgrade_false_with_targeted_update_respects_local_switch", func(t *testing.T) {
+		t.Run("local_switch_on_installs_targeted_release_once", func(t *testing.T) {
+			dirs, updateHits, _ := setupHarness(t, func(*http.Request) clientPolicy {
+				return clientPolicy{
+					IntervalSeconds: 300,
+					UploadAllowed:   false,
+					AutoUpgrade:     boolPtr(false),
+					TargetVersion:   nextVer,
+					Update:          &rel,
+				}
+			})
+
+			st := dirs.syncRun(true)
+			if updateHits.Load() != 1 {
+				t.Fatalf("expected 1 /v1/update request for admin-targeted release, got %d", updateHits.Load())
+			}
+			if st.Update != nextVer {
+				t.Fatalf("st.Update = %q, want %q", st.Update, nextVer)
+			}
+			if st.AvailableUpdate != "" {
+				t.Fatalf("st.AvailableUpdate = %q, want empty after targeted install", st.AvailableUpdate)
+			}
+			if st.ServerAutoUpgrade == nil || *st.ServerAutoUpgrade {
+				t.Fatalf("st.ServerAutoUpgrade = %v, want false", st.ServerAutoUpgrade)
+			}
+			if !dirs.watchNeedsRestart(st.Update) {
+				t.Fatal("expected watchNeedsRestart to be true after targeted install")
+			}
+
+			// Subsequent forced and non-forced syncRuns must keep st.Update and avoid re-downloading.
+			for _, force := range []bool{false, true} {
+				again := dirs.syncRun(force)
+				if updateHits.Load() != 1 {
+					t.Fatalf("force=%v: expected no redundant /v1/update calls, got %d", force, updateHits.Load())
+				}
+				if again.Update != nextVer {
+					t.Fatalf("force=%v: st.Update = %q, want %q", force, again.Update, nextVer)
+				}
+				if again.AvailableUpdate != "" {
+					t.Fatalf("force=%v: st.AvailableUpdate = %q, want empty", force, again.AvailableUpdate)
+				}
+			}
+		})
+
+		t.Run("local_switch_off_defers_targeted_release_to_manual_upgrade", func(t *testing.T) {
+			dirs, updateHits, _ := setupHarness(t, func(*http.Request) clientPolicy {
+				return clientPolicy{
+					IntervalSeconds: 300,
+					UploadAllowed:   false,
+					AutoUpgrade:     boolPtr(false),
+					TargetVersion:   nextVer,
+					Update:          &rel,
+				}
+			})
+			if err := dirs.setLocalAutoUpgrade(false); err != nil {
+				t.Fatalf("setLocalAutoUpgrade(false) failed: %v", err)
+			}
+
+			st := dirs.syncRun(true)
+			if updateHits.Load() != 0 {
+				t.Fatalf("expected 0 /v1/update requests with local switch OFF, got %d", updateHits.Load())
+			}
+			if st.Update != "" {
+				t.Fatalf("st.Update = %q, want empty", st.Update)
+			}
+			if st.AvailableUpdate != nextVer {
+				t.Fatalf("st.AvailableUpdate = %q, want %q", st.AvailableUpdate, nextVer)
+			}
+			if st.ServerAutoUpgrade == nil || *st.ServerAutoUpgrade {
+				t.Fatalf("st.ServerAutoUpgrade = %v, want false", st.ServerAutoUpgrade)
+			}
+			if dirs.watchNeedsRestart(st.Update) {
+				t.Fatal("watchNeedsRestart must stay false when local switch deferred install")
+			}
+		})
 	})
 
 	t.Run("server_autoUpgrade_false_with_omitted_update_reports_server_disabled_on_manual_check", func(t *testing.T) {
@@ -311,6 +388,126 @@ func TestAutoUpgradeServerAndLocalSwitch(t *testing.T) {
 		if err := json.Unmarshal(rawPtr, &staged); err != nil || staged.Version != nextVer {
 			t.Fatalf("staged pointer = %+v (err=%v), want version %s", staged, err, nextVer)
 		}
+
+		// Watch restart detection must fire even without a due syncRun.
+		if !dirs.watchNeedsRestart("") {
+			t.Fatal("expected watchNeedsRestart(\"\") to be true after manualUpgrade stages newer binary")
+		}
+
+		// Subsequent syncRun(false) and syncRun(true) must preserve st.Update,
+		// not regress to AvailableUpdate, and not re-request /v1/update.
+		for _, force := range []bool{false, true} {
+			after := dirs.syncRun(force)
+			if updateHits.Load() != 1 {
+				t.Fatalf("force=%v: expected no extra /v1/update requests after manualUpgrade, got %d", force, updateHits.Load())
+			}
+			if after.Update != nextVer {
+				t.Fatalf("force=%v: st.Update = %q, want preserved %q", force, after.Update, nextVer)
+			}
+			if after.AvailableUpdate != "" {
+				t.Fatalf("force=%v: st.AvailableUpdate = %q, want empty when staged matches offered version", force, after.AvailableUpdate)
+			}
+			if !dirs.watchNeedsRestart(after.Update) {
+				t.Fatalf("force=%v: expected watchNeedsRestart to remain true", force)
+			}
+		}
+	})
+
+	t.Run("manual_upgrade_preserved_when_newer_version_advertised_later", func(t *testing.T) {
+		const newerVer = "0.4.100"
+		var offeredTarget atomic.Value
+		offeredTarget.Store("")
+
+		dirs, updateHits, _ := setupHarness(t, func(*http.Request) clientPolicy {
+			target := offeredTarget.Load().(string)
+			if target != "" {
+				return clientPolicy{
+					IntervalSeconds: 300,
+					UploadAllowed:   false,
+					AutoUpgrade:     boolPtr(false),
+					TargetVersion:   target,
+					Update:          nil,
+				}
+			}
+			return clientPolicy{
+				IntervalSeconds: 300,
+				UploadAllowed:   false,
+				Update:          &rel,
+			}
+		})
+		if err := dirs.setLocalAutoUpgrade(false); err != nil {
+			t.Fatalf("setLocalAutoUpgrade(false) failed: %v", err)
+		}
+
+		up := dirs.manualUpgrade()
+		if up.UpgradeResult != "installed" || up.Update != nextVer || updateHits.Load() != 1 {
+			t.Fatalf("manualUpgrade = %+v (hits=%d), want installed %s", up, updateHits.Load(), nextVer)
+		}
+
+		// Server later advertises an even newer release while local auto-upgrade is OFF.
+		offeredTarget.Store(newerVer)
+		st := dirs.syncRun(true)
+		if st.Update != nextVer {
+			t.Fatalf("st.Update = %q, want preserved staged %q", st.Update, nextVer)
+		}
+		if st.AvailableUpdate != newerVer {
+			t.Fatalf("st.AvailableUpdate = %q, want newer %q", st.AvailableUpdate, newerVer)
+		}
+		if !dirs.watchNeedsRestart(st.Update) {
+			t.Fatal("expected watchNeedsRestart to stay true for staged release")
+		}
+	})
+
+	t.Run("manual_upgrade_reports_storage_error_when_state_save_fails", func(t *testing.T) {
+		t.Run("non_installed_sets_state_and_upgradeResult_to_storage", func(t *testing.T) {
+			var statePath string
+			dirs, _, _ := setupHarness(t, func(*http.Request) clientPolicy {
+				// Replace state.dat with a directory after loadSlotState has completed
+				// so saveSlotState fails deterministically across Unix and Windows.
+				_ = os.Remove(statePath)
+				_ = os.Mkdir(statePath, 0700)
+				return clientPolicy{
+					IntervalSeconds: 300,
+					UploadAllowed:   false,
+					AutoUpgrade:     boolPtr(false),
+					Update:          nil,
+				}
+			})
+			statePath = filepath.Join(dirs.data, stateFile)
+
+			up := dirs.manualUpgrade()
+			if up.State != invalidStorage.Error() {
+				t.Fatalf("manualUpgrade().State = %q, want %q", up.State, invalidStorage.Error())
+			}
+			if up.UpgradeResult != invalidStorage.Error() {
+				t.Fatalf("manualUpgrade().UpgradeResult = %q, want %q", up.UpgradeResult, invalidStorage.Error())
+			}
+		})
+
+		t.Run("installed_sets_state_to_storage_while_preserving_installed_result", func(t *testing.T) {
+			var statePath string
+			dirs, _, _ := setupHarness(t, func(*http.Request) clientPolicy {
+				_ = os.Remove(statePath)
+				_ = os.Mkdir(statePath, 0700)
+				return clientPolicy{
+					IntervalSeconds: 300,
+					UploadAllowed:   false,
+					Update:          &rel,
+				}
+			})
+			statePath = filepath.Join(dirs.data, stateFile)
+
+			up := dirs.manualUpgrade()
+			if up.State != invalidStorage.Error() {
+				t.Fatalf("manualUpgrade().State = %q, want %q", up.State, invalidStorage.Error())
+			}
+			if up.UpgradeResult != "installed" {
+				t.Fatalf("manualUpgrade().UpgradeResult = %q, want %q", up.UpgradeResult, "installed")
+			}
+			if !dirs.watchNeedsRestart("") {
+				t.Fatal("expected watchNeedsRestart(\"\") to detect installed binary even when state save failed")
+			}
+		})
 	})
 
 	t.Run("default_both_on_allows_silent_auto_upgrade", func(t *testing.T) {

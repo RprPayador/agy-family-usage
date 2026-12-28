@@ -74,6 +74,10 @@ func (w *desktopProofWatcher) step(dirs paths, active bool, now time.Time) bool 
 	return true
 }
 
+func (dirs paths) watchNeedsRestart(statusUpdate string) bool {
+	return familyupdate.Newer(statusUpdate, version) || familyupdate.Newer(dirs.engine().ActiveVersion(), version)
+}
+
 func (dirs paths) watch() {
 	handle, err := dirs.lockNamed("watch.lock")
 	if err != nil {
@@ -101,9 +105,13 @@ func (dirs paths) watch() {
 			lastActive = now
 		}
 		desktopWatcher.step(dirs, active, now)
+		if dirs.watchNeedsRestart("") {
+			restart = true
+			return
+		}
 		if dirs.due(now) {
 			status := dirs.syncRun(false)
-			if familyupdate.Newer(status.Update, version) {
+			if dirs.watchNeedsRestart(status.Update) {
 				restart = true
 				return
 			}
