@@ -2010,3 +2010,234 @@ func TestLinuxPersonalCacheLockingAndSharedLockMigration(t *testing.T) {
 		}
 	})
 }
+
+func TestLinuxKeyStoreMachineMissingSaltFailClosed(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+
+	modes := []struct {
+		name string
+		env  string
+	}{
+		{name: "auto", env: ""},
+		{name: "explicit_machine", env: linuxKeystoreMachine},
+	}
+
+	for _, mode := range modes {
+		mode := mode
+		t.Run("missing_salt_with_encrypted_files_"+mode.name, func(t *testing.T) {
+			t.Setenv(linuxKeystoreEnv, linuxKeystoreMachine)
+			t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+			resetMasterKeyCache()
+
+			dirs := paths{data: t.TempDir()}
+			want := sampleMembership("tok-machine-missing-salt-" + mode.name)
+			if err := dirs.save(authorizationFile, want); err != nil {
+				t.Fatalf("initial machine save failed: %v", err)
+			}
+			assertKeystoreBackendFile(t, dirs.data, linuxKeystoreMachine)
+
+			saltPath := filepath.Join(dirs.data, linuxMachineSaltFile)
+			origSalt, err := os.ReadFile(saltPath)
+			if err != nil {
+				t.Fatalf("read %s: %v", linuxMachineSaltFile, err)
+			}
+			authPath := filepath.Join(dirs.data, authorizationFile)
+			origCiphertext, err := os.ReadFile(authPath)
+			if err != nil {
+				t.Fatalf("read %s: %v", authorizationFile, err)
+			}
+			if !hasEnvelopeMagic(origCiphertext) {
+				t.Fatalf("expected %s to be AEAD encrypted", authorizationFile)
+			}
+
+			// Simulate deleted or unsynced .master.salt while encrypted state remains.
+			if err := os.Remove(saltPath); err != nil {
+				t.Fatalf("remove %s: %v", linuxMachineSaltFile, err)
+			}
+
+			t.Setenv(linuxKeystoreEnv, mode.env)
+			resetMasterKeyCache()
+
+			var got membership
+			loadErr := dirs.load(authorizationFile, &got)
+			if !errors.Is(loadErr, invalidStorage) {
+				t.Fatalf("load with missing salt expected invalidStorage, got %v", loadErr)
+			}
+			for _, wantSubstr := range []string{linuxMachineSaltFile, "agy-usage stop --consent"} {
+				if !strings.Contains(loadErr.Error(), wantSubstr) {
+					t.Fatalf("load error %q missing %q", loadErr.Error(), wantSubstr)
+				}
+			}
+
+			saveErr := dirs.save(stateFile, stateData{LastState: "sent"})
+			if !errors.Is(saveErr, invalidStorage) {
+				t.Fatalf("save with missing salt expected invalidStorage, got %v", saveErr)
+			}
+			for _, wantSubstr := range []string{linuxMachineSaltFile, "agy-usage stop --consent"} {
+				if !strings.Contains(saveErr.Error(), wantSubstr) {
+					t.Fatalf("save error %q missing %q", saveErr.Error(), wantSubstr)
+				}
+			}
+
+			// Direct createKey must also refuse to mint a new salt while ciphertext exists.
+			if _, createErr := (linuxKeyStore{}).createKey(dirs.data); !errors.Is(createErr, invalidStorage) {
+				t.Fatalf("createKey with missing salt expected invalidStorage, got %v", createErr)
+			} else if !strings.Contains(createErr.Error(), linuxMachineSaltFile) {
+				t.Fatalf("createKey error %q missing %q", createErr.Error(), linuxMachineSaltFile)
+			}
+
+			if _, statErr := os.Stat(saltPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("must not recreate %s when failing closed, statErr=%v", linuxMachineSaltFile, statErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(dirs.data, stateFile)); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("must not write %s when failing closed, statErr=%v", stateFile, statErr)
+			}
+			afterCiphertext, err := os.ReadFile(authPath)
+			if err != nil || !bytes.Equal(afterCiphertext, origCiphertext) {
+				t.Fatalf("existing ciphertext was modified after fail-closed error: err=%v", err)
+			}
+
+			// Restoring original .master.salt recovers cleanly.
+			if err := os.WriteFile(saltPath, origSalt, 0600); err != nil {
+				t.Fatalf("restore %s: %v", linuxMachineSaltFile, err)
+			}
+			resetMasterKeyCache()
+			var recovered membership
+			if err := dirs.load(authorizationFile, &recovered); err != nil || recovered != want {
+				t.Fatalf("load after restoring %s failed: %+v, err=%v", linuxMachineSaltFile, recovered, err)
+			}
+		})
+
+		t.Run("secret_service_ciphertext_with_backend_rewritten_to_machine_"+mode.name, func(t *testing.T) {
+			setupMockSecretTool(t)
+			t.Setenv(linuxKeystoreEnv, linuxKeystoreSecretSvc)
+			t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+			resetMasterKeyCache()
+
+			dirs := paths{data: t.TempDir()}
+			want := sampleMembership("tok-ss-rewritten-to-machine-" + mode.name)
+			if err := dirs.save(authorizationFile, want); err != nil {
+				t.Fatalf("initial secret-service save failed: %v", err)
+			}
+			assertKeystoreBackendFile(t, dirs.data, linuxKeystoreSecretSvc)
+
+			authPath := filepath.Join(dirs.data, authorizationFile)
+			origCiphertext, err := os.ReadFile(authPath)
+			if err != nil {
+				t.Fatalf("read %s: %v", authorizationFile, err)
+			}
+
+			// Externally rewrite .keystore-backend to machine (no .master.salt present).
+			if err := os.WriteFile(filepath.Join(dirs.data, linuxKeystoreBackendFile), []byte(linuxKeystoreMachine+"\n"), 0600); err != nil {
+				t.Fatalf("rewrite %s: %v", linuxKeystoreBackendFile, err)
+			}
+
+			t.Setenv(linuxKeystoreEnv, mode.env)
+			t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+			resetMasterKeyCache()
+
+			var got membership
+			if err := dirs.load(authorizationFile, &got); !errors.Is(err, invalidStorage) {
+				t.Fatalf("load expected invalidStorage after backend rewrite to machine, got %v", err)
+			}
+			if err := dirs.save(stateFile, stateData{LastState: "sent"}); !errors.Is(err, invalidStorage) {
+				t.Fatalf("save expected invalidStorage after backend rewrite to machine, got %v", err)
+			}
+			if _, err := (linuxKeyStore{}).createKey(dirs.data); !errors.Is(err, invalidStorage) {
+				t.Fatalf("createKey expected invalidStorage after backend rewrite to machine, got %v", err)
+			}
+			if _, statErr := os.Stat(filepath.Join(dirs.data, linuxMachineSaltFile)); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("must not create %s when secret-service ciphertext exists, statErr=%v", linuxMachineSaltFile, statErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(dirs.data, stateFile)); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("must not write %s when failing closed, statErr=%v", stateFile, statErr)
+			}
+			afterCiphertext, err := os.ReadFile(authPath)
+			if err != nil || !bytes.Equal(afterCiphertext, origCiphertext) {
+				t.Fatalf("secret-service ciphertext was modified: err=%v", err)
+			}
+		})
+
+		t.Run("machine_bound_empty_or_plaintext_dir_allows_salt_creation_"+mode.name, func(t *testing.T) {
+			t.Setenv(linuxKeystoreEnv, mode.env)
+			t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+
+			// 1. Empty directory bound to machine with missing .master.salt initializes cleanly.
+			resetMasterKeyCache()
+			emptyDirs := paths{data: t.TempDir()}
+			if err := os.WriteFile(filepath.Join(emptyDirs.data, linuxKeystoreBackendFile), []byte(linuxKeystoreMachine+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			wantEmpty := sampleMembership("tok-machine-empty-" + mode.name)
+			if err := emptyDirs.save(authorizationFile, wantEmpty); err != nil {
+				t.Fatalf("save on machine-bound empty dir failed: %v", err)
+			}
+			if info, err := os.Stat(filepath.Join(emptyDirs.data, linuxMachineSaltFile)); err != nil || info.Mode().Perm() != 0600 {
+				t.Fatalf("expected 0600 %s on empty dir init, err=%v", linuxMachineSaltFile, err)
+			}
+			resetMasterKeyCache()
+			var gotEmpty membership
+			if err := emptyDirs.load(authorizationFile, &gotEmpty); err != nil || gotEmpty != wantEmpty {
+				t.Fatalf("reload on machine-bound empty dir failed: %+v, err=%v", gotEmpty, err)
+			}
+
+			// 2. Legacy plaintext-only directory bound to machine with missing .master.salt migrates cleanly.
+			resetMasterKeyCache()
+			plainDirs := paths{data: t.TempDir()}
+			if err := os.WriteFile(filepath.Join(plainDirs.data, linuxKeystoreBackendFile), []byte(linuxKeystoreMachine+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			wantPlain := sampleMembership("tok-machine-plain-" + mode.name)
+			plainJSON, err := json.Marshal(wantPlain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(plainDirs.data, authorizationFile), plainJSON, 0600); err != nil {
+				t.Fatal(err)
+			}
+			var gotPlain membership
+			if err := plainDirs.load(authorizationFile, &gotPlain); err != nil || gotPlain != wantPlain {
+				t.Fatalf("legacy plaintext load on machine-bound dir failed: %+v, err=%v", gotPlain, err)
+			}
+			onDisk, err := os.ReadFile(filepath.Join(plainDirs.data, authorizationFile))
+			if err != nil || !hasEnvelopeMagic(onDisk) {
+				t.Fatalf("expected legacy plaintext to be encrypted after migration, err=%v", err)
+			}
+			if info, err := os.Stat(filepath.Join(plainDirs.data, linuxMachineSaltFile)); err != nil || info.Mode().Perm() != 0600 {
+				t.Fatalf("expected 0600 %s after legacy plaintext migration, err=%v", linuxMachineSaltFile, err)
+			}
+		})
+
+		t.Run("symlink_state_file_error_propagates_fail_closed_"+mode.name, func(t *testing.T) {
+			t.Setenv(linuxKeystoreEnv, mode.env)
+			t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+			resetMasterKeyCache()
+
+			dirs := paths{data: t.TempDir()}
+			if err := os.WriteFile(filepath.Join(dirs.data, linuxKeystoreBackendFile), []byte(linuxKeystoreMachine+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			decoy := filepath.Join(t.TempDir(), "decoy-state.dat")
+			if err := os.WriteFile(decoy, []byte(`{"last_state":"sent"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(decoy, filepath.Join(dirs.data, stateFile)); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := (linuxKeyStore{}).loadKey(dirs.data); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("loadKey expected symlink invalidStorage, got %v", err)
+			}
+			if _, err := (linuxKeyStore{}).createKey(dirs.data); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("createKey expected symlink invalidStorage, got %v", err)
+			}
+			if err := dirs.save(authorizationFile, sampleMembership("tok-symlink-fail")); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("save expected symlink invalidStorage, got %v", err)
+			}
+			if _, statErr := os.Stat(filepath.Join(dirs.data, linuxMachineSaltFile)); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("must not create %s when symlink check fails, statErr=%v", linuxMachineSaltFile, statErr)
+			}
+		})
+	}
+}
