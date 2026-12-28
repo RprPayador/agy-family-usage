@@ -440,6 +440,7 @@ type familyReport struct {
 	Group         string                 `json:"group"`
 	Now           int64                  `json:"now"`
 	UploadAllowed bool                   `json:"uploadAllowed"`
+	AutoUpgrade   *bool                  `json:"autoUpgrade,omitempty"`
 	Pools         []memberPool           `json:"pools"`
 	Members       []memberRow            `json:"members"`
 	Limits        map[string]memberLimit `json:"limits,omitempty"`
@@ -448,10 +449,16 @@ type familyReport struct {
 type clientPolicy struct {
 	IntervalSeconds    int                   `json:"intervalSeconds"`
 	UploadAllowed      bool                  `json:"uploadAllowed"`
+	AutoUpgrade        *bool                 `json:"autoUpgrade,omitempty"`
+	TargetVersion      string                `json:"targetVersion,omitempty"`
 	Update             *familyupdate.Release `json:"update,omitempty"`
 	Challenge          string                `json:"challenge,omitempty"`
 	ChallengeExpiresAt int64                 `json:"challengeExpiresAt,omitempty"`
 	ChallengeKeySalt   string                `json:"challengeKeySalt,omitempty"`
+}
+
+func (policy clientPolicy) autoUpgradeAllowed() bool {
+	return policy.AutoUpgrade == nil || *policy.AutoUpgrade
 }
 
 type clientHello struct {
@@ -980,12 +987,18 @@ func (member membership) rawWithIntegrity(ctx context.Context, method, path, tok
 	return response, nil
 }
 
+const hdrManualUpgrade = "X-Magpie-Manual-Upgrade"
+
 func (member membership) policy(ctx context.Context, client, version, state string) (clientPolicy, error) {
 	return member.policyOnce(ctx, client, version, state, nil, true)
 }
 
 func (member membership) policyWithAudit(ctx context.Context, client, version, state string, audit []string) (clientPolicy, error) {
 	return member.policyOnce(ctx, client, version, state, audit, true)
+}
+
+func (member membership) policyForUpgrade(ctx context.Context, client, version, state string, audit []string) (clientPolicy, error) {
+	return member.policyOnceWithHeaders(ctx, client, version, state, audit, map[string]string{hdrManualUpgrade: "1"}, true)
 }
 
 const (
@@ -1086,6 +1099,10 @@ func isSafePolicyAuditSuffix(suffix string) bool {
 }
 
 func (member membership) policyOnce(ctx context.Context, client, version, state string, audit []string, allowRetry bool) (clientPolicy, error) {
+	return member.policyOnceWithHeaders(ctx, client, version, state, audit, nil, allowRetry)
+}
+
+func (member membership) policyOnceWithHeaders(ctx context.Context, client, version, state string, audit []string, extraHeaders map[string]string, allowRetry bool) (clientPolicy, error) {
 	var rep integrityReport
 	if dirs, err := layout(); err == nil {
 		rep = currentIntegrity(dirs)
@@ -1108,6 +1125,9 @@ func (member membership) policyOnce(ctx context.Context, client, version, state 
 		return clientPolicy{}, offline
 	}
 	hdrs := map[string]string{"Content-Type": "application/json"}
+	for k, v := range extraHeaders {
+		hdrs[k] = v
+	}
 	response, err := member.rawWithIntegrity(ctx, http.MethodPost, "/v1/policy", member.Upload, hello, hdrs, &rep, allowRetry)
 	if err != nil {
 		return clientPolicy{}, err
@@ -1116,13 +1136,13 @@ func (member membership) policyOnce(ctx context.Context, client, version, state 
 	if response.StatusCode == http.StatusBadRequest && len(sanitizedAudit) > 0 {
 		// Older servers with DisallowUnknownFields() reject the new audit field with HTTP 400.
 		// Strip audit first and retry so rolling upgrades stay compatible without dropping state.
-		return member.policyOnce(ctx, client, version, state, nil, allowRetry)
+		return member.policyOnceWithHeaders(ctx, client, version, state, nil, extraHeaders, allowRetry)
 	}
 	if response.StatusCode == http.StatusBadRequest && strings.HasPrefix(state, "quota:") {
-		return member.policyOnce(ctx, client, version, noQuota.Error(), nil, allowRetry)
+		return member.policyOnceWithHeaders(ctx, client, version, noQuota.Error(), nil, extraHeaders, allowRetry)
 	}
 	if response.StatusCode == http.StatusBadRequest && (state == rejected.Error() || state == proxyEnvBlocked.Error()) {
-		return member.policyOnce(ctx, client, version, "", nil, allowRetry)
+		return member.policyOnceWithHeaders(ctx, client, version, "", nil, extraHeaders, allowRetry)
 	}
 	if response.StatusCode != http.StatusOK {
 		return clientPolicy{}, offline

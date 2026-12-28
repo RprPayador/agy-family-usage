@@ -225,12 +225,13 @@ func overlayLocalQuota(report *familyReport, localPools []localQuotaReading, mem
 }
 
 type panelAction struct {
-	Op         string `json:"op"`
-	Invite     string `json:"invite"`
-	Scope      scope  `json:"scope"`
-	Consent    bool   `json:"consent"`
-	History    *bool  `json:"history,omitempty"`
-	PanelToken string `json:"panelToken,omitempty"`
+	Op          string `json:"op"`
+	Invite      string `json:"invite"`
+	Scope       scope  `json:"scope"`
+	Consent     bool   `json:"consent"`
+	History     *bool  `json:"history,omitempty"`
+	AutoUpgrade *bool  `json:"autoUpgrade,omitempty"`
+	PanelToken  string `json:"panelToken,omitempty"`
 }
 
 func (dirs paths) panelAction(input panelAction) panelResult {
@@ -263,6 +264,16 @@ func (dirs paths) panelAction(input panelAction) panelResult {
 		return dirs.panelStatus()
 	case "leave":
 		return localResult(dirs.stopWithConsent(input.Consent))
+	case "set-auto-upgrade":
+		if input.AutoUpgrade == nil {
+			return localResult(reportStatus{State: "invite"})
+		}
+		if err := dirs.setLocalAutoUpgrade(*input.AutoUpgrade); err != nil {
+			return localResult(reportStatus{State: invalidStorage.Error()})
+		}
+		return localResult(dirs.currentStatus())
+	case "upgrade":
+		return localResult(dirs.manualUpgrade())
 	default:
 		return localResult(reportStatus{State: "invite"})
 	}
@@ -347,12 +358,13 @@ func panelTools() []map[string]any {
 	local := map[string]any{
 		"name": "family_panel_action", "description": "在家庭组用量页面查看或管理本机授权。",
 		"inputSchema": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"op"}, "properties": map[string]any{
-			"op":         map[string]any{"type": "string", "enum": []string{"status", "sync", "join", "leave"}},
-			"scope":      map[string]string{"type": "object"},
-			"invite":     map[string]string{"type": "string"},
-			"consent":    map[string]string{"type": "boolean"},
-			"history":    map[string]string{"type": "boolean"},
-			"panelToken": map[string]string{"type": "string"},
+			"op":          map[string]any{"type": "string", "enum": []string{"status", "sync", "join", "leave", "set-auto-upgrade", "upgrade"}},
+			"scope":       map[string]string{"type": "object"},
+			"invite":      map[string]string{"type": "string"},
+			"consent":     map[string]string{"type": "boolean"},
+			"history":     map[string]string{"type": "boolean"},
+			"autoUpgrade": map[string]string{"type": "boolean"},
+			"panelToken":  map[string]string{"type": "string"},
 		}},
 		"annotations": map[string]bool{
 			"readOnlyHint":    false,

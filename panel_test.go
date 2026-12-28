@@ -141,6 +141,10 @@ func TestPanelTokenAuthAndIsolation(t *testing.T) {
 		`{"name":"family_panel_action","arguments":{"op":"leave","consent":true,"panelToken":"` + wrongToken + `"}}`,
 		`{"name":"family_panel_action","arguments":{"op":"sync"}}`,
 		`{"name":"family_panel_action","arguments":{"op":"sync","panelToken":"` + wrongToken + `"}}`,
+		`{"name":"family_panel_action","arguments":{"op":"set-auto-upgrade","autoUpgrade":false}}`,
+		`{"name":"family_panel_action","arguments":{"op":"set-auto-upgrade","autoUpgrade":false,"panelToken":"` + wrongToken + `"}}`,
+		`{"name":"family_panel_action","arguments":{"op":"upgrade"}}`,
+		`{"name":"family_panel_action","arguments":{"op":"upgrade","panelToken":"` + wrongToken + `"}}`,
 	}
 	for i, params := range writeCalls {
 		res, err := session.handlePanelRPC(rpcRequest{
@@ -182,8 +186,38 @@ func TestPanelTokenAuthAndIsolation(t *testing.T) {
 		t.Fatal("accepted panelToken from another session")
 	}
 
-	// 5. Extract valid token from resources/read and verify sync and leave succeed.
+	// 5. Extract valid token from resources/read and verify set-auto-upgrade, sync, and leave succeed.
 	token := extractInjectedPanelToken(t, session)
+	if !dirs.localAutoUpgradeEnabled() {
+		t.Fatal("expected localAutoUpgradeEnabled=true before unauthorized set-auto-upgrade attempts")
+	}
+	setOffRes, setOffErr := session.handlePanelRPC(rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("219"),
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"family_panel_action","arguments":{"op":"set-auto-upgrade","autoUpgrade":false,"panelToken":"` + token + `"}}`),
+	})
+	if setOffErr != nil {
+		t.Fatalf("authorized set-auto-upgrade(false) failed: %+v", setOffErr)
+	}
+	if dirs.localAutoUpgradeEnabled() {
+		t.Fatal("expected localAutoUpgradeEnabled=false after authorized set-auto-upgrade(false)")
+	}
+	setOffBytes, _ := json.Marshal(setOffRes)
+	if !strings.Contains(string(setOffBytes), `"autoUpgrade":false`) {
+		t.Fatalf("expected set-auto-upgrade response to reflect autoUpgrade:false, got %s", string(setOffBytes))
+	}
+	if _, err := session.handlePanelRPC(rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("220"),
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"family_panel_action","arguments":{"op":"set-auto-upgrade","autoUpgrade":true,"panelToken":"` + token + `"}}`),
+	}); err != nil {
+		t.Fatalf("authorized set-auto-upgrade(true) failed: %+v", err)
+	}
+	if !dirs.localAutoUpgradeEnabled() {
+		t.Fatal("expected localAutoUpgradeEnabled=true after re-enabling")
+	}
 	if _, err := session.handlePanelRPC(rpcRequest{
 		JSONRPC: "2.0",
 		ID:      json.RawMessage("22"),

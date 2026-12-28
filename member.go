@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	familyupdate "github.com/RprPayador/agy-family-usage/internal/update"
 )
 
 const (
@@ -21,33 +23,60 @@ const (
 )
 
 type stateData struct {
-	Next      int64          `json:"next,omitempty"`
-	Retry     int64          `json:"retry,omitempty"`
-	LastState string         `json:"last,omitempty"`
-	Sent      int64          `json:"sent,omitempty"`
-	Interval  int            `json:"interval,omitempty"`
-	Version   string         `json:"version,omitempty"`
-	Update    string         `json:"update,omitempty"`
-	Skipped   map[string]int `json:"skipped,omitempty"`
-	Audit     []string       `json:"audit,omitempty"`
-	Pending   *snapshot      `json:"pending,omitempty"`
+	Next              int64          `json:"next,omitempty"`
+	Retry             int64          `json:"retry,omitempty"`
+	LastState         string         `json:"last,omitempty"`
+	Sent              int64          `json:"sent,omitempty"`
+	Interval          int            `json:"interval,omitempty"`
+	Version           string         `json:"version,omitempty"`
+	Update            string         `json:"update,omitempty"`
+	AvailableUpdate   string         `json:"availableUpdate,omitempty"`
+	ServerAutoUpgrade *bool          `json:"serverAutoUpgrade,omitempty"`
+	Skipped           map[string]int `json:"skipped,omitempty"`
+	Audit             []string       `json:"audit,omitempty"`
+	Pending           *snapshot      `json:"pending,omitempty"`
+}
+
+func (saved stateData) serverAutoUpgradeAllowed() bool {
+	return saved.ServerAutoUpgrade == nil || *saved.ServerAutoUpgrade
+}
+
+func normalizeServerAutoUpgrade(v *bool) *bool {
+	if v != nil && !*v {
+		return boolPtr(false)
+	}
+	return nil
+}
+
+func detectAvailableUpdate(plan clientPolicy, currentVersion, pubKey string) string {
+	if plan.Update != nil && pubKey != "" && plan.Update.Trusted(clientKind, currentVersion, pubKey) {
+		return plan.Update.Version
+	}
+	if target := strings.TrimSpace(plan.TargetVersion); familyupdate.Newer(target, currentVersion) {
+		return target
+	}
+	return ""
 }
 
 type reportStatus struct {
-	State       string         `json:"state"`
-	Server      string         `json:"server,omitempty"`
-	Until       int64          `json:"until,omitempty"`
-	HistoryFrom int64          `json:"historyFrom,omitempty"`
-	Scope       scope          `json:"scope"`
-	Sent        int64          `json:"sent,omitempty"`
-	Next        int64          `json:"next,omitempty"`
-	Retry       int64          `json:"retry,omitempty"`
-	Interval    int            `json:"intervalSeconds,omitempty"`
-	Version     string         `json:"version,omitempty"`
-	Update      string         `json:"update,omitempty"`
-	Pending     bool           `json:"pending,omitempty"`
-	Skipped     map[string]int `json:"skipped,omitempty"`
-	Audit       []string       `json:"audit,omitempty"`
+	State             string         `json:"state"`
+	Server            string         `json:"server,omitempty"`
+	Until             int64          `json:"until,omitempty"`
+	HistoryFrom       int64          `json:"historyFrom,omitempty"`
+	Scope             scope          `json:"scope"`
+	Sent              int64          `json:"sent,omitempty"`
+	Next              int64          `json:"next,omitempty"`
+	Retry             int64          `json:"retry,omitempty"`
+	Interval          int            `json:"intervalSeconds,omitempty"`
+	Version           string         `json:"version,omitempty"`
+	Update            string         `json:"update,omitempty"`
+	AvailableUpdate   string         `json:"availableUpdate,omitempty"`
+	AutoUpgrade       *bool          `json:"autoUpgrade,omitempty"`
+	ServerAutoUpgrade *bool          `json:"serverAutoUpgrade,omitempty"`
+	UpgradeResult     string         `json:"upgradeResult,omitempty"`
+	Pending           bool           `json:"pending,omitempty"`
+	Skipped           map[string]int `json:"skipped,omitempty"`
+	Audit             []string       `json:"audit,omitempty"`
 }
 
 func (dirs paths) currentStatus() reportStatus {
@@ -58,15 +87,21 @@ func (dirs paths) currentStatus() reportStatus {
 func (dirs paths) slotStatus(slotKey string, slot membershipSlot) reportStatus {
 	member := slot.Member
 	st := reportStatus{
-		Server:      member.Server,
-		Until:       member.Permit.Until,
-		Scope:       member.Scope,
-		HistoryFrom: member.Permit.HistoryFrom,
-		Version:     version,
+		Server:            member.Server,
+		Until:             member.Permit.Until,
+		Scope:             member.Scope,
+		HistoryFrom:       member.Permit.HistoryFrom,
+		Version:           version,
+		AutoUpgrade:       boolPtr(dirs.localAutoUpgradeEnabled()),
+		ServerAutoUpgrade: boolPtr(true),
 	}
 	if saved, _, err := dirs.loadSlotState(slotKey, slot.Legacy); err == nil {
 		st.Sent, st.Next, st.Retry, st.Pending = saved.Sent, saved.Next, saved.Retry, saved.Pending != nil
 		st.Interval, st.Update = saved.Interval, saved.Update
+		st.ServerAutoUpgrade = boolPtr(saved.serverAutoUpgradeAllowed())
+		if familyupdate.Newer(saved.AvailableUpdate, version) {
+			st.AvailableUpdate = saved.AvailableUpdate
+		}
 		st.State = saved.LastState
 		if saved.Skipped != nil {
 			st.Skipped = saved.Skipped
@@ -578,6 +613,11 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		saved.Interval = 300
 	}
 	st.Interval, st.Update, st.Skipped, st.Audit = saved.Interval, saved.Update, saved.Skipped, saved.Audit
+	st.AutoUpgrade = boolPtr(dirs.localAutoUpgradeEnabled())
+	st.ServerAutoUpgrade = boolPtr(saved.serverAutoUpgradeAllowed())
+	if familyupdate.Newer(saved.AvailableUpdate, version) {
+		st.AvailableUpdate = saved.AvailableUpdate
+	}
 	if now.UnixMilli() >= member.Permit.Until {
 		return dirs.stopSlot(slotKey, login, "expired")
 	}
@@ -622,6 +662,8 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		if policyErr == nil {
 			saved.Interval = plan.IntervalSeconds
 			st.Interval = plan.IntervalSeconds
+			saved.ServerAutoUpgrade = normalizeServerAutoUpgrade(plan.AutoUpgrade)
+			st.ServerAutoUpgrade = boolPtr(plan.autoUpgradeAllowed())
 		}
 		return dirs.failSlot(slotKey, login, &saved, st, proxyEnvBlocked, now)
 	}
@@ -646,14 +688,25 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	if policyErr == nil {
 		saved.Interval = plan.IntervalSeconds
 		st.Interval = plan.IntervalSeconds
+		serverAuto := plan.autoUpgradeAllowed()
+		localAuto := dirs.localAutoUpgradeEnabled()
+		saved.ServerAutoUpgrade = normalizeServerAutoUpgrade(plan.AutoUpgrade)
+		st.ServerAutoUpgrade = boolPtr(serverAuto)
+		st.AutoUpgrade = boolPtr(localAuto)
 		saved.Update = ""
-		if plan.Update != nil && releasePublicKey != "" {
-			saved.Update = "failed"
-			if member.installUpdate(ctx, dirs.engine(), *plan.Update) == nil {
-				saved.Update = plan.Update.Version
+		saved.AvailableUpdate = ""
+		if serverAuto && localAuto {
+			if plan.Update != nil && releasePublicKey != "" {
+				saved.Update = "failed"
+				if member.installUpdate(ctx, dirs.engine(), *plan.Update) == nil {
+					saved.Update = plan.Update.Version
+				}
 			}
+		} else {
+			saved.AvailableUpdate = detectAvailableUpdate(plan, version, releasePublicKey)
 		}
 		st.Update = saved.Update
+		st.AvailableUpdate = saved.AvailableUpdate
 		if !plan.UploadAllowed {
 			return dirs.failSlot(slotKey, login, &saved, st, readOnly, now)
 		}
@@ -798,9 +851,149 @@ func (dirs paths) sentSlot(slotKey string, saved *stateData, st reportStatus, no
 	saved.Retry = 0
 	saved.Pending = nil
 	st.State, st.Sent, st.Next, st.Retry, st.Pending, st.Audit = "sent", saved.Sent, saved.Next, 0, false, saved.Audit
+	st.AutoUpgrade = boolPtr(dirs.localAutoUpgradeEnabled())
+	st.ServerAutoUpgrade = boolPtr(saved.serverAutoUpgradeAllowed())
+	if familyupdate.Newer(saved.AvailableUpdate, version) {
+		st.AvailableUpdate = saved.AvailableUpdate
+	} else {
+		st.AvailableUpdate = ""
+	}
 	if dirs.saveSlotState(slotKey, *saved, false) != nil {
 		st.State = invalidStorage.Error()
 	}
+	return st
+}
+
+// manualUpgrade checks /v1/policy on explicit user action (e.g. clicking the
+// panel's "检查更新 / 立即升级" button) and installs a verified signed release
+// when one is provided, even if the local silent auto-upgrade switch is OFF.
+func (dirs paths) manualUpgrade() reportStatus {
+	st := reportStatus{State: "off", Version: version, AutoUpgrade: boolPtr(dirs.localAutoUpgradeEnabled())}
+	unlock, err := dirs.lock()
+	if err != nil {
+		st = dirs.currentStatus()
+		st.UpgradeResult = "busy"
+		return st
+	}
+	defer unlock()
+	dirs = dirs.withHeldLock(syncLockFile)
+	now := time.Now()
+	store, _, err := dirs.loadMemberships()
+	if err != nil {
+		if errors.Is(err, errLockTimeout) {
+			st.State = "busy"
+			st.UpgradeResult = "busy"
+		} else if !errors.Is(err, os.ErrNotExist) {
+			st.State = "storage"
+			st.UpgradeResult = "storage"
+		} else {
+			st.UpgradeResult = "off"
+		}
+		return st
+	}
+	if len(store.Slots) == 0 {
+		st.UpgradeResult = "off"
+		return st
+	}
+	login := dirs.login()
+	slotKey, slot, hasSlot := store.slotForLogin(login)
+	if !hasSlot {
+		st.State = identityMissing.Error()
+		st.UpgradeResult = identityMissing.Error()
+		return st
+	}
+	member := slot.Member
+	canonicalKey := loginSlotKey(login)
+	if slot.Legacy {
+		canonicalKey = slotKey
+	}
+	st = dirs.slotStatus(slotKey, slot)
+	if now.UnixMilli() >= member.Permit.Until {
+		out := dirs.stopSlot(slotKey, login, "expired")
+		out.UpgradeResult = "expired"
+		return out
+	}
+	if login == "" || !member.Permit.matches(login, now.UnixMilli()) {
+		st.State = identityMissing.Error()
+		st.UpgradeResult = identityMissing.Error()
+		return st
+	}
+	audit := runEnvAudit()
+	if audit.Blocked {
+		st.Audit = audit.diagnosticSummary()
+		st.UpgradeResult = proxyEnvBlocked.Error()
+		return st
+	}
+	allowLegacyState := slot.Legacy || len(store.Slots) == 1
+	saved, _, loadErr := dirs.loadSlotState(canonicalKey, allowLegacyState)
+	if loadErr != nil {
+		if errors.Is(loadErr, errLockTimeout) {
+			st.UpgradeResult = "busy"
+		} else {
+			st.UpgradeResult = "storage"
+		}
+		return st
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	if err := dirs.guard(member, login, now); err != nil {
+		st.State = err.Error()
+		st.UpgradeResult = err.Error()
+		return st
+	}
+	state := saved.LastState
+	if saved.Update == "failed" {
+		state = "update-failed"
+	}
+	plan, policyErr := member.policyForUpgrade(ctx, clientKind, version, state, audit.diagnosticSummary())
+	if policyErr != nil {
+		if errors.Is(policyErr, denied) {
+			out := dirs.stopSlot(slotKey, login, "denied")
+			out.UpgradeResult = "denied"
+			return out
+		}
+		st.UpgradeResult = policyErr.Error()
+		return st
+	}
+	saved.Interval = plan.IntervalSeconds
+	saved.ServerAutoUpgrade = normalizeServerAutoUpgrade(plan.AutoUpgrade)
+	st.Interval = plan.IntervalSeconds
+	st.ServerAutoUpgrade = boolPtr(plan.autoUpgradeAllowed())
+	st.AutoUpgrade = boolPtr(dirs.localAutoUpgradeEnabled())
+
+	switch {
+	case releasePublicKey == "":
+		saved.AvailableUpdate = detectAvailableUpdate(plan, version, "")
+		st.AvailableUpdate = saved.AvailableUpdate
+		st.UpgradeResult = "unsigned"
+	case plan.Update == nil:
+		saved.AvailableUpdate = detectAvailableUpdate(plan, version, releasePublicKey)
+		st.AvailableUpdate = saved.AvailableUpdate
+		if !plan.autoUpgradeAllowed() {
+			st.UpgradeResult = "server-disabled"
+		} else {
+			st.UpgradeResult = "up-to-date"
+		}
+	case !familyupdate.Newer(plan.Update.Version, version):
+		saved.AvailableUpdate = ""
+		st.AvailableUpdate = ""
+		st.UpgradeResult = "up-to-date"
+	default:
+		if err := member.installUpdate(ctx, dirs.engine(), *plan.Update); err == nil {
+			saved.Update = plan.Update.Version
+			saved.AvailableUpdate = ""
+			st.Update = saved.Update
+			st.AvailableUpdate = ""
+			st.UpgradeResult = "installed"
+		} else {
+			saved.Update = "failed"
+			saved.AvailableUpdate = detectAvailableUpdate(plan, version, releasePublicKey)
+			st.Update = "failed"
+			st.AvailableUpdate = saved.AvailableUpdate
+			st.UpgradeResult = "failed"
+		}
+	}
+	_ = dirs.saveSlotState(canonicalKey, saved, false)
 	return st
 }
 
@@ -855,6 +1048,13 @@ func (dirs paths) failSlot(slotKey, login string, saved *stateData, st reportSta
 	}
 	saved.LastState = st.State
 	st.Next, st.Retry, st.Sent, st.Interval, st.Update, st.Audit = saved.Next, saved.Retry, saved.Sent, saved.Interval, saved.Update, saved.Audit
+	st.AutoUpgrade = boolPtr(dirs.localAutoUpgradeEnabled())
+	st.ServerAutoUpgrade = boolPtr(saved.serverAutoUpgradeAllowed())
+	if familyupdate.Newer(saved.AvailableUpdate, version) {
+		st.AvailableUpdate = saved.AvailableUpdate
+	} else {
+		st.AvailableUpdate = ""
+	}
 	if dirs.saveSlotState(slotKey, *saved, false) != nil {
 		if !errors.Is(err, offline) {
 			st.State = invalidStorage.Error()

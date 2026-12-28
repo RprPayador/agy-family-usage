@@ -1061,4 +1061,94 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.match(stateText, /重新打开|刷新面板/);
     assert.ok(await find("#family").isVisible(), "existing report should remain visible on -32001");
   });
+
+  test(`${engine} displays server autoUpgrade:false notice, local opt-out toggle, and manual upgrade flow cleanly`, async context => {
+    const token = "d".repeat(64);
+    const base = sample();
+
+    // 1. Default ON: toggle checked, no disabled badge, button reads "检查更新".
+    const { page, find, next, refresh, capture } = await openPanel(context, engine, {
+      ...base,
+      local: { ...local, version: "0.4.21", autoUpgrade: true, serverAutoUpgrade: true }
+    }, { panelToken: token });
+    assert.equal(await find("#autoUpgradeToggle").isChecked(), true);
+    assert.equal(await find("#autoUpgradeBadge").isHidden(), true);
+    assert.equal(await find("#checkUpgrade").innerText(), "检查更新");
+
+    // 2. Server policy autoUpgrade:false via local.serverAutoUpgrade -> clear admin-disabled notice.
+    await refresh({
+      ...base,
+      local: { ...local, version: "0.4.21", autoUpgrade: true, serverAutoUpgrade: false }
+    });
+    assert.match(await find("#version").innerText(), /已关闭静默自动升级/);
+    assert.equal(await find("#autoUpgradeBadge").isVisible(), true);
+    assert.match(await find("#autoUpgradeBadge").innerText(), /服务端已关闭静默自动升级/);
+
+    // Manual check when server disabled & omitted update -> clear status without hiding report.
+    await next({
+      local: { ...local, version: "0.4.21", autoUpgrade: true, serverAutoUpgrade: false, upgradeResult: "server-disabled" },
+      personal: []
+    });
+    await find("#checkUpgrade").click();
+    await find("#checkUpgrade:enabled").waitFor();
+    assert.match(await find("#state").innerText(), /服务端已关闭静默自动升级/);
+    assert.ok(await find("#family").isVisible(), "manual upgrade check must keep rendered report visible");
+
+    // 3. Server policy autoUpgrade:false also honored directly from report.autoUpgrade === false.
+    await refresh({
+      ...base,
+      local: { ...local, version: "0.4.21", autoUpgrade: true },
+      report: { ...report, autoUpgrade: false }
+    });
+    assert.match(await find("#autoUpgradeBadge").innerText(), /服务端已关闭静默自动升级/);
+
+    // 4. Server defaults ON, user turns OFF local silent auto-upgrade switch.
+    await refresh({
+      ...base,
+      local: { ...local, version: "0.4.21", autoUpgrade: true, serverAutoUpgrade: true }
+    });
+    await next({
+      local: { ...local, version: "0.4.21", autoUpgrade: false, serverAutoUpgrade: true, availableUpdate: "0.4.22" },
+      personal: []
+    });
+    await find("#autoUpgradeToggle").uncheck();
+    await find("#autoUpgradeToggle:enabled").waitFor();
+    assert.equal(await find("#autoUpgradeToggle").isChecked(), false);
+    assert.match(await find("#version").innerText(), /已关闭本机静默自动更新/);
+    assert.match(await find("#version").innerText(), /发现新版本 0\.4\.22/);
+    assert.match(await find("#autoUpgradeBadge").innerText(), /待手动升级 0\.4\.22/);
+    assert.equal(await find("#checkUpgrade").innerText(), "立即升级 0.4.22");
+    assert.ok(await find("#family").isVisible(), "toggling local switch must preserve rendered report");
+    await capture("auto-upgrade-local-off-sidebar", 360, "light");
+    await capture("auto-upgrade-local-off-wide", 1080, "dark");
+
+    // 5. Explicit manual upgrade click installs signed update while keeping local switch OFF.
+    await next({
+      local: { ...local, version: "0.4.21", autoUpgrade: false, serverAutoUpgrade: true, update: "0.4.22", upgradeResult: "installed" },
+      personal: []
+    });
+    await find("#checkUpgrade").click();
+    await find("#checkUpgrade:enabled").waitFor();
+    assert.match(await find("#state").innerText(), /已下载并安装新版本 0\.4\.22/);
+    assert.match(await find("#version").innerText(), /已下载 0\.4\.22/);
+    assert.equal(await find("#autoUpgradeToggle").isChecked(), false);
+
+    // 6. Unauthorized (-32001) on toggle reverts checkbox cleanly.
+    await page.evaluate(() => {
+      window.nextError = { code: -32001, message: "Unauthorized panel action" };
+    });
+    await find("#autoUpgradeToggle").click();
+    await find("#state").filter({ hasText: /会话令牌已失效/ }).waitFor();
+    await find("#autoUpgradeToggle:enabled").waitFor();
+    assert.equal(await find("#autoUpgradeToggle").isChecked(), false, "failed toggle must revert checkbox");
+    assert.match(await find("#state").innerText(), /会话令牌已失效/);
+
+    const actions = await page.evaluate(() => window.actions.map(a => a.arguments));
+    assert.deepEqual(actions.filter(a => a.op === "set-auto-upgrade" || a.op === "upgrade"), [
+      { op: "upgrade", panelToken: token },
+      { op: "set-auto-upgrade", autoUpgrade: false, panelToken: token },
+      { op: "upgrade", panelToken: token },
+      { op: "set-auto-upgrade", autoUpgrade: true, panelToken: token }
+    ]);
+  });
 }

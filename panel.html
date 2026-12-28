@@ -768,6 +768,39 @@ footer { font-size: 11px; padding: 0 2px }
 footer > div:first-child { flex: 1 1 200px }
 footer button { border-color: transparent; color: var(--mute); background: transparent }
 #leaveYes { color: var(--danger); background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 32%, transparent) }
+.update-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 6px;
+}
+label.switch-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 0;
+  font-weight: 400;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+}
+label.switch-row input[type=checkbox] {
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.update-controls .mini-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+  border-color: var(--line);
+  color: var(--text-2);
+  background: var(--card);
+}
+.update-controls .mini-btn:hover:not(:disabled) {
+  background: var(--pill);
+  color: var(--text);
+}
 
 /* Responsive: Narrow Antigravity Sidebar (~320-420px) & Medium Layouts */
 @media (max-width: 790px) {
@@ -893,7 +926,18 @@ footer button { border-color: transparent; color: var(--mute); background: trans
     </div>
   </section>
   <footer id="membership" hidden>
-    <div><p id="coverage"></p><p id="version"></p></div>
+    <div>
+      <p id="coverage"></p>
+      <p id="version"></p>
+      <div id="updateControls" class="update-controls">
+        <label class="switch-row" for="autoUpgradeToggle" title="开启后将在后台静默自动更新插件；关闭后需手动点击检查/立即升级">
+          <input id="autoUpgradeToggle" type="checkbox" checked>
+          <span>允许静默自动更新</span>
+        </label>
+        <span id="autoUpgradeBadge" class="tag warning" hidden></span>
+        <button id="checkUpgrade" type="button" class="mini-btn">检查更新</button>
+      </div>
+    </div>
     <button id="leave" type="button">退出本机家庭</button>
     <div id="leaveConfirm" hidden><small>本机查看及上报授权将被移除。</small> <button id="leaveYes">确认退出</button> <button id="leaveNo">取消</button></div>
   </footer>
@@ -2430,6 +2474,55 @@ function drawFamilyDashboard(family, pools, now) {
 }
 
 let hasRenderedReport = false;
+let lastFamily = null;
+function renderUpdateControls(local, family) {
+  const serverDisabled = family?.autoUpgrade === false || (family?.autoUpgrade !== true && local?.serverAutoUpgrade === false);
+  const localEnabled = local?.autoUpgrade !== false;
+  const avail = typeof local?.availableUpdate === "string" && local.availableUpdate ? local.availableUpdate : "";
+  const updateText = local?.update === "failed"
+    ? (serverDisabled || !localEnabled ? "升级失败" : "升级失败，将重试")
+    : local?.update
+      ? `已下载 ${local.update}`
+      : avail
+        ? `发现新版本 ${avail}`
+        : "";
+  const policyText = serverDisabled
+    ? "已关闭静默自动升级"
+    : !localEnabled
+      ? "已关闭本机静默自动更新"
+      : "";
+  node("version").textContent = [
+    validTime(local?.sent) && `上次同步 ${showDate(local.sent)}`,
+    local?.version && `插件 ${local.version}`,
+    policyText,
+    updateText
+  ].filter(Boolean).join(" · ");
+  const toggle = node("autoUpgradeToggle");
+  toggle.checked = localEnabled;
+  const badge = node("autoUpgradeBadge");
+  if (serverDisabled && !localEnabled) {
+    badge.hidden = false;
+    badge.className = "tag warning";
+    badge.textContent = "服务端与本机均已关闭静默自动升级";
+  } else if (serverDisabled) {
+    badge.hidden = false;
+    badge.className = "tag warning";
+    badge.textContent = "服务端已关闭静默自动升级";
+  } else if (!localEnabled) {
+    badge.hidden = false;
+    badge.className = "tag";
+    badge.textContent = avail ? `待手动升级 ${avail}` : "已关闭本机静默自动更新";
+  } else {
+    badge.hidden = true;
+    badge.textContent = "";
+  }
+  const btn = node("checkUpgrade");
+  btn.textContent = avail ? `立即升级 ${avail}` : "检查更新";
+  btn.title = serverDisabled
+    ? "服务端已关闭静默自动升级，点击可手动向服务端检查是否下发更新"
+    : "手动检查并安装已签名的插件更新";
+}
+
 function draw(result) {
   const local = result.local;
   const family = result.report;
@@ -2443,13 +2536,11 @@ function draw(result) {
     node("leaveConfirm").hidden = true;
     node("state").className = "stale-warn";
     node("state").textContent = "家庭服务暂时无法连接，当前保留上次已加载的数据，可稍后点击刷新重试。";
-    node("version").textContent = [
-      validTime(local.sent) && `上次同步 ${showDate(local.sent)}`, local.version && `插件 ${local.version}`,
-      local.update === "failed" ? "升级失败，将重试" : local.update && `已下载 ${local.update}`
-    ].filter(Boolean).join(" · ");
+    renderUpdateControls(local, lastFamily);
     return;
   }
   hasRenderedReport = !!family && !canJoin;
+  lastFamily = hasRenderedReport ? family : null;
   node("setup").hidden = !canJoin;
   node("membership").hidden = !enrolled;
   node("leaveConfirm").hidden = true;
@@ -2467,10 +2558,7 @@ function draw(result) {
   node("state").textContent = messages[status] || (typeof status === "string" && status.startsWith("quota:") ? messages.quota : "");
   node("coverage").textContent = (validTime(local.historyFrom) ? `授权回填自 ${showDate(local.historyFrom)}。` : "") +
     "仅统计可核验记录，其他设备或缺失日志可能影响覆盖。金额按 API 价格折算。";
-  node("version").textContent = [
-    validTime(local.sent) && `上次同步 ${showDate(local.sent)}`, local.version && `插件 ${local.version}`,
-    local.update === "failed" ? "升级失败，将重试" : local.update && `已下载 ${local.update}`
-  ].filter(Boolean).join(" · ");
+  renderUpdateControls(local, family);
   const now = validTime(family?.now) ? family.now : Date.now();
   const effectiveLimits = result.limits || family?.limits || {};
   node("pools").replaceChildren(...pools.map(pool => drawPool(pool, now, effectiveLimits[pool.name], family, list(result.personal))));
@@ -2937,14 +3025,36 @@ bars.onkeydown = event => {
 };
 
 const expiredSessionMessage = "当前面板会话令牌已失效（插件可能已重启）。请重新打开或刷新面板以获取新的会话令牌后再重试。";
+const upgradeMessages = {
+  installed: local => `已下载并安装新版本 ${local.update || ""}，重新打开插件后生效。`.replace(/\s+/g, " "),
+  "up-to-date": () => "当前已是最新版本。",
+  "server-disabled": () => "服务端已关闭静默自动升级，当前未下发可用更新。",
+  unsigned: () => "当前为未签名本地构建，已跳过自动/手动更新安装。",
+  failed: () => "手动升级失败（下载或签名校验未通过），请稍后重试。",
+  busy: () => "插件正在同步，请稍后再试。",
+  offline: () => "家庭服务暂时无法连接，无法检查更新。",
+  "proxy-env-blocked": () => messages["proxy-env-blocked"]
+};
+const actionControls = ["refresh", "syncNow", "join", "leaveYes", "autoUpgradeToggle", "checkUpgrade"];
 
 async function act(op, extra = {}) {
   if (busy) return;
-  const isWrite = op === "join" || op === "leave" || op === "sync";
+  const isWrite = op === "join" || op === "leave" || op === "sync" || op === "set-auto-upgrade" || op === "upgrade";
+  const isLocalOnly = op === "set-auto-upgrade" || op === "upgrade";
   busy = true;
-  for (const id of ["refresh", "syncNow", "join", "leaveYes"]) node(id).disabled = true;
+  for (const id of actionControls) node(id).disabled = true;
   node("state").className = "busy";
-  node("state").textContent = op === "join" ? "正在加入家庭…" : op === "leave" ? "正在退出家庭…" : op === "sync" ? "正在同步本机用量…" : "正在读取家庭报表…";
+  node("state").textContent = op === "join"
+    ? "正在加入家庭…"
+    : op === "leave"
+      ? "正在退出家庭…"
+      : op === "sync"
+        ? "正在同步本机用量…"
+        : op === "set-auto-upgrade"
+          ? "正在保存更新设置…"
+          : op === "upgrade"
+            ? "正在检查并安装更新…"
+            : "正在读取家庭报表…";
   try {
     const args = { op, ...extra };
     if (isWrite && panelToken) args.panelToken = panelToken;
@@ -2956,20 +3066,44 @@ async function act(op, extra = {}) {
     }
     const data = result?.structuredContent;
     if (!data?.local) throw Error("没有收到报表");
+    if (isLocalOnly && !["denied", "expired", "identity", "off"].includes(data.local.state)) {
+      renderUpdateControls(data.local, lastFamily);
+      node("state").className = "";
+      if (op === "set-auto-upgrade") {
+        node("state").textContent = data.local.state === "storage"
+          ? "无法保存本机更新设置。"
+          : data.local.autoUpgrade === false
+            ? "已关闭本机静默自动更新，后续可点击“检查更新”手动升级。"
+            : "已开启本机静默自动更新。";
+      } else {
+        const fmt = upgradeMessages[data.local.upgradeResult];
+        node("state").textContent = fmt ? fmt(data.local) : (messages[data.local.upgradeResult] || "已完成更新检查。");
+      }
+      return;
+    }
     draw(data);
   } catch (error) {
+    if (op === "set-auto-upgrade" && typeof extra.autoUpgrade === "boolean") {
+      node("autoUpgradeToggle").checked = !extra.autoUpgrade;
+    }
     if (isUnauthorizedPanelError(error)) {
       node("state").className = "";
       node("state").textContent = expiredSessionMessage;
       return;
     }
+    if (isLocalOnly && hasRenderedReport) {
+      node("state").className = "";
+      node("state").textContent = op === "set-auto-upgrade" ? "保存更新设置失败，请稍后重试。" : "检查更新失败，请稍后重试。";
+      return;
+    }
     hasRenderedReport = false;
+    lastFamily = null;
     node("family").hidden = node("personal").hidden = true;
     node("state").className = "";
     node("state").textContent = "无法读取插件。请确认 AGY Family Usage 已启用，再刷新。";
   } finally {
     busy = false;
-    for (const id of ["refresh", "syncNow", "join", "leaveYes"]) node(id).disabled = false;
+    for (const id of actionControls) node(id).disabled = false;
   }
 }
 node("invite").addEventListener("input", () => {
@@ -2994,6 +3128,10 @@ node("invite").addEventListener("keydown", event => {
 });
 node("refresh").onclick = () => act("status");
 node("syncNow").onclick = () => act("sync");
+node("autoUpgradeToggle").addEventListener("change", event => {
+  act("set-auto-upgrade", { autoUpgrade: !!event.target.checked });
+});
+node("checkUpgrade").onclick = () => act("upgrade");
 node("leave").onclick = () => { node("leaveConfirm").hidden = false; };
 node("leaveNo").onclick = () => { node("leaveConfirm").hidden = true; };
 node("leaveYes").onclick = () => { node("leaveConfirm").hidden = true; act("leave", { consent: true }); };
