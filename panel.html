@@ -1139,7 +1139,14 @@ const sourceLabels = {
 const rawPanelToken = "__AGY_PANEL_TOKEN__";
 const panelToken = /^[0-9a-f]{64}$/i.test(rawPanelToken) ? rawPanelToken : "";
 
+const AUTO_REFRESH_INTERVAL_MS = 60_000;
+const AUTO_REFRESH_MIN_GAP_MS = 15_000;
+
 let busy = false;
+let autoRefreshing = false;
+let requestGen = 0;
+let lastRefreshAt = 0;
+let autoRefreshTimer = null;
 let sequence = 0;
 let parentOrigin = "*";
 let originLocked = false;
@@ -1192,7 +1199,10 @@ function isUnauthorizedPanelError(error, result) {
 function handleHostMessage(message) {
   if (message?.jsonrpc !== "2.0") return;
   if (message.method === "ui/notifications/host-context-changed") theme(message.params?.theme);
-  if (message.method === "ui/resource-teardown" && Object.hasOwn(message, "id")) send({ id: message.id, result: {} });
+  if (message.method === "ui/resource-teardown" && Object.hasOwn(message, "id")) {
+    stopAutoRefresh();
+    send({ id: message.id, result: {} });
+  }
   const pending = requests.get(message.id);
   if (!pending || !Object.hasOwn(message, "result") && !Object.hasOwn(message, "error")) return;
   clearTimeout(pending.timer);
@@ -3046,6 +3056,7 @@ async function act(op, extra = {}) {
   const isWrite = op === "join" || op === "leave" || op === "sync" || op === "set-auto-upgrade" || op === "upgrade";
   const isLocalOnly = op === "set-auto-upgrade" || op === "upgrade";
   busy = true;
+  const gen = ++requestGen;
   for (const id of actionControls) node(id).disabled = true;
   node("state").className = "busy";
   node("state").textContent = op === "join"
@@ -3063,6 +3074,7 @@ async function act(op, extra = {}) {
     const args = { op, ...extra };
     if (isWrite && panelToken) args.panelToken = panelToken;
     const result = await request("tools/call", { name: "family_panel_action", arguments: args });
+    if (gen !== requestGen) return;
     if (isUnauthorizedPanelError(null, result)) {
       const authError = Error("Unauthorized panel action");
       authError.code = -32001;
@@ -3086,7 +3098,9 @@ async function act(op, extra = {}) {
       return;
     }
     draw(data);
+    lastRefreshAt = Date.now();
   } catch (error) {
+    if (gen !== requestGen) return;
     if (op === "set-auto-upgrade" && typeof extra.autoUpgrade === "boolean") {
       node("autoUpgradeToggle").checked = !extra.autoUpgrade;
     }
@@ -3109,6 +3123,55 @@ async function act(op, extra = {}) {
     busy = false;
     for (const id of actionControls) node(id).disabled = false;
   }
+}
+async function silentRefresh() {
+  if (busy || autoRefreshing) return;
+  if (document.visibilityState !== "visible") return;
+  autoRefreshing = true;
+  const gen = ++requestGen;
+  try {
+    const result = await request("tools/call", {
+      name: "family_panel_action",
+      arguments: { op: "status" }
+    });
+    if (gen !== requestGen || busy) return;
+    if (isUnauthorizedPanelError(null, result)) return;
+    const data = result?.structuredContent;
+    if (!data?.local) return;
+    draw(data);
+    lastRefreshAt = Date.now();
+  } catch {
+    if (gen !== requestGen || busy) return;
+    if (hasRenderedReport) return;
+  } finally {
+    autoRefreshing = false;
+  }
+}
+function maybeRefreshOnVisible() {
+  if (document.visibilityState !== "visible") return;
+  if (busy || autoRefreshing) return;
+  if (Date.now() - lastRefreshAt < AUTO_REFRESH_MIN_GAP_MS) return;
+  silentRefresh();
+}
+function startAutoRefresh() {
+  if (autoRefreshTimer !== null) return;
+  autoRefreshTimer = setInterval(() => {
+    if (document.visibilityState !== "visible" || busy || autoRefreshing) return;
+    if (Date.now() - lastRefreshAt < AUTO_REFRESH_MIN_GAP_MS) return;
+    silentRefresh();
+  }, AUTO_REFRESH_INTERVAL_MS);
+  document.addEventListener("visibilitychange", maybeRefreshOnVisible);
+  addEventListener("focus", maybeRefreshOnVisible);
+  addEventListener("pageshow", maybeRefreshOnVisible);
+}
+function stopAutoRefresh() {
+  if (autoRefreshTimer !== null) {
+    clearInterval(autoRefreshTimer);
+    autoRefreshTimer = null;
+  }
+  document.removeEventListener("visibilitychange", maybeRefreshOnVisible);
+  removeEventListener("focus", maybeRefreshOnVisible);
+  removeEventListener("pageshow", maybeRefreshOnVisible);
 }
 node("invite").addEventListener("input", () => {
   const address = node("invite").value.trim().split("#")[0];
@@ -3146,6 +3209,7 @@ node("leaveYes").onclick = () => { node("leaveConfirm").hidden = true; act("leav
     send({ method: "ui/notifications/initialized" });
     new ResizeObserver(() => send({ method: "ui/notifications/size-changed", params: { height: document.body.offsetHeight, width: document.documentElement.clientWidth } })).observe(document.body);
     await act("status");
+    startAutoRefresh();
   } catch {
     node("state").textContent = "家庭面板无法连接到 Antigravity。";
   }
