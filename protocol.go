@@ -457,6 +457,7 @@ type clientPolicy struct {
 	IntervalSeconds    int                   `json:"intervalSeconds"`
 	UploadAllowed      bool                  `json:"uploadAllowed"`
 	AutoUpgrade        *bool                 `json:"autoUpgrade,omitempty"`
+	ManualTarget       bool                  `json:"manualTarget,omitempty"`
 	TargetVersion      string                `json:"targetVersion,omitempty"`
 	Update             *familyupdate.Release `json:"update,omitempty"`
 	Challenge          string                `json:"challenge,omitempty"`
@@ -931,6 +932,11 @@ func (member membership) rawWithIntegrity(ctx context.Context, method, path, tok
 				req.Header.Set(hdrEstimateMeta, "1")
 			}
 		}
+		if path == "/v1/policy" {
+			if req.Header.Get(hdrManualTarget) == "" {
+				req.Header.Set(hdrManualTarget, "1")
+			}
+		}
 		for name, value := range integrityHdrs {
 			if req.Header.Get(name) == "" {
 				req.Header.Set(name, value)
@@ -994,7 +1000,10 @@ func (member membership) rawWithIntegrity(ctx context.Context, method, path, tok
 	return response, nil
 }
 
-const hdrManualUpgrade = "X-Magpie-Manual-Upgrade"
+const (
+	hdrManualUpgrade = "X-Magpie-Manual-Upgrade"
+	hdrManualTarget  = "X-Magpie-Manual-Target"
+)
 
 func (member membership) policy(ctx context.Context, client, version, state string) (clientPolicy, error) {
 	return member.policyOnce(ctx, client, version, state, nil, true)
