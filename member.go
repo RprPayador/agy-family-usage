@@ -662,8 +662,10 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		if policyErr == nil {
 			saved.Interval = plan.IntervalSeconds
 			st.Interval = plan.IntervalSeconds
-			saved.ServerAutoUpgrade = normalizeServerAutoUpgrade(plan.AutoUpgrade)
-			st.ServerAutoUpgrade = boolPtr(plan.autoUpgradeAllowed())
+			if !plan.ManualUpgrade || plan.AutoUpgrade != nil {
+				saved.ServerAutoUpgrade = normalizeServerAutoUpgrade(plan.AutoUpgrade)
+			}
+			st.ServerAutoUpgrade = boolPtr(saved.serverAutoUpgradeAllowed())
 		}
 		return dirs.failSlot(slotKey, login, &saved, st, proxyEnvBlocked, now)
 	}
@@ -690,12 +692,14 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		st.Interval = plan.IntervalSeconds
 		serverAuto := plan.autoUpgradeAllowed()
 		localAuto := dirs.localAutoUpgradeEnabled()
-		saved.ServerAutoUpgrade = normalizeServerAutoUpgrade(plan.AutoUpgrade)
-		st.ServerAutoUpgrade = boolPtr(serverAuto)
+		if !plan.ManualUpgrade || plan.AutoUpgrade != nil {
+			saved.ServerAutoUpgrade = normalizeServerAutoUpgrade(plan.AutoUpgrade)
+		}
+		st.ServerAutoUpgrade = boolPtr(saved.serverAutoUpgradeAllowed())
 		st.AutoUpgrade = boolPtr(localAuto)
 		saved.Update = ""
 		saved.AvailableUpdate = ""
-		if serverAuto && localAuto {
+		if (serverAuto && localAuto) || plan.ManualUpgrade {
 			if plan.Update != nil && releasePublicKey != "" {
 				saved.Update = "failed"
 				if member.installUpdate(ctx, dirs.engine(), *plan.Update) == nil {
@@ -956,9 +960,11 @@ func (dirs paths) manualUpgrade() reportStatus {
 		return st
 	}
 	saved.Interval = plan.IntervalSeconds
-	saved.ServerAutoUpgrade = normalizeServerAutoUpgrade(plan.AutoUpgrade)
+	if !plan.ManualUpgrade || plan.AutoUpgrade != nil {
+		saved.ServerAutoUpgrade = normalizeServerAutoUpgrade(plan.AutoUpgrade)
+	}
 	st.Interval = plan.IntervalSeconds
-	st.ServerAutoUpgrade = boolPtr(plan.autoUpgradeAllowed())
+	st.ServerAutoUpgrade = boolPtr(saved.serverAutoUpgradeAllowed())
 	st.AutoUpgrade = boolPtr(dirs.localAutoUpgradeEnabled())
 
 	switch {

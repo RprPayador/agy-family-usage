@@ -213,6 +213,82 @@ func TestAutoUpgradeServerAndLocalSwitch(t *testing.T) {
 		}
 	})
 
+	t.Run("admin_manualUpgrade_true_installs_signed_release_and_preserves_server_autoUpgrade_false", func(t *testing.T) {
+		var phase atomic.Int32
+		dirs, updateHits, _ := setupHarness(t, func(*http.Request) clientPolicy {
+			if phase.Load() == 0 {
+				return clientPolicy{
+					IntervalSeconds: 300,
+					UploadAllowed:   false,
+					AutoUpgrade:     boolPtr(false),
+				}
+			}
+			// Phase 1 server response on admin push: omits AutoUpgrade, sets ManualUpgrade=true.
+			return clientPolicy{
+				IntervalSeconds: 300,
+				UploadAllowed:   false,
+				ManualUpgrade:   true,
+				TargetVersion:   nextVer,
+				Update:          &rel,
+			}
+		})
+
+		// First sync establishes persisted ServerAutoUpgrade=false and AvailableUpdate="".
+		st0 := dirs.syncRun(true)
+		if st0.ServerAutoUpgrade == nil || *st0.ServerAutoUpgrade {
+			t.Fatalf("initial sync expected ServerAutoUpgrade=false, got %v", st0.ServerAutoUpgrade)
+		}
+		if st0.AvailableUpdate != "" || updateHits.Load() != 0 {
+			t.Fatalf("initial sync expected no update or availableUpdate, got %+v hits=%d", st0, updateHits.Load())
+		}
+
+		// Even with local silent auto-upgrade OFF, an explicit admin manualUpgrade push must install.
+		if err := dirs.setLocalAutoUpgrade(false); err != nil {
+			t.Fatalf("setLocalAutoUpgrade(false) failed: %v", err)
+		}
+
+		phase.Store(1)
+		st1 := dirs.syncRun(true)
+		if updateHits.Load() != 1 {
+			t.Fatalf("expected 1 /v1/update request on manualUpgrade=true, got %d", updateHits.Load())
+		}
+		if st1.Update != nextVer {
+			t.Fatalf("expected st.Update=%q on manualUpgrade=true, got %q", nextVer, st1.Update)
+		}
+		// Persisted ServerAutoUpgrade=false must NOT be overwritten to true when AutoUpgrade is omitted.
+		if st1.ServerAutoUpgrade == nil || *st1.ServerAutoUpgrade {
+			t.Fatalf("expected ServerAutoUpgrade to stay false during manualUpgrade push, got %v", st1.ServerAutoUpgrade)
+		}
+		cur := dirs.currentStatus()
+		if cur.ServerAutoUpgrade == nil || *cur.ServerAutoUpgrade {
+			t.Fatalf("currentStatus().ServerAutoUpgrade = %v, want false", cur.ServerAutoUpgrade)
+		}
+	})
+
+	t.Run("admin_manualUpgrade_true_with_explicit_autoUpgrade_false_still_installs_signed_release", func(t *testing.T) {
+		dirs, updateHits, _ := setupHarness(t, func(*http.Request) clientPolicy {
+			return clientPolicy{
+				IntervalSeconds: 300,
+				UploadAllowed:   false,
+				AutoUpgrade:     boolPtr(false),
+				ManualUpgrade:   true,
+				TargetVersion:   nextVer,
+				Update:          &rel,
+			}
+		})
+
+		st := dirs.syncRun(false)
+		if updateHits.Load() != 1 {
+			t.Fatalf("expected 1 /v1/update request when manualUpgrade=true + autoUpgrade=false, got %d", updateHits.Load())
+		}
+		if st.Update != nextVer {
+			t.Fatalf("expected st.Update=%q, got %q", nextVer, st.Update)
+		}
+		if st.ServerAutoUpgrade == nil || *st.ServerAutoUpgrade {
+			t.Fatalf("expected ServerAutoUpgrade=false, got %v", st.ServerAutoUpgrade)
+		}
+	})
+
 	t.Run("server_autoUpgrade_false_with_omitted_update_reports_server_disabled_on_manual_check", func(t *testing.T) {
 		dirs, updateHits, manualHdrs := setupHarness(t, func(*http.Request) clientPolicy {
 			return clientPolicy{
@@ -404,5 +480,18 @@ func TestPolicyAutoUpgradeDecodeBackwardCompat(t *testing.T) {
 	}
 	if pol.TargetVersion != "0.4.22" {
 		t.Fatalf("TargetVersion = %q, want 0.4.22", pol.TargetVersion)
+	}
+	if pol.ManualUpgrade {
+		t.Fatal("omitted manualUpgrade must decode to false")
+	}
+
+	// Admin manual push policy with manualUpgrade:true and omitted autoUpgrade.
+	payload = `{"intervalSeconds":300,"uploadAllowed":true,"manualUpgrade":true,"targetVersion":"0.4.22"}`
+	pol, err = member.policy(context.Background(), clientKind, version, "")
+	if err != nil {
+		t.Fatalf("manualUpgrade policy decode failed: %v", err)
+	}
+	if !pol.ManualUpgrade || !pol.autoUpgradeAllowed() || pol.TargetVersion != "0.4.22" {
+		t.Fatalf("unexpected manualUpgrade policy: %+v", pol)
 	}
 }
