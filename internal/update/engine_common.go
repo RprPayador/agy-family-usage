@@ -2,7 +2,9 @@ package familyupdate
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 )
 
@@ -69,4 +71,32 @@ func (engine Engine) ActiveVersion() string {
 		return ""
 	}
 	return release.Version
+}
+
+// LaunchResult describes the outcome of attempting to delegate execution to a
+// locally staged release. When a verified newer release is staged but cannot
+// be started (non-ExitError, e.g. noexec mount or Defender/AppLocker block),
+// Ran is false, Version is the staged release version, and Err is non-nil.
+type LaunchResult struct {
+	Code    int
+	Ran     bool
+	Version string
+	Err     error
+}
+
+func runStagedCommand(stagedVersion string, command *exec.Cmd) LaunchResult {
+	err := command.Run()
+	if err == nil {
+		return LaunchResult{Code: 0, Ran: true, Version: stagedVersion}
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return LaunchResult{Code: exit.ExitCode(), Ran: true, Version: stagedVersion}
+	}
+	return LaunchResult{Code: 0, Ran: false, Version: stagedVersion, Err: err}
+}
+
+func (engine Engine) Run(args []string) (int, bool) {
+	res := engine.Launch(args)
+	return res.Code, res.Ran
 }

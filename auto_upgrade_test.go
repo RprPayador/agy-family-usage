@@ -603,3 +603,135 @@ func TestPolicyAutoUpgradeDecodeBackwardCompat(t *testing.T) {
 		t.Fatalf("TargetVersion = %q, want 0.4.22", pol.TargetVersion)
 	}
 }
+
+func TestWatchDoesNotRespawnLoopWhenStagedBinaryExecFails(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPub := releasePublicKey
+	releasePublicKey = hex.EncodeToString(pub)
+	t.Cleanup(func() { releasePublicKey = oldPub })
+
+	const stagedVer = "0.4.99"
+	const newerVer = "0.4.100"
+
+	// Isolate env audit so local dev proxies/hosts never block syncRun in tests.
+	prevEnv := environSource
+	prevHosts := hostsFileReader
+	prevWinINet := winINetProxyProbe
+	environSource = func() []string { return nil }
+	hostsFileReader = func() ([]byte, error) { return nil, nil }
+	winINetProxyProbe = func() (winINetProxyConfig, error) { return winINetProxyConfig{}, nil }
+	t.Cleanup(func() {
+		environSource = prevEnv
+		hostsFileReader = prevHosts
+		winINetProxyProbe = prevWinINet
+	})
+
+	// Stage a signed, SHA256-verified newer release whose payload cannot be
+	// executed by the OS (simulating noexec mount or Defender/AppLocker block).
+	badPayload := []byte("not-an-executable-binary-image")
+	rel, err := familyupdate.DescribeFor(familyupdate.PlatformID(), clientKind, stagedVer, bytes.NewReader(badPayload), priv)
+	if err != nil {
+		t.Fatalf("DescribeFor failed: %v", err)
+	}
+	descriptor, err := json.Marshal(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	family := newFakeFamily(now)
+	var policyHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/v1/policy" {
+			policyHits.Add(1)
+			rw.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(rw).Encode(clientPolicy{
+				IntervalSeconds: 300,
+				UploadAllowed:   false,
+				TargetVersion:   stagedVer,
+				Update:          &rel,
+			})
+			return
+		}
+		family.ServeHTTP(rw, req)
+	}))
+	t.Cleanup(srv.Close)
+
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	if _, err := dirs.join(srv.URL+"#"+family.secret+family.permit.Code, scope{}); err != nil {
+		t.Fatalf("join failed: %v", err)
+	}
+	// Enable plugin manifest so dirs.enabled() == true inside watchLoop.
+	pluginDir := filepath.Join(dirs.home, ".gemini", "config", "plugins", "agy-usage")
+	if err := os.MkdirAll(pluginDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"), []byte(`{"name":"agy-usage"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	updateDir := filepath.Join(dirs.data, "plugin-updates")
+	if err := os.MkdirAll(updateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	binName := rel.Client + "-" + rel.Version + "-" + rel.SHA256[:16] + familyupdate.ReleaseExtForPlatform(familyupdate.PlatformID())
+	if err := os.WriteFile(filepath.Join(updateDir, binName), badPayload, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(updateDir, clientKind+".json"), descriptor, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := dirs.engine().ActiveVersion(); got != stagedVer {
+		t.Fatalf("ActiveVersion() = %q, want %q", got, stagedVer)
+	}
+
+	var parentSpawns atomic.Int32
+	var childSpawns atomic.Int32
+	var childLaunch familyupdate.LaunchResult
+
+	parentStop := make(chan struct{})
+	defer close(parentStop)
+
+	// Parent watch detects the staged release and triggers a single respawn.
+	dirs.watchLoop("", 5*time.Millisecond, func() {
+		parentSpawns.Add(1)
+		// Simulate the respawned child process entering main() with "watch".
+		childLaunch = dirs.engine().Launch([]string{"watch"})
+		if childLaunch.Ran {
+			t.Errorf("expected child Launch.Ran=false on unexecutable binary, got %+v", childLaunch)
+			return
+		}
+		if childLaunch.Err == nil || childLaunch.Version != stagedVer {
+			t.Errorf("expected child Launch error for %s, got %+v", stagedVer, childLaunch)
+			return
+		}
+		childStop := make(chan struct{})
+		time.AfterFunc(45*time.Millisecond, func() { close(childStop) })
+		dirs.watchLoop(childLaunch.Version, 5*time.Millisecond, func() {
+			childSpawns.Add(1)
+		}, childStop)
+	}, parentStop)
+
+	if parentSpawns.Load() != 1 {
+		t.Fatalf("parentSpawns = %d, want 1", parentSpawns.Load())
+	}
+	if childSpawns.Load() != 0 {
+		t.Fatalf("childSpawns = %d, want 0 (must not enter respawn loop on exec failure)", childSpawns.Load())
+	}
+	if policyHits.Load() < 1 {
+		t.Fatalf("expected child watchLoop to execute at least one due syncRun, got %d policy hits", policyHits.Load())
+	}
+	if dirs.watchNeedsRestartBeyond("", stagedVer) {
+		t.Fatalf("watchNeedsRestartBeyond(\"\", %q) = true, want false", stagedVer)
+	}
+	if dirs.watchNeedsRestartBeyond(stagedVer, stagedVer) {
+		t.Fatalf("watchNeedsRestartBeyond(%q, %q) = true, want false", stagedVer, stagedVer)
+	}
+	if !dirs.watchNeedsRestartBeyond(newerVer, stagedVer) {
+		t.Fatalf("watchNeedsRestartBeyond(%q, %q) = false, want true for strictly newer release", newerVer, stagedVer)
+	}
+}

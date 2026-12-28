@@ -134,3 +134,70 @@ func TestEngineActiveVersion(t *testing.T) {
 		}
 	})
 }
+
+func TestEngineLaunchDistinguishesExecFailure(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("no_staged_release_returns_zero_result", func(t *testing.T) {
+		engine := Engine{
+			Data:    t.TempDir(),
+			Client:  "agy",
+			Version: "0.4.21",
+			Key:     hex.EncodeToString(pub),
+		}
+		res := engine.Launch([]string{"watch"})
+		if res.Ran || res.Err != nil || res.Version != "" || res.Code != 0 {
+			t.Fatalf("Launch() = %+v, want zero LaunchResult", res)
+		}
+	})
+
+	t.Run("verified_unexecutable_binary_returns_explicit_launch_error", func(t *testing.T) {
+		// Valid signed & SHA256-verified payload that cannot be executed by the OS
+		// (ENOEXEC on Unix, ERROR_BAD_EXE_FORMAT on Windows) simulates noexec or
+		// AV/AppLocker blocking exec after a release was staged.
+		payload := []byte("not-a-real-executable-binary-image")
+		rel, err := Describe("agy", "0.4.22", bytes.NewReader(payload), priv)
+		if err != nil {
+			t.Fatalf("Describe failed: %v", err)
+		}
+		descriptor, err := json.Marshal(rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine := Engine{
+			Data:    t.TempDir(),
+			Client:  "agy",
+			Version: "0.4.21",
+			Key:     hex.EncodeToString(pub),
+		}
+		folder := engine.folder()
+		if err := os.MkdirAll(folder, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(folder, rel.binary()), payload, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(folder, engine.startFile()), descriptor, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := engine.ActiveVersion(); got != "0.4.22" {
+			t.Fatalf("ActiveVersion() = %q, want %q", got, "0.4.22")
+		}
+		res := engine.Launch([]string{"watch"})
+		if res.Ran {
+			t.Fatalf("expected Ran=false on exec failure, got %+v", res)
+		}
+		if res.Err == nil {
+			t.Fatalf("expected non-nil Err on exec failure, got %+v", res)
+		}
+		if res.Version != "0.4.22" {
+			t.Fatalf("res.Version = %q, want %q", res.Version, "0.4.22")
+		}
+		if res.Code != 0 {
+			t.Fatalf("res.Code = %d, want 0", res.Code)
+		}
+	})
+}

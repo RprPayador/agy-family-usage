@@ -218,8 +218,9 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
-	if code, running := dirs.engine().Run(args); running {
-		os.Exit(code)
+	launch := dirs.engine().Launch(args)
+	if launch.Ran {
+		os.Exit(launch.Code)
 	}
 	switch args[0] {
 	case "hook":
@@ -236,7 +237,11 @@ func main() {
 		dirs.startWatch()
 		servePanel(dirs, os.Stdin, os.Stdout)
 	case "watch":
-		dirs.watch()
+		skipVersion := ""
+		if launch.Err != nil {
+			skipVersion = launch.Version
+		}
+		dirs.watchWithSkipVersion(skipVersion)
 	case "stop":
 		set := flag.NewFlagSet("stop", flag.ContinueOnError)
 		set.SetOutput(io.Discard)

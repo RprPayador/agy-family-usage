@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -66,10 +65,10 @@ func (engine Engine) Install(ctx context.Context, release Release, data []byte) 
 	return writeBeside(folder, engine.startFile(), descriptor)
 }
 
-func (engine Engine) Run(args []string) (int, bool) {
-	_, binary, ok := engine.activeRelease()
+func (engine Engine) Launch(args []string) LaunchResult {
+	release, binary, ok := engine.activeRelease()
 	if !ok {
-		return 0, false
+		return LaunchResult{}
 	}
 	folder := engine.folder()
 	_ = os.Chmod(binary, 0755)
@@ -77,10 +76,5 @@ func (engine Engine) Run(args []string) (int, bool) {
 	command.Dir = folder
 	command.Env = sanitizedChildEnv(os.Environ(), pluginRootFromExe(), false)
 	command.Stdin, command.Stdout, command.Stderr = os.Stdin, os.Stdout, os.Stderr
-	err := command.Run()
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		return exit.ExitCode(), true
-	}
-	return 0, err == nil
+	return runStagedCommand(release.Version, command)
 }
