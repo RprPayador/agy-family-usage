@@ -272,7 +272,7 @@ func TestStopWithConsentPreventsPostStopWriteBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := filepath.Join(dirs.roaming, "Antigravity")
-	guard := func() error { return dirs.guard(member, account, time.Now()) }
+	guard := func(d paths) error { return d.guard(member, account, time.Now()) }
 	if err := dirs.recordDesktopAtGuarded(context.Background(), root, guard, account, "conv-stop", 1, 1, "PreInvocation", now); err != nil {
 		t.Fatalf("PreInvocation failed: %v", err)
 	}

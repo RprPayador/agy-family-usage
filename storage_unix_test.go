@@ -741,7 +741,7 @@ func TestPersistDesktopLogEntriesGuardDoesNotRecreateMasterKeyAfterStop(t *testi
 	if !ok {
 		t.Fatal("expected membership slot before stop")
 	}
-	guard := func() error { return dirs.guard(slot.Member, account, now) }
+	guard := func(d paths) error { return d.guard(slot.Member, account, now) }
 
 	if st := dirs.stopWithConsent(true); st.State != "off" {
 		t.Fatalf("stopWithConsent failed: %+v", st)

@@ -186,7 +186,7 @@ func (dirs paths) handleHookPayload(raw []byte, now time.Time) {
 						// anchors so personal breakdown covers Antigravity Desktop calls;
 						// view-only mode never uploads to /v1/usage.
 						if member.Scope == (scope{}) || dirs.slotStatus(slotKey, slot).State != readOnly.Error() {
-							guard := func() error { return dirs.withHeldLock(desktopEvidenceLockFile).guard(member, login, now) }
+							guard := func(d paths) error { return d.guard(member, login, now) }
 							_ = dirs.recordDesktopAtGuarded(context.Background(), desktopRoot, guard, login, payload.ConversationID, *payload.Invocation, *payload.Steps, payload.Event, now)
 						}
 					}

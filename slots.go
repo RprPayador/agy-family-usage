@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -460,11 +461,31 @@ func (dirs paths) loadPersonalStore(file string) (personalStore, *personalCache,
 	return personalStore{Schema: multiSlotVersion, Slots: map[string]personalCache{}}, &legacy, nil
 }
 
-func (dirs paths) loadPersonalSlot(file, slotKey, expectedBinding string) (personalCache, bool, error) {
-	store, legacy, err := dirs.loadPersonalStore(file)
-	if err != nil {
-		return personalCache{}, false, err
+func (dirs paths) loadPersonalStoreMigrating(file string) (personalStore, *personalCache, bool, error) {
+	var v2 personalStore
+	migrated, err := dirs.loadMigrating(file, &v2)
+	// When migrated is true (legacy plaintext decoded via decodeLegacyJSON), a
+	// legacy single-slot personal-view.dat also carries schema == 2 (personalViewSchema)
+	// without a "slots" field; require v2.Slots != nil for plaintext v2 stores so
+	// legacy single-slot caches fall through to personalCache decoding.
+	if err == nil && v2.Schema == multiSlotVersion && (!migrated || v2.Slots != nil) {
+		if v2.Slots == nil {
+			v2.Slots = map[string]personalCache{}
+		}
+		return v2, nil, migrated, nil
 	}
+	if errors.Is(err, os.ErrNotExist) {
+		return personalStore{Schema: multiSlotVersion, Slots: map[string]personalCache{}}, nil, false, os.ErrNotExist
+	}
+	var legacy personalCache
+	migrated, err = dirs.loadMigrating(file, &legacy)
+	if err != nil {
+		return personalStore{}, nil, false, err
+	}
+	return personalStore{Schema: multiSlotVersion, Slots: map[string]personalCache{}}, &legacy, migrated, nil
+}
+
+func selectPersonalSlot(store personalStore, legacy *personalCache, slotKey, expectedBinding string) (personalCache, bool, error) {
 	if cached, ok := store.Slots[slotKey]; ok {
 		return cached, false, nil
 	}
@@ -472,6 +493,71 @@ func (dirs paths) loadPersonalSlot(file, slotKey, expectedBinding string) (perso
 		return *legacy, true, nil
 	}
 	return personalCache{}, false, os.ErrNotExist
+}
+
+// loadPersonalSlotSafe reads a personal cache slot under a shared personal-view.lock
+// without performing any disk writes. Only when a legacy plaintext file is detected
+// does it release the shared lock, upgrade to an exclusive personal-view.lock,
+// re-verify under the exclusive lock, and run one-shot legacy storage migration.
+func (dirs paths) loadPersonalSlotSafe(ctx context.Context, file, slotKey, expectedBinding string) (personalCache, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	unlock, err := dirs.lockShared(ctx, personalViewLockFile, stateLockTimeout)
+	if err != nil {
+		return personalCache{}, false, err
+	}
+	store, legacy, plaintextMigrated, loadErr := dirs.loadPersonalStoreMigrating(file)
+	unlock()
+	if loadErr != nil {
+		return personalCache{}, false, loadErr
+	}
+	cached, fromLegacy, slotErr := selectPersonalSlot(store, legacy, slotKey, expectedBinding)
+	if plaintextMigrated {
+		if exUnlock, exErr := dirs.lockExclusive(ctx, personalViewLockFile, stateLockTimeout); exErr == nil {
+			pDirs := dirs.withHeldLock(personalViewLockFile)
+			freshStore, freshLegacy, stillPlaintext, freshErr := pDirs.loadPersonalStoreMigrating(file)
+			if freshErr == nil {
+				if stillPlaintext {
+					var primaryValue any
+					if freshLegacy != nil {
+						primaryValue = *freshLegacy
+					} else {
+						primaryValue = freshStore
+					}
+					_ = pDirs.migrateLegacyStorage(file, primaryValue)
+				}
+				cached, fromLegacy, slotErr = selectPersonalSlot(freshStore, freshLegacy, slotKey, expectedBinding)
+			} else if errors.Is(freshErr, os.ErrNotExist) {
+				cached, fromLegacy, slotErr = personalCache{}, false, os.ErrNotExist
+			}
+			exUnlock()
+		}
+	}
+	return cached, fromLegacy, slotErr
+}
+
+func (dirs paths) loadPersonalSlot(file, slotKey, expectedBinding string) (personalCache, bool, error) {
+	store, legacy, err := dirs.loadPersonalStore(file)
+	if err != nil {
+		return personalCache{}, false, err
+	}
+	return selectPersonalSlot(store, legacy, slotKey, expectedBinding)
+}
+
+func (dirs paths) savePersonalSlotLocked(ctx context.Context, file, slotKey string, cache personalCache) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	unlock, err := dirs.lockExclusive(ctx, personalViewLockFile, stateLockTimeout)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return dirs.withHeldLock(personalViewLockFile).savePersonalSlot(file, slotKey, cache)
 }
 
 func (dirs paths) savePersonalSlot(file, slotKey string, cache personalCache) error {

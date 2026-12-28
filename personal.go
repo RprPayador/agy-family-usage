@@ -149,7 +149,7 @@ func (dirs paths) personal(member membership, login string, report *familyReport
 	}
 	slotKey := loginSlotKey(login)
 	expectedBinding := member.localBinding(login)
-	saved, _, err := dirs.loadPersonalSlot(personalFile, slotKey, expectedBinding)
+	saved, _, err := dirs.loadPersonalSlotSafe(context.Background(), personalFile, slotKey, expectedBinding)
 	if err != nil || saved.Binding != expectedBinding ||
 		saved.At < member.Permit.From || saved.At > now {
 		return visible
@@ -254,7 +254,7 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	slotKey := loginSlotKey(login)
 	binding := member.localBinding(login)
 	if member.Scope != (scope{}) {
-		if _, _, err := dirs.loadPersonalSlot(personalFile, slotKey, binding); !errors.Is(err, os.ErrNotExist) {
+		if _, _, err := dirs.loadPersonalSlotSafe(ctx, personalFile, slotKey, binding); !errors.Is(err, os.ErrNotExist) {
 			return visible
 		}
 	}
@@ -290,35 +290,29 @@ func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, l
 	if len(active) == 0 {
 		return visible
 	}
-	var cached personalCache
-	if unlock, lockErr := dirs.lockShared(ctx, personalViewLockFile, stateLockTimeout); lockErr == nil {
-		var loadErr error
-		cached, _, loadErr = dirs.withHeldLock(personalViewLockFile).loadPersonalSlot(personalViewFile, slotKey, binding)
-		unlock()
-		if loadErr == nil && cached.Binding == binding && cached.Schema == personalViewSchema &&
-			cached.At >= member.Permit.From && now-cached.At >= 0 && now-cached.At <= personalViewTTL {
-			matched := []personalWindow{}
-			covered := true
-			for _, ap := range active {
-				found := false
-				for _, sample := range cached.Samples {
-					w := sample.personalWindow
-					if w.Pool == ap.name && w.Reset == ap.reset && w.Start == ap.start {
-						found = true
-						if len(w.Buckets) > 0 {
-							matched = append(matched, w)
-						}
-						break
+	if cached, _, loadErr := dirs.loadPersonalSlotSafe(ctx, personalViewFile, slotKey, binding); loadErr == nil && cached.Binding == binding && cached.Schema == personalViewSchema &&
+		cached.At >= member.Permit.From && now-cached.At >= 0 && now-cached.At <= personalViewTTL {
+		matched := []personalWindow{}
+		covered := true
+		for _, ap := range active {
+			found := false
+			for _, sample := range cached.Samples {
+				w := sample.personalWindow
+				if w.Pool == ap.name && w.Reset == ap.reset && w.Start == ap.start {
+					found = true
+					if len(w.Buckets) > 0 {
+						matched = append(matched, w)
 					}
-				}
-				if !found {
-					covered = false
 					break
 				}
 			}
-			if covered && len(matched) > 0 {
-				return matched
+			if !found {
+				covered = false
+				break
 			}
+		}
+		if covered && len(matched) > 0 {
+			return matched
 		}
 	}
 	since := earliest

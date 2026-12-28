@@ -1444,7 +1444,7 @@ func (dirs paths) recordDesktopAt(root, login, conversation string, invocation, 
 	return dirs.recordDesktopAtGuarded(context.Background(), root, nil, login, conversation, invocation, steps, event, at)
 }
 
-func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard func() error, login, conversation string, invocation, steps int, event string, at time.Time) error {
+func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard func(paths) error, login, conversation string, invocation, steps int, event string, at time.Time) error {
 	if runEnvAudit().Blocked {
 		return proxyEnvBlocked
 	}
@@ -1453,7 +1453,7 @@ func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard
 		return noEvidence
 	}
 	if guard != nil && !dirs.hasHeldLock(desktopEvidenceLockFile) && !dirs.isStorageEncrypted() {
-		if err := guard(); err != nil {
+		if err := guard(dirs); err != nil {
 			return err
 		}
 	}
@@ -1513,7 +1513,7 @@ func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard
 	}
 	book.Accounts[binding] = acct
 	if guard != nil {
-		if err := guard(); err != nil {
+		if err := guard(dirs); err != nil {
 			return err
 		}
 	}
@@ -1684,7 +1684,7 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 		}
 	}
 	binding := anchorBinding(login)
-	guard := func() error { return dirs.withHeldLock(desktopEvidenceLockFile).guard(member, login, now) }
+	guard := func(d paths) error { return d.guard(member, login, now) }
 	for _, src := range dirs.desktopSources() {
 		logPath := filepath.Join(src.root, "logs", "language_server.log")
 		info, err := os.Lstat(logPath)
@@ -1716,9 +1716,9 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 	return nil
 }
 
-func (dirs paths) persistDesktopLogEntries(ctx context.Context, root string, guard func() error, login, binding string, verified map[string]time.Time, now time.Time) error {
+func (dirs paths) persistDesktopLogEntries(ctx context.Context, root string, guard func(paths) error, login, binding string, verified map[string]time.Time, now time.Time) error {
 	if guard != nil && !dirs.hasHeldLock(desktopEvidenceLockFile) && !dirs.isStorageEncrypted() {
-		if err := guard(); err != nil {
+		if err := guard(dirs); err != nil {
 			return err
 		}
 	}
@@ -1732,7 +1732,7 @@ func (dirs paths) persistDesktopLogEntries(ctx context.Context, root string, gua
 		return identityMissing
 	}
 	if guard != nil {
-		if err := guard(); err != nil {
+		if err := guard(dirs); err != nil {
 			return err
 		}
 	}
@@ -1794,7 +1794,7 @@ func (dirs paths) persistDesktopLogEntries(ctx context.Context, root string, gua
 		return identityMissing
 	}
 	if guard != nil {
-		if err := guard(); err != nil {
+		if err := guard(dirs); err != nil {
 			return err
 		}
 	}

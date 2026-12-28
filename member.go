@@ -752,7 +752,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	}
 	if err != nil {
 		if errors.Is(err, noEvidence) && ctx.Err() == nil && dirs.guard(member, login, time.Now()) == nil {
-			_ = dirs.savePersonalSlot(personalFile, slotKey, personal)
+			_ = dirs.savePersonalSlotLocked(ctx, personalFile, slotKey, personal)
 		}
 		return dirs.failSlot(slotKey, login, &saved, st, err, now)
 	}
@@ -771,7 +771,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	}
 	err = member.post(ctx, "/v1/usage", member.Upload, &report, nil)
 	if err == nil || errors.Is(err, offline) {
-		_ = dirs.savePersonalSlot(personalFile, slotKey, personal)
+		_ = dirs.savePersonalSlotLocked(ctx, personalFile, slotKey, personal)
 	}
 	if err != nil {
 		if errors.Is(err, offline) {
