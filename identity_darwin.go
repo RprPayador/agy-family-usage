@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"time"
 )
 
@@ -25,33 +24,27 @@ const (
 // CLI-only environment overrides (agyEnvSignIns) are enforced on CLI paths via
 // cliLogin() so Antigravity Desktop keyring attribution is not cleared.
 func readIdentity() string {
-	targets := []string{agyKeychainUnified, agyKeychainLegacy}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		flag := filepath.Join(home, ".gemini", agyKeychainUnified+"-session")
-		if _, statErr := os.Stat(flag); os.IsNotExist(statErr) {
-			targets = []string{agyKeychainLegacy, agyKeychainUnified}
-		}
-	}
-	for _, account := range targets {
-		if raw := readKeychainItem(agyKeychainService, account); len(raw) > 0 {
-			if login := parseLogin(raw); login != "" {
-				return login
-			}
-		}
-	}
-	return ""
+	return resolveIdentity(
+		agyKeychainUnified,
+		agyKeychainLegacy,
+		os.UserHomeDir,
+		os.Stat,
+		func(account string) ([]byte, error) {
+			return readKeychainItem(agyKeychainService, account)
+		},
+	)
 }
 
-func readKeychainItem(service, account string) []byte {
+func readKeychainItem(service, account string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/usr/bin/security", "find-generic-password", "-s", service, "-a", account, "-w")
 	var out bytes.Buffer
-	cmd.Stdout = &limitedWriter{buffer: &out, limit: 64 << 10}
+	cmd.Stdout = &limitedWriter{buffer: &out, limit: maxIdentityBytes}
 	if err := cmd.Run(); err != nil {
-		return nil
+		return nil, classifyDarwinSecurityError(ctx, err)
 	}
-	return decodeKeychainText(bytes.TrimSpace(out.Bytes()))
+	return decodeKeychainText(bytes.TrimSpace(out.Bytes())), nil
 }
 
 // decodeKeychainText reverses `security find-generic-password -w` emitting hex
