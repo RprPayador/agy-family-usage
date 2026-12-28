@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -868,4 +873,228 @@ func TestUpgrade0416RecalculatesLegacyVerifiedCallsWithNewCarbonRates(t *testing
 			}
 		})
 	}
+}
+
+func TestVerifiedCallsWriteAndPruneFailClosedOnLoadErrors(t *testing.T) {
+	const otherAccount = "other@example.com"
+
+	seedMultiAccountVerifiedCalls := func(t *testing.T, dirs paths, now time.Time) (string, []byte) {
+		t.Helper()
+		book := verifiedCallBook{
+			Accounts: map[string]map[string]call{
+				verifiedCallsBinding(account): {
+					"resp-vc-seed-a": {
+						ID:     "resp-vc-seed-a",
+						Model:  "gemini-4-carbon",
+						At:     now.Add(-10 * time.Minute).UTC(),
+						tokens: tokens{Input: 100000, Output: 20000},
+					},
+				},
+				verifiedCallsBinding(otherAccount): {
+					"resp-vc-seed-b": {
+						ID:     "resp-vc-seed-b",
+						Model:  "gemini-4-carbon",
+						At:     now.Add(-12 * time.Minute).UTC(),
+						tokens: tokens{Input: 200000, Output: 40000},
+					},
+				},
+			},
+		}
+		if err := dirs.saveVerifiedCallsUnlocked(book); err != nil {
+			t.Fatalf("seed verified-calls.json: %v", err)
+		}
+		vcPath := filepath.Join(dirs.data, verifiedCallsFile)
+		raw, err := os.ReadFile(vcPath)
+		if err != nil {
+			t.Fatalf("read seeded verified-calls.json: %v", err)
+		}
+		return vcPath, raw
+	}
+
+	makeLiveCall := func(id string, now time.Time) map[string]call {
+		return map[string]call{
+			id: {
+				ID:     id,
+				Model:  "gemini-4-carbon",
+				At:     now.Add(-time.Minute).UTC(),
+				tokens: tokens{Input: 50000, Output: 10000},
+			},
+		}
+	}
+
+	assertMergeAndPruneFailAndPreserveBytes := func(t *testing.T, dirs paths, vcPath string, wantBytes []byte, now time.Time) {
+		t.Helper()
+		if merged, err := dirs.mergeAndPersistVerifiedCallsWithErr(context.Background(), account, makeLiveCall("resp-vc-new", now), nil, now.Add(-time.Hour), now); err == nil || merged != nil {
+			t.Fatalf("mergeAndPersistVerifiedCallsWithErr succeeded despite load error: merged=%+v err=%v", merged, err)
+		}
+		if err := dirs.pruneForeignVerifiedCallsUnlocked(account); err == nil {
+			t.Fatal("pruneForeignVerifiedCallsUnlocked succeeded despite load error")
+		}
+		if wantBytes != nil {
+			gotBytes, err := os.ReadFile(vcPath)
+			if err != nil {
+				t.Fatalf("verified-calls.json disappeared or became unreadable: %v", err)
+			}
+			if !bytes.Equal(wantBytes, gotBytes) {
+				t.Fatal("verified-calls.json bytes were modified despite fail-closed load error")
+			}
+		}
+	}
+
+	t.Run("transient_keystore_outage_preserves_multi_account_history", func(t *testing.T) {
+		setOutage := stubTransientKeyStoreOutage(t)
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		vcPath, origBytes := seedMultiAccountVerifiedCalls(t, dirs, now)
+
+		setOutage(true)
+		assertMergeAndPruneFailAndPreserveBytes(t, dirs, vcPath, origBytes, now)
+		setOutage(false)
+
+		merged, err := dirs.mergeAndPersistVerifiedCallsWithErr(context.Background(), account, makeLiveCall("resp-vc-after-recovery", now), nil, now.Add(-time.Hour), now)
+		if err != nil {
+			t.Fatalf("mergeAndPersistVerifiedCallsWithErr after recovery failed: %v", err)
+		}
+		if len(merged) != 2 {
+			t.Fatalf("expected 2 merged calls for account A after recovery, got %+v", merged)
+		}
+		book, _, _, err := dirs.loadVerifiedCallsUnlocked()
+		if err != nil {
+			t.Fatalf("loadVerifiedCallsUnlocked after recovery failed: %v", err)
+		}
+		if _, ok := book.Accounts[verifiedCallsBinding(account)]["resp-vc-seed-a"]; !ok {
+			t.Fatal("account A seed call lost after transient outage")
+		}
+		if _, ok := book.Accounts[verifiedCallsBinding(account)]["resp-vc-after-recovery"]; !ok {
+			t.Fatal("account A new call missing after recovery")
+		}
+		if _, ok := book.Accounts[verifiedCallsBinding(otherAccount)]["resp-vc-seed-b"]; !ok {
+			t.Fatal("foreign account B seed call lost after transient outage")
+		}
+	})
+
+	t.Run("corrupted_ciphertext_fails_closed_without_overwrite_or_delete", func(t *testing.T) {
+		stubAuthenticatedSealer(t)
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		vcPath, _ := seedMultiAccountVerifiedCalls(t, dirs, now)
+
+		flipLastByte(t, vcPath)
+		tamperedBytes, err := os.ReadFile(vcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertMergeAndPruneFailAndPreserveBytes(t, dirs, vcPath, tamperedBytes, now)
+	})
+
+	t.Run("io_read_failure_fails_closed_without_overwrite_or_delete", func(t *testing.T) {
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			now := time.Now().Truncate(time.Second)
+			dirs := testPaths(t)
+			stubIdentity(t, account)
+			vcPath, origBytes := seedMultiAccountVerifiedCalls(t, dirs, now)
+
+			if err := os.Chmod(vcPath, 0000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(vcPath, 0600) })
+
+			assertMergeAndPruneFailAndPreserveBytes(t, dirs, vcPath, nil, now)
+
+			if err := os.Chmod(vcPath, 0600); err != nil {
+				t.Fatal(err)
+			}
+			afterBytes, err := os.ReadFile(vcPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(origBytes, afterBytes) {
+				t.Fatal("verified-calls.json bytes changed after chmod 0000 read failure")
+			}
+		}
+
+		// Cross-platform I/O read failure: file exceeding maxProtectedFileBytes.
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		vcPath := filepath.Join(dirs.data, verifiedCallsFile)
+		oversized := bytes.Repeat([]byte("x"), maxProtectedFileBytes+16)
+		if err := os.WriteFile(vcPath, oversized, 0600); err != nil {
+			t.Fatal(err)
+		}
+		assertMergeAndPruneFailAndPreserveBytes(t, dirs, vcPath, oversized, now)
+	})
+
+	t.Run("empty_legacy_plaintext_returns_invalidStorage_and_fails_closed", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		vcPath := filepath.Join(dirs.data, verifiedCallsFile)
+		emptyPlain := []byte("{}")
+		if err := os.WriteFile(vcPath, emptyPlain, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := dirs.loadVerifiedCallsUnlocked(); !errors.Is(err, invalidStorage) || errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("loadVerifiedCallsUnlocked on empty legacy plaintext = %v, want invalidStorage", err)
+		}
+		assertMergeAndPruneFailAndPreserveBytes(t, dirs, vcPath, emptyPlain, now)
+	})
+
+	t.Run("concurrent_read_write_prune_with_transient_outage", func(t *testing.T) {
+		setOutage := stubTransientKeyStoreOutage(t)
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		seedMultiAccountVerifiedCalls(t, dirs, now)
+
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 12; i++ {
+				setOutage(i%2 == 0)
+				time.Sleep(time.Millisecond)
+			}
+			setOutage(false)
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				_ = dirs.mergeVerifiedCallsReadOnlyContext(context.Background(), account, nil, nil, now.Add(-time.Hour), now)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 8; i++ {
+				_, _ = dirs.mergeAndPersistVerifiedCallsWithErr(context.Background(), account, makeLiveCall(fmt.Sprintf("resp-vc-conc-%d", i), now), nil, now.Add(-time.Hour), now)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 8; i++ {
+				_ = dirs.pruneForeignVerifiedCalls(account)
+			}
+		}()
+		wg.Wait()
+		setOutage(false)
+
+		book, _, _, err := dirs.loadVerifiedCallsUnlocked()
+		if err != nil {
+			t.Fatalf("loadVerifiedCallsUnlocked after concurrent test failed: %v", err)
+		}
+		if _, ok := book.Accounts[verifiedCallsBinding(account)]["resp-vc-seed-a"]; !ok {
+			t.Fatal("account A seed call lost during concurrent transient outages")
+		}
+		if _, ok := book.Accounts[verifiedCallsBinding(otherAccount)]["resp-vc-seed-b"]; !ok {
+			t.Fatal("account B seed call lost during concurrent transient outages")
+		}
+	})
 }

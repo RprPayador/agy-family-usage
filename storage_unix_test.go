@@ -1172,3 +1172,39 @@ func TestUnixStorageDecryptionRefreshesStaleKeyCacheAfterExternalRotation(t *tes
 		}
 	})
 }
+
+type toggleableKeyStore struct {
+	inner  storageKeyStore
+	failed atomic.Bool
+}
+
+func (s *toggleableKeyStore) loadKey(dataDir string) ([]byte, error) {
+	if s.failed.Load() {
+		return nil, errors.New("transient keystore unavailable")
+	}
+	return s.inner.loadKey(dataDir)
+}
+
+func (s *toggleableKeyStore) createKey(dataDir string) ([]byte, error) {
+	if s.failed.Load() {
+		return nil, errors.New("transient keystore unavailable")
+	}
+	return s.inner.createKey(dataDir)
+}
+
+func (s *toggleableKeyStore) deleteKey(dataDir string) error {
+	if s.failed.Load() {
+		return errors.New("transient keystore unavailable")
+	}
+	return s.inner.deleteKey(dataDir)
+}
+
+func stubTransientKeyStoreOutage(t *testing.T) func(bool) {
+	t.Helper()
+	store := &toggleableKeyStore{inner: newMemoryKeyStore()}
+	t.Cleanup(setUnixKeyStore(store))
+	return func(outage bool) {
+		store.failed.Store(outage)
+		resetMasterKeyCache()
+	}
+}

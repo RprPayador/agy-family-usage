@@ -1186,7 +1186,10 @@ func (dirs paths) deleteAnchorAccountUnlocked(binding string) {
 	if binding == "" {
 		return
 	}
-	book, _, _ := dirs.loadAnchorsUnlocked()
+	book, _, _, err := dirs.loadAnchorsUnlocked()
+	if err != nil {
+		return
+	}
 	normalizeAnchorBook(&book)
 	if _, ok := book.Accounts[binding]; !ok {
 		return
@@ -1213,14 +1216,17 @@ func (dirs paths) desktopSources() []desktopSource {
 	}
 }
 
-func (dirs paths) loadAnchorsUnlocked() (anchorBook, bool, bool) {
+func (dirs paths) loadAnchorsUnlocked() (anchorBook, bool, bool, error) {
 	var book anchorBook
 	plaintextMigrated, err := dirs.loadMigrating(anchorFile, &book)
-	if err != nil || (plaintextMigrated && book.Login == "" && len(book.Accounts) == 0) {
-		return anchorBook{}, false, false
+	if err != nil {
+		return anchorBook{}, false, false, err
+	}
+	if plaintextMigrated && book.Login == "" && len(book.Accounts) == 0 {
+		return anchorBook{}, false, false, invalidStorage
 	}
 	schemaMigrated := normalizeAnchorBook(&book)
-	return book, plaintextMigrated, schemaMigrated
+	return book, plaintextMigrated, schemaMigrated, nil
 }
 
 func (dirs paths) loadAnchorsContext(ctx context.Context) anchorBook {
@@ -1228,15 +1234,18 @@ func (dirs paths) loadAnchorsContext(ctx context.Context) anchorBook {
 	if err != nil {
 		return anchorBook{}
 	}
-	book, plaintextMigrated, schemaMigrated := dirs.loadAnchorsUnlocked()
+	book, plaintextMigrated, schemaMigrated, loadErr := dirs.loadAnchorsUnlocked()
 	unlock()
+	if loadErr != nil {
+		return anchorBook{}
+	}
 	if plaintextMigrated || schemaMigrated {
 		if exUnlock, exErr := dirs.lockExclusive(ctx, desktopEvidenceLockFile, stateLockTimeout); exErr == nil {
 			aDirs := dirs.withHeldLock(desktopEvidenceLockFile)
-			if fresh, stillPlaintext, stillSchema := aDirs.loadAnchorsUnlocked(); stillPlaintext || stillSchema {
+			if fresh, stillPlaintext, stillSchema, freshErr := aDirs.loadAnchorsUnlocked(); freshErr == nil && (stillPlaintext || stillSchema) {
 				_ = aDirs.persistAnchorsUnlocked(fresh, stillPlaintext)
 				book = fresh
-			} else if len(fresh.Accounts) > 0 || fresh.Login != "" {
+			} else if freshErr == nil && (len(fresh.Accounts) > 0 || fresh.Login != "") {
 				book = fresh
 			}
 			exUnlock()
@@ -1470,7 +1479,13 @@ func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard
 		return noEvidence
 	}
 	logPath := filepath.Join(root, "logs", "language_server.log")
-	book, plaintextMigrated, _ := dirs.loadAnchorsUnlocked()
+	book, plaintextMigrated, _, err := dirs.loadAnchorsUnlocked()
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		book = anchorBook{Accounts: map[string]anchorAccount{}}
+	}
 	normalizeAnchorBook(&book)
 	binding := anchorBinding(login)
 	acct := book.Accounts[binding]
@@ -1568,7 +1583,13 @@ func (dirs paths) persistDesktopProofsContext(ctx context.Context, login string,
 	if len(allowed) == 0 {
 		return identityMissing
 	}
-	book, plaintextMigrated, schemaMigrated := dirs.loadAnchorsUnlocked()
+	book, plaintextMigrated, schemaMigrated, err := dirs.loadAnchorsUnlocked()
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		book = anchorBook{Accounts: map[string]anchorAccount{}}
+	}
 	binding := anchorBinding(login)
 	dirty := plaintextMigrated || schemaMigrated
 	if normalizeAnchorBook(&book) {
@@ -1736,7 +1757,13 @@ func (dirs paths) persistDesktopLogEntries(ctx context.Context, root string, gua
 			return err
 		}
 	}
-	book, plaintextMigrated, schemaMigrated := dirs.loadAnchorsUnlocked()
+	book, plaintextMigrated, schemaMigrated, err := dirs.loadAnchorsUnlocked()
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		book = anchorBook{Accounts: map[string]anchorAccount{}}
+	}
 	dirty := plaintextMigrated || schemaMigrated
 	if normalizeAnchorBook(&book) {
 		dirty = true
@@ -2451,8 +2478,8 @@ func (dirs paths) deleteVerifiedCallsAccountUnlocked(binding string) {
 	if binding == "" {
 		return
 	}
-	book, loaded, _, _ := dirs.loadVerifiedCallsUnlocked()
-	if !loaded {
+	book, _, _, err := dirs.loadVerifiedCallsUnlocked()
+	if err != nil {
 		return
 	}
 	normalizeVerifiedCallBook(&book)
@@ -2470,19 +2497,22 @@ func (dirs paths) deleteVerifiedCallsAccountUnlocked(binding string) {
 // loadVerifiedCallsUnlocked reads verified-calls.json without performing any
 // disk writes. Callers holding a shared lock must release it and acquire an
 // exclusive verified-calls.lock before persisting a legacy migration.
-func (dirs paths) loadVerifiedCallsUnlocked() (verifiedCallBook, bool, bool, bool) {
+func (dirs paths) loadVerifiedCallsUnlocked() (verifiedCallBook, bool, bool, error) {
 	var book verifiedCallBook
 	plaintextMigrated, err := dirs.loadMigrating(verifiedCallsFile, &book)
-	if err != nil || (plaintextMigrated && book.Login == "" && len(book.Accounts) == 0) {
-		return verifiedCallBook{}, false, false, false
+	if err != nil {
+		return verifiedCallBook{}, false, false, err
+	}
+	if plaintextMigrated && book.Login == "" && len(book.Accounts) == 0 {
+		return verifiedCallBook{}, false, false, invalidStorage
 	}
 	schemaMigrated := normalizeVerifiedCallBook(&book)
-	return book, true, plaintextMigrated, schemaMigrated
+	return book, plaintextMigrated, schemaMigrated, nil
 }
 
 func (dirs paths) loadVerifiedCalls() (verifiedCallBook, bool) {
-	book, loaded, plaintextMigrated, schemaMigrated := dirs.loadVerifiedCallsUnlocked()
-	if !loaded {
+	book, plaintextMigrated, schemaMigrated, err := dirs.loadVerifiedCallsUnlocked()
+	if err != nil {
 		return verifiedCallBook{}, false
 	}
 	if plaintextMigrated || schemaMigrated {
@@ -2570,15 +2600,15 @@ func (dirs paths) mergeAndPersistVerifiedCallsWithErr(ctx context.Context, login
 		return filterRejectedLiveCalls(live, rejectedIDs), nil
 	}
 	binding := verifiedCallsBinding(login)
-	path := filepath.Join(dirs.data, verifiedCallsFile)
-	book, loaded, plaintextMigrated, schemaMigrated := dirs.loadVerifiedCallsUnlocked()
-	dirty := plaintextMigrated || schemaMigrated
-	if !loaded {
-		if _, statErr := os.Lstat(path); statErr == nil {
-			dirty = true
+	book, plaintextMigrated, schemaMigrated, err := dirs.loadVerifiedCallsUnlocked()
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
 		}
 		book = verifiedCallBook{Accounts: map[string]map[string]call{}}
-	} else if normalizeVerifiedCallBook(&book) {
+	}
+	dirty := plaintextMigrated || schemaMigrated
+	if normalizeVerifiedCallBook(&book) {
 		dirty = true
 	}
 	acctCalls := book.Accounts[binding]
@@ -2672,19 +2702,19 @@ func (dirs paths) mergeVerifiedCallsReadOnlyContext(ctx context.Context, login s
 	if err != nil {
 		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
-	book, loaded, plaintextMigrated, schemaMigrated := dirs.loadVerifiedCallsUnlocked()
+	book, plaintextMigrated, schemaMigrated, loadErr := dirs.loadVerifiedCallsUnlocked()
 	unlock()
-	if !loaded {
+	if loadErr != nil {
 		return filterRejectedLiveCalls(live, rejectedIDs)
 	}
 	if plaintextMigrated || schemaMigrated {
 		if exUnlock, exErr := dirs.lockExclusive(ctx, verifiedCallsLockFile, stateLockTimeout); exErr == nil {
 			vDirs := dirs.withHeldLock(verifiedCallsLockFile)
 			if vDirs.login() == login {
-				if fresh, ok, stillPlaintext, stillSchema := vDirs.loadVerifiedCallsUnlocked(); ok && (stillPlaintext || stillSchema) {
+				if fresh, stillPlaintext, stillSchema, freshErr := vDirs.loadVerifiedCallsUnlocked(); freshErr == nil && (stillPlaintext || stillSchema) {
 					_ = vDirs.persistVerifiedCallsUnlocked(fresh, stillPlaintext)
 					book = fresh
-				} else if ok {
+				} else if freshErr == nil {
 					book = fresh
 				}
 			}
@@ -2726,8 +2756,14 @@ func (dirs paths) pruneForeignVerifiedCallsUnlocked(login string) error {
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	book, loaded, plaintextMigrated, schemaMigrated := dirs.loadVerifiedCallsUnlocked()
-	if login == "" || !loaded || len(book.callsFor(login)) == 0 {
+	book, plaintextMigrated, schemaMigrated, err := dirs.loadVerifiedCallsUnlocked()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if login == "" || len(book.callsFor(login)) == 0 {
 		return removeFileWithRetry(path)
 	}
 	if plaintextMigrated || schemaMigrated {
