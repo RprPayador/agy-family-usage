@@ -15,11 +15,28 @@ const multiSlotVersion = 2
 // is next observed). No raw email addresses are ever stored in slot keys or
 // metadata fields.
 type membershipSlot struct {
-	Binding         string     `json:"binding"`
-	Legacy          bool       `json:"legacy,omitempty"`
-	AnchorBinding   string     `json:"anchorBinding,omitempty"`
-	VerifiedBinding string     `json:"verifiedBinding,omitempty"`
-	Member          membership `json:"member"`
+	Binding             string     `json:"binding"`
+	Legacy              bool       `json:"legacy,omitempty"`
+	AnchorBinding       string     `json:"anchorBinding,omitempty"`
+	VerifiedBinding     string     `json:"verifiedBinding,omitempty"`
+	LocalBinding        string     `json:"localBinding,omitempty"`
+	LegacyLocalBindings []string   `json:"legacyLocalBindings,omitempty"`
+	Member              membership `json:"member"`
+}
+
+const maxLegacyLocalBindings = 8
+
+func (slot *membershipSlot) addLegacyLocalBinding(binding string) {
+	if binding == "" || binding == slot.LocalBinding {
+		return
+	}
+	if slices.Contains(slot.LegacyLocalBindings, binding) {
+		return
+	}
+	slot.LegacyLocalBindings = append(slot.LegacyLocalBindings, binding)
+	if len(slot.LegacyLocalBindings) > maxLegacyLocalBindings {
+		slot.LegacyLocalBindings = slot.LegacyLocalBindings[len(slot.LegacyLocalBindings)-maxLegacyLocalBindings:]
+	}
 }
 
 func (slot membershipSlot) matchesLogin(login string) bool {
@@ -385,7 +402,7 @@ func (dirs paths) saveQuotaStore(store quotaStore) error {
 	return dirs.save(quotaCacheFile, store)
 }
 
-func (dirs paths) deleteSlotQuota(slotKey, localBinding string) {
+func (dirs paths) deleteSlotQuota(slotKey string, localBindings ...string) {
 	store, legacy, _, err := dirs.loadQuotaStore()
 	if err != nil {
 		return
@@ -395,9 +412,22 @@ func (dirs paths) deleteSlotQuota(slotKey, localBinding string) {
 		delete(store.Slots, slotKey)
 		changed = true
 	}
+	for _, localBinding := range localBindings {
+		if localBinding == "" {
+			continue
+		}
+		legacyKey := digest("legacy-quota\x00" + localBinding)
+		if _, ok := store.Slots[legacyKey]; ok {
+			delete(store.Slots, legacyKey)
+			changed = true
+		}
+	}
 	if legacy != nil {
-		if localBinding != "" && legacy.Binding == localBinding {
-			_ = removeFileWithRetry(filepath.Join(dirs.data, quotaCacheFile))
+		for _, localBinding := range localBindings {
+			if localBinding != "" && legacy.Binding == localBinding {
+				_ = removeFileWithRetry(filepath.Join(dirs.data, quotaCacheFile))
+				break
+			}
 		}
 		return
 	}
@@ -467,7 +497,7 @@ func (dirs paths) savePersonalSlot(file, slotKey string, cache personalCache) er
 	return dirs.save(file, store)
 }
 
-func (dirs paths) deletePersonalSlot(file, slotKey, localBinding string) error {
+func (dirs paths) deletePersonalSlot(file, slotKey string, localBindings ...string) error {
 	store, legacy, err := dirs.loadPersonalStore(file)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -480,7 +510,10 @@ func (dirs paths) deletePersonalSlot(file, slotKey, localBinding string) error {
 		delete(store.Slots, slotKey)
 		changed = true
 	}
-	if localBinding != "" {
+	for _, localBinding := range localBindings {
+		if localBinding == "" {
+			continue
+		}
 		legacyKey := digest("legacy-personal\x00" + localBinding)
 		if _, ok := store.Slots[legacyKey]; ok {
 			delete(store.Slots, legacyKey)
@@ -488,8 +521,10 @@ func (dirs paths) deletePersonalSlot(file, slotKey, localBinding string) error {
 		}
 	}
 	if legacy != nil {
-		if localBinding != "" && legacy.Binding == localBinding {
-			return removeFileWithRetry(filepath.Join(dirs.data, file))
+		for _, localBinding := range localBindings {
+			if localBinding != "" && legacy.Binding == localBinding {
+				return removeFileWithRetry(filepath.Join(dirs.data, file))
+			}
 		}
 		return nil
 	}
