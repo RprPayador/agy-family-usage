@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -991,4 +992,20 @@ func TestWindowsLegacyPlaintextUpgradeNoSelfConflict(t *testing.T) {
 		}
 		assertWindowsLegacyLedgersPreserved(t, dirs, member)
 	})
+}
+
+func stubTransientKeyStoreOutage(t *testing.T) func(bool) {
+	t.Helper()
+	var failed atomic.Bool
+	prev := storageSealer
+	storageSealer = func(data []byte, encrypt bool) ([]byte, error) {
+		if failed.Load() {
+			return nil, invalidStorage
+		}
+		return prev(data, encrypt)
+	}
+	t.Cleanup(func() { storageSealer = prev })
+	return func(outage bool) {
+		failed.Store(outage)
+	}
 }

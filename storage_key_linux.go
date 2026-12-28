@@ -212,13 +212,16 @@ func loadLinuxKey(dataDir string, locked bool) ([]byte, error) {
 			}
 			return key, nil
 		}
-		if errors.Is(mErr, errKeyNotFound) && bound == "" {
+		if errors.Is(mErr, errKeyNotFound) {
 			hasEnc, encErr := hasExistingEncryptedStateFiles(dataDir)
 			if encErr != nil {
 				return nil, encErr
 			}
 			if hasEnc {
-				return nil, keystoreBackendConflictError(linuxKeystoreSecretSvc, linuxKeystoreMachine)
+				if bound == "" {
+					return nil, keystoreBackendConflictError(linuxKeystoreSecretSvc, linuxKeystoreMachine)
+				}
+				return nil, missingMachineSaltError()
 			}
 		}
 		return nil, mErr
@@ -277,7 +280,21 @@ func loadLinuxKey(dataDir string, locked bool) ([]byte, error) {
 			return nil, boundSecretServiceUnavailableError(ssErr)
 
 		case linuxKeystoreMachine:
-			return loadMachineBoundKey(dataDir)
+			key, mErr := loadMachineBoundKey(dataDir)
+			if mErr == nil {
+				return key, nil
+			}
+			if errors.Is(mErr, errKeyNotFound) {
+				hasEnc, encErr := hasExistingEncryptedStateFiles(dataDir)
+				if encErr != nil {
+					return nil, encErr
+				}
+				if hasEnc {
+					return nil, missingMachineSaltError()
+				}
+				return nil, errKeyNotFound
+			}
+			return nil, mErr
 		}
 
 		// Unbound dataDir (fresh, legacy plaintext, or pre-upgrade encrypted):
@@ -339,19 +356,20 @@ func (linuxKeyStore) createKey(dataDir string) ([]byte, error) {
 		if bound != "" && bound != linuxKeystoreMachine {
 			return nil, keystoreBackendConflictError(bound, linuxKeystoreMachine)
 		}
-		if bound == "" {
-			hasEnc, encErr := hasExistingEncryptedStateFiles(dataDir)
-			if encErr != nil {
-				return nil, encErr
+		hasEnc, encErr := hasExistingEncryptedStateFiles(dataDir)
+		if encErr != nil {
+			return nil, encErr
+		}
+		if hasEnc {
+			hasSalt, saltErr := hasMachineSaltFile(dataDir)
+			if saltErr != nil {
+				return nil, saltErr
 			}
-			if hasEnc {
-				hasSalt, saltErr := hasMachineSaltFile(dataDir)
-				if saltErr != nil {
-					return nil, saltErr
-				}
-				if !hasSalt {
+			if !hasSalt {
+				if bound == "" {
 					return nil, keystoreBackendConflictError(linuxKeystoreSecretSvc, linuxKeystoreMachine)
 				}
+				return nil, missingMachineSaltError()
 			}
 		}
 		key, mErr := createMachineBoundKey(dataDir)
@@ -405,6 +423,19 @@ func (linuxKeyStore) createKey(dataDir string) ([]byte, error) {
 			return key, nil
 
 		case linuxKeystoreMachine:
+			hasEnc, encErr := hasExistingEncryptedStateFiles(dataDir)
+			if encErr != nil {
+				return nil, encErr
+			}
+			if hasEnc {
+				hasSalt, saltErr := hasMachineSaltFile(dataDir)
+				if saltErr != nil {
+					return nil, saltErr
+				}
+				if !hasSalt {
+					return nil, missingMachineSaltError()
+				}
+			}
 			return createMachineBoundKey(dataDir)
 		}
 
@@ -527,6 +558,16 @@ func keystoreBackendConflictError(bound, requested string) error {
 		bound,
 		linuxKeystoreEnv,
 		requested,
+	)
+}
+
+func missingMachineSaltError() error {
+	return fmt.Errorf(
+		"%w: machine keystore salt %s missing for data directory bound to %s keystore with existing encrypted files (restore %s or run `agy-usage stop --consent` and re-join)",
+		invalidStorage,
+		linuxMachineSaltFile,
+		linuxKeystoreMachine,
+		linuxMachineSaltFile,
 	)
 }
 

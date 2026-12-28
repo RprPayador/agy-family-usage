@@ -31,6 +31,7 @@ type stateData struct {
 	Version           string         `json:"version,omitempty"`
 	Update            string         `json:"update,omitempty"`
 	AvailableUpdate   string         `json:"availableUpdate,omitempty"`
+	ManualTarget      bool           `json:"manualTarget,omitempty"`
 	ServerAutoUpgrade *bool          `json:"serverAutoUpgrade,omitempty"`
 	Skipped           map[string]int `json:"skipped,omitempty"`
 	Audit             []string       `json:"audit,omitempty"`
@@ -71,6 +72,7 @@ type reportStatus struct {
 	Version           string         `json:"version,omitempty"`
 	Update            string         `json:"update,omitempty"`
 	AvailableUpdate   string         `json:"availableUpdate,omitempty"`
+	ManualTarget      bool           `json:"manualTarget,omitempty"`
 	AutoUpgrade       *bool          `json:"autoUpgrade,omitempty"`
 	ServerAutoUpgrade *bool          `json:"serverAutoUpgrade,omitempty"`
 	UpgradeResult     string         `json:"upgradeResult,omitempty"`
@@ -101,6 +103,7 @@ func (dirs paths) slotStatus(slotKey string, slot membershipSlot) reportStatus {
 		st.ServerAutoUpgrade = boolPtr(saved.serverAutoUpgradeAllowed())
 		if familyupdate.Newer(saved.AvailableUpdate, version) {
 			st.AvailableUpdate = saved.AvailableUpdate
+			st.ManualTarget = saved.ManualTarget
 		}
 		st.State = saved.LastState
 		if saved.Skipped != nil {
@@ -617,6 +620,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	st.ServerAutoUpgrade = boolPtr(saved.serverAutoUpgradeAllowed())
 	if familyupdate.Newer(saved.AvailableUpdate, version) {
 		st.AvailableUpdate = saved.AvailableUpdate
+		st.ManualTarget = saved.ManualTarget
 	}
 	if now.UnixMilli() >= member.Permit.Until {
 		return dirs.stopSlot(slotKey, login, "expired")
@@ -696,24 +700,34 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		stagedVer := dirs.engine().ActiveVersion()
 		saved.Update = stagedVer
 		saved.AvailableUpdate = ""
-		if localAuto && plan.Update != nil && releasePublicKey != "" {
-			if stagedVer == "" || familyupdate.Newer(plan.Update.Version, stagedVer) {
-				if member.installUpdate(ctx, dirs.engine(), *plan.Update) == nil {
-					saved.Update = plan.Update.Version
-				} else if stagedVer == "" {
-					saved.Update = "failed"
-				} else if avail := detectAvailableUpdate(plan, version, releasePublicKey); familyupdate.Newer(avail, stagedVer) {
-					saved.AvailableUpdate = avail
+		saved.ManualTarget = false
+		if (serverAuto || plan.ManualTarget) && localAuto {
+			if plan.Update != nil && releasePublicKey != "" {
+				if stagedVer == "" || familyupdate.Newer(plan.Update.Version, stagedVer) {
+					if member.installUpdate(ctx, dirs.engine(), *plan.Update) == nil {
+						saved.Update = plan.Update.Version
+					} else if stagedVer == "" {
+						saved.Update = "failed"
+						if plan.ManualTarget {
+							saved.AvailableUpdate = detectAvailableUpdate(plan, version, releasePublicKey)
+							saved.ManualTarget = saved.AvailableUpdate != ""
+						}
+					} else if avail := detectAvailableUpdate(plan, version, releasePublicKey); familyupdate.Newer(avail, stagedVer) {
+						saved.AvailableUpdate = avail
+						saved.ManualTarget = plan.ManualTarget
+					}
 				}
 			}
 		} else {
 			avail := detectAvailableUpdate(plan, version, releasePublicKey)
 			if stagedVer == "" || familyupdate.Newer(avail, stagedVer) {
 				saved.AvailableUpdate = avail
+				saved.ManualTarget = plan.ManualTarget && saved.AvailableUpdate != ""
 			}
 		}
 		st.Update = saved.Update
 		st.AvailableUpdate = saved.AvailableUpdate
+		st.ManualTarget = saved.ManualTarget
 		if !plan.UploadAllowed {
 			return dirs.failSlot(slotKey, login, &saved, st, readOnly, now)
 		}
@@ -862,8 +876,10 @@ func (dirs paths) sentSlot(slotKey string, saved *stateData, st reportStatus, no
 	st.ServerAutoUpgrade = boolPtr(saved.serverAutoUpgradeAllowed())
 	if familyupdate.Newer(saved.AvailableUpdate, version) {
 		st.AvailableUpdate = saved.AvailableUpdate
+		st.ManualTarget = saved.ManualTarget
 	} else {
 		st.AvailableUpdate = ""
+		st.ManualTarget = false
 	}
 	if dirs.saveSlotState(slotKey, *saved, false) != nil {
 		st.State = invalidStorage.Error()
@@ -971,11 +987,15 @@ func (dirs paths) manualUpgrade() reportStatus {
 	switch {
 	case releasePublicKey == "":
 		saved.AvailableUpdate = detectAvailableUpdate(plan, version, "")
+		saved.ManualTarget = plan.ManualTarget && saved.AvailableUpdate != ""
 		st.AvailableUpdate = saved.AvailableUpdate
+		st.ManualTarget = saved.ManualTarget
 		st.UpgradeResult = "unsigned"
 	case plan.Update == nil:
 		saved.AvailableUpdate = detectAvailableUpdate(plan, version, releasePublicKey)
+		saved.ManualTarget = plan.ManualTarget && saved.AvailableUpdate != ""
 		st.AvailableUpdate = saved.AvailableUpdate
+		st.ManualTarget = saved.ManualTarget
 		if !plan.autoUpgradeAllowed() {
 			st.UpgradeResult = "server-disabled"
 		} else {
@@ -983,20 +1003,26 @@ func (dirs paths) manualUpgrade() reportStatus {
 		}
 	case !familyupdate.Newer(plan.Update.Version, version):
 		saved.AvailableUpdate = ""
+		saved.ManualTarget = false
 		st.AvailableUpdate = ""
+		st.ManualTarget = false
 		st.UpgradeResult = "up-to-date"
 	default:
 		if err := member.installUpdate(ctx, dirs.engine(), *plan.Update); err == nil {
 			saved.Update = plan.Update.Version
 			saved.AvailableUpdate = ""
+			saved.ManualTarget = false
 			st.Update = saved.Update
 			st.AvailableUpdate = ""
+			st.ManualTarget = false
 			st.UpgradeResult = "installed"
 		} else {
 			saved.Update = "failed"
 			saved.AvailableUpdate = detectAvailableUpdate(plan, version, releasePublicKey)
+			saved.ManualTarget = plan.ManualTarget && saved.AvailableUpdate != ""
 			st.Update = "failed"
 			st.AvailableUpdate = saved.AvailableUpdate
+			st.ManualTarget = saved.ManualTarget
 			st.UpgradeResult = "failed"
 		}
 	}
@@ -1064,8 +1090,10 @@ func (dirs paths) failSlot(slotKey, login string, saved *stateData, st reportSta
 	st.ServerAutoUpgrade = boolPtr(saved.serverAutoUpgradeAllowed())
 	if familyupdate.Newer(saved.AvailableUpdate, version) {
 		st.AvailableUpdate = saved.AvailableUpdate
+		st.ManualTarget = saved.ManualTarget
 	} else {
 		st.AvailableUpdate = ""
+		st.ManualTarget = false
 	}
 	if dirs.saveSlotState(slotKey, *saved, false) != nil {
 		if !errors.Is(err, offline) {

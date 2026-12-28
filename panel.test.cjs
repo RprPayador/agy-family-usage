@@ -1122,6 +1122,16 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     await capture("auto-upgrade-local-off-sidebar", 360, "light");
     await capture("auto-upgrade-local-off-wide", 1080, "dark");
 
+    // 4b. Admin targeted upgrade (manualTarget:true) with local switch OFF shows targeted notice.
+    await refresh({
+      ...base,
+      local: { ...local, version: "0.4.21", autoUpgrade: false, serverAutoUpgrade: false, availableUpdate: "0.4.22", manualTarget: true }
+    });
+    assert.match(await find("#version").innerText(), /管理员已定向推送 0\.4\.22/);
+    assert.equal(await find("#autoUpgradeBadge").isVisible(), true);
+    assert.match(await find("#autoUpgradeBadge").innerText(), /管理员定向推送 0\.4\.22（本机已关闭自动更新）/);
+    assert.equal(await find("#checkUpgrade").innerText(), "立即升级 0.4.22");
+
     // 5. Explicit manual upgrade click installs signed update while keeping local switch OFF.
     await next({
       local: { ...local, version: "0.4.21", autoUpgrade: false, serverAutoUpgrade: true, update: "0.4.22", upgradeResult: "installed" },
@@ -1150,5 +1160,83 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
       { op: "upgrade", panelToken: token },
       { op: "set-auto-upgrade", autoUpgrade: true, panelToken: token }
     ]);
+  });
+
+  test(`${engine} renders warning/anomaly audit labels, update-failed notice, model-level retained partial flag, and autoUpgrade fallback`, async context => {
+    const base = sample();
+    const auditAndRetainedReport = {
+      ...report,
+      pools: [
+        { ...report.pools[0], used: 50, estimate: 0, audit: { status: "warning", samples: 4, signals: [{ kind: "gap", detail: "存在未解释消耗" }] } },
+        { ...report.pools[1], used: 40, estimate: 0, audit: { status: "anomaly", samples: 2, signals: [] } }
+      ],
+      members: [
+        {
+          name: "保留模型成员",
+          you: true,
+          usage: [{
+            pool: "Gemini",
+            at: local.sent,
+            models: [
+              { model: "gemini-4-neon", input: 4, output: 6, cache: 0, retained: true }
+            ]
+          }]
+        }
+      ]
+    };
+
+    // 1. audit warning/anomaly + update-failed message + model.retained partial evidence + report.autoUpgrade omitted with local.serverAutoUpgrade omitted (defaults ON)
+    const { find, refresh, capture } = await openPanel(context, engine, {
+      ...base,
+      local: { ...local, state: "update-failed", update: "failed", version: "0.4.22" },
+      report: auditAndRetainedReport
+    });
+
+    const poolsText = await find("#pools").innerText();
+    assert.match(poolsText, /反向校验：异常告警 · 4 个样本 · 1 个异常信号/);
+    assert.match(poolsText, /反向校验：异常告警 · 2 个样本/);
+    assert.doesNotMatch(poolsText, /状态未知/);
+
+    const stateText = await find("#state").innerText();
+    assert.ok(stateText.trim().length > 0, "update-failed must render a non-empty state message");
+    assert.match(stateText, /插件自动升级失败/);
+
+    // Model-level retained:true on fallback model summation marks partial coverage ("部分证据").
+    const firstPoolText = await find(".pool").first().innerText();
+    assert.match(firstPoolText, /\$10\.00/);
+    assert.match(firstPoolText, /部分证据/);
+
+    // Verify amountFlags & pricedAmount directly on model.retained === true.
+    const modelRetainedEval = await find("main").evaluate(() => ({
+      flagFalse: amountFlags({ model: "m", input: 1, output: 1, cache: 0 }),
+      flagTrue: amountFlags({ model: "m", input: 1, output: 1, cache: 0, retained: true }),
+      priced: pricedAmount({ pool: "Gemini", models: [{ model: "m", input: 4, output: 6, cache: 0, retained: true }] })
+    }));
+    assert.equal(Boolean(modelRetainedEval.flagFalse), false);
+    assert.equal(modelRetainedEval.flagTrue, true);
+    assert.deepEqual(modelRetainedEval.priced, { amount: 10, partial: true });
+
+    // report.autoUpgrade omitted + local.serverAutoUpgrade omitted -> defaults ON (not misreported as disabled).
+    assert.equal(await find("#autoUpgradeBadge").isHidden(), true);
+    assert.doesNotMatch(await find("#version").innerText(), /已关闭静默自动升级/);
+    await capture("audit-warning-update-failed", 1080, "light");
+
+    // 2. report.autoUpgrade omitted + local.serverAutoUpgrade === false -> safely falls back to server-disabled.
+    await refresh({
+      ...base,
+      local: { ...local, state: "sent", version: "0.4.22", autoUpgrade: true, serverAutoUpgrade: false },
+      report: auditAndRetainedReport
+    });
+    assert.equal(await find("#autoUpgradeBadge").isVisible(), true);
+    assert.match(await find("#autoUpgradeBadge").innerText(), /服务端已关闭静默自动升级/);
+
+    // 3. report.autoUpgrade === true takes precedence over stale local.serverAutoUpgrade === false.
+    await refresh({
+      ...base,
+      local: { ...local, state: "sent", version: "0.4.22", autoUpgrade: true, serverAutoUpgrade: false },
+      report: { ...auditAndRetainedReport, autoUpgrade: true }
+    });
+    assert.equal(await find("#autoUpgradeBadge").isHidden(), true);
+    assert.doesNotMatch(await find("#version").innerText(), /已关闭静默自动升级/);
   });
 }

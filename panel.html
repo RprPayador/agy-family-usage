@@ -1110,6 +1110,7 @@ const messages = {
   offline: "家庭服务暂时无法连接。",
   rejected: "本机上报快照被服务端校验拒绝（常见原因为系统时间偏差或快照数据异常），已跳过无效缓存，将在下次同步重新采集。",
   "proxy-env-blocked": "检测到异常的 API 端点覆盖或 hosts 劫持配置，已暂停采集与上报。请清理异常环境变量或 hosts 条目后重试。",
+  "update-failed": "插件自动升级失败，将在后续同步中重试；如持续失败请检查网络连接或手动重新安装官方版本。",
   evidence: "本机暂时没有符合授权和周周期的可核验调用。",
   quota: "目前没有可核验的共享周额度读数。",
   "quota:no_exe": isMac
@@ -1138,7 +1139,14 @@ const sourceLabels = {
 const rawPanelToken = "__AGY_PANEL_TOKEN__";
 const panelToken = /^[0-9a-f]{64}$/i.test(rawPanelToken) ? rawPanelToken : "";
 
+const AUTO_REFRESH_INTERVAL_MS = 60_000;
+const AUTO_REFRESH_MIN_GAP_MS = 15_000;
+
 let busy = false;
+let autoRefreshing = false;
+let requestGen = 0;
+let lastRefreshAt = 0;
+let autoRefreshTimer = null;
 let sequence = 0;
 let parentOrigin = "*";
 let originLocked = false;
@@ -1191,7 +1199,10 @@ function isUnauthorizedPanelError(error, result) {
 function handleHostMessage(message) {
   if (message?.jsonrpc !== "2.0") return;
   if (message.method === "ui/notifications/host-context-changed") theme(message.params?.theme);
-  if (message.method === "ui/resource-teardown" && Object.hasOwn(message, "id")) send({ id: message.id, result: {} });
+  if (message.method === "ui/resource-teardown" && Object.hasOwn(message, "id")) {
+    stopAutoRefresh();
+    send({ id: message.id, result: {} });
+  }
   const pending = requests.get(message.id);
   if (!pending || !Object.hasOwn(message, "result") && !Object.hasOwn(message, "error")) return;
   clearTimeout(pending.timer);
@@ -1300,7 +1311,7 @@ function reportedPoolAmount(family, targetPool) {
     ? { amount, partial, tracked, missingMembers, tokens: totalTok, estimatedTokens: estTok }
     : { amount: null, partial, tracked, missingMembers, tokens: totalTok, estimatedTokens: estTok };
 }
-const auditNames = { ok: "一致", review: "需要复核", limited: "证据有限", learning: "积累样本中" };
+const auditNames = { ok: "一致", review: "需要复核", warning: "异常告警", anomaly: "异常告警", limited: "证据有限", learning: "积累样本中" };
 function auditSummary(audit) {
   if (!audit) return "";
   const status = auditNames[audit.status] || "状态未知";
@@ -2476,15 +2487,19 @@ function drawFamilyDashboard(family, pools, now) {
 let hasRenderedReport = false;
 let lastFamily = null;
 function renderUpdateControls(local, family) {
-  const serverDisabled = family?.autoUpgrade === false || (family?.autoUpgrade !== true && local?.serverAutoUpgrade === false);
+  const serverAutoUpgrade = typeof family?.autoUpgrade === "boolean"
+    ? family.autoUpgrade
+    : local?.serverAutoUpgrade;
+  const serverDisabled = serverAutoUpgrade === false;
   const localEnabled = local?.autoUpgrade !== false;
   const avail = typeof local?.availableUpdate === "string" && local.availableUpdate ? local.availableUpdate : "";
+  const manualTarget = Boolean(local?.manualTarget && avail);
   const updateText = local?.update === "failed"
     ? (serverDisabled || !localEnabled ? "升级失败" : "升级失败，将重试")
     : local?.update
       ? `已下载 ${local.update}`
       : avail
-        ? `发现新版本 ${avail}`
+        ? (manualTarget ? `管理员已定向推送 ${avail}` : `发现新版本 ${avail}`)
         : "";
   const policyText = serverDisabled
     ? "已关闭静默自动升级"
@@ -2500,7 +2515,11 @@ function renderUpdateControls(local, family) {
   const toggle = node("autoUpgradeToggle");
   toggle.checked = localEnabled;
   const badge = node("autoUpgradeBadge");
-  if (serverDisabled && !localEnabled) {
+  if (manualTarget && !localEnabled) {
+    badge.hidden = false;
+    badge.className = "tag warning";
+    badge.textContent = `管理员定向推送 ${avail}（本机已关闭自动更新）`;
+  } else if (serverDisabled && !localEnabled) {
     badge.hidden = false;
     badge.className = "tag warning";
     badge.textContent = "服务端与本机均已关闭静默自动升级";
@@ -2518,9 +2537,11 @@ function renderUpdateControls(local, family) {
   }
   const btn = node("checkUpgrade");
   btn.textContent = avail ? `立即升级 ${avail}` : "检查更新";
-  btn.title = serverDisabled
-    ? "服务端已关闭静默自动升级，点击可手动向服务端检查是否下发更新"
-    : "手动检查并安装已签名的插件更新";
+  btn.title = manualTarget
+    ? `管理员已定向推送版本 ${avail}，点击立即下载并安装`
+    : serverDisabled
+      ? "服务端已关闭静默自动升级，点击可手动向服务端检查是否下发更新"
+      : "手动检查并安装已签名的插件更新";
 }
 
 function draw(result) {
@@ -3042,6 +3063,7 @@ async function act(op, extra = {}) {
   const isWrite = op === "join" || op === "leave" || op === "sync" || op === "set-auto-upgrade" || op === "upgrade";
   const isLocalOnly = op === "set-auto-upgrade" || op === "upgrade";
   busy = true;
+  const gen = ++requestGen;
   for (const id of actionControls) node(id).disabled = true;
   node("state").className = "busy";
   node("state").textContent = op === "join"
@@ -3059,6 +3081,7 @@ async function act(op, extra = {}) {
     const args = { op, ...extra };
     if (isWrite && panelToken) args.panelToken = panelToken;
     const result = await request("tools/call", { name: "family_panel_action", arguments: args });
+    if (gen !== requestGen) return;
     if (isUnauthorizedPanelError(null, result)) {
       const authError = Error("Unauthorized panel action");
       authError.code = -32001;
@@ -3082,7 +3105,9 @@ async function act(op, extra = {}) {
       return;
     }
     draw(data);
+    lastRefreshAt = Date.now();
   } catch (error) {
+    if (gen !== requestGen) return;
     if (op === "set-auto-upgrade" && typeof extra.autoUpgrade === "boolean") {
       node("autoUpgradeToggle").checked = !extra.autoUpgrade;
     }
@@ -3105,6 +3130,55 @@ async function act(op, extra = {}) {
     busy = false;
     for (const id of actionControls) node(id).disabled = false;
   }
+}
+async function silentRefresh() {
+  if (busy || autoRefreshing) return;
+  if (document.visibilityState !== "visible") return;
+  autoRefreshing = true;
+  const gen = ++requestGen;
+  try {
+    const result = await request("tools/call", {
+      name: "family_panel_action",
+      arguments: { op: "status" }
+    });
+    if (gen !== requestGen || busy) return;
+    if (isUnauthorizedPanelError(null, result)) return;
+    const data = result?.structuredContent;
+    if (!data?.local) return;
+    draw(data);
+    lastRefreshAt = Date.now();
+  } catch {
+    if (gen !== requestGen || busy) return;
+    if (hasRenderedReport) return;
+  } finally {
+    autoRefreshing = false;
+  }
+}
+function maybeRefreshOnVisible() {
+  if (document.visibilityState !== "visible") return;
+  if (busy || autoRefreshing) return;
+  if (Date.now() - lastRefreshAt < AUTO_REFRESH_MIN_GAP_MS) return;
+  silentRefresh();
+}
+function startAutoRefresh() {
+  if (autoRefreshTimer !== null) return;
+  autoRefreshTimer = setInterval(() => {
+    if (document.visibilityState !== "visible" || busy || autoRefreshing) return;
+    if (Date.now() - lastRefreshAt < AUTO_REFRESH_MIN_GAP_MS) return;
+    silentRefresh();
+  }, AUTO_REFRESH_INTERVAL_MS);
+  document.addEventListener("visibilitychange", maybeRefreshOnVisible);
+  addEventListener("focus", maybeRefreshOnVisible);
+  addEventListener("pageshow", maybeRefreshOnVisible);
+}
+function stopAutoRefresh() {
+  if (autoRefreshTimer !== null) {
+    clearInterval(autoRefreshTimer);
+    autoRefreshTimer = null;
+  }
+  document.removeEventListener("visibilitychange", maybeRefreshOnVisible);
+  removeEventListener("focus", maybeRefreshOnVisible);
+  removeEventListener("pageshow", maybeRefreshOnVisible);
 }
 node("invite").addEventListener("input", () => {
   const address = node("invite").value.trim().split("#")[0];
@@ -3142,6 +3216,7 @@ node("leaveYes").onclick = () => { node("leaveConfirm").hidden = true; act("leav
     send({ method: "ui/notifications/initialized" });
     new ResizeObserver(() => send({ method: "ui/notifications/size-changed", params: { height: document.body.offsetHeight, width: document.documentElement.clientWidth } })).observe(document.body);
     await act("status");
+    startAutoRefresh();
   } catch {
     node("state").textContent = "家庭面板无法连接到 Antigravity。";
   }
