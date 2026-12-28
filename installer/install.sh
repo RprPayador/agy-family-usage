@@ -526,12 +526,12 @@ verify_manifest_with_python() {
   local expected_version="$2"
   local expected_platform="$3"
   local pub_hex="$4"
-  local use_openssl="${5:-0}"
-  local work_dir="$6"
-  python3 - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA_V1" "$MANIFEST_SCHEMA_V2" "$MANIFEST_V2_MIN_VERSION" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$use_openssl" "$work_dir" <<'PY'
+  local mode="${5:-0}"
+  local work_dir="${6:-}"
+  python3 - "$payload_dir" "$expected_version" "$expected_platform" "$pub_hex" "$MANIFEST_SCHEMA_V1" "$MANIFEST_SCHEMA_V2" "$MANIFEST_V2_MIN_VERSION" "$MANIFEST_CLIENT" "$MAX_MANIFEST_BYTES" "$MAX_DOWNLOAD_BYTES" "$mode" "$work_dir" <<'PY'
 import hashlib, json, os, re, stat, sys
 
-payload_dir, expected_ver, expected_plat, pub_hex, schema_v1, schema_v2, v2_min_ver, client, max_m, max_f, use_openssl, work_dir = sys.argv[1:13]
+payload_dir, expected_ver, expected_plat, pub_hex, schema_v1, schema_v2, v2_min_ver, client, max_m, max_f, mode, work_dir = sys.argv[1:13]
 max_m, max_f = int(max_m), int(max_f)
 pub_hex = pub_hex.strip().lower()
 if not re.fullmatch(r'[a-f0-9]{64}', pub_hex):
@@ -715,14 +715,23 @@ def verify_disk_files():
         missing = sorted(expected_set - actual_set)
         sys.stderr.write(f'解压目录文件集合与 manifest.json 不一致，缺少文件: {", ".join(missing)}\n')
         sys.exit(1)
-if use_openssl == '1':
-    verify_disk_files()
+if mode == 'openssl-prepare':
+    if not work_dir:
+        sys.stderr.write('缺少 OpenSSL 验签工作目录\n')
+        sys.exit(1)
     msg_file = os.path.join(work_dir, 'msg.bin')
     with open(msg_file, 'wb') as f:
         f.write(msg)
-    write_verified_list()
     print(f'{computed} {len(names)} {sig_hex.lower()}')
     sys.exit(0)
+elif mode == 'openssl-verify-files':
+    verify_disk_files()
+    write_verified_list()
+    print(f'{computed} {len(names)} openssl3')
+    sys.exit(0)
+elif mode not in ('0', 'direct'):
+    sys.stderr.write(f'未知验签模式: {mode}\n')
+    sys.exit(1)
 
 pub_bytes = bytes.fromhex(pub_hex)
 sig_bytes = bytes.fromhex(sig_hex)
@@ -1097,18 +1106,32 @@ verify_staged_manifest() {
 
   # Priority 1: OpenSSL 3 native Ed25519 verification (-rawin) paired with Python 3 manifest parser
   if openssl_supports_ed25519_rawin && command -v python3 >/dev/null 2>&1; then
-    if result="$(verify_manifest_with_python "$payload_dir" "$expected_version" "$expected_platform" "$OFFICIAL_PUBLIC_KEY" 1 "$work_dir")"; then
+    if result="$(verify_manifest_with_python "$payload_dir" "$expected_version" "$expected_platform" "$OFFICIAL_PUBLIC_KEY" "openssl-prepare" "$work_dir")"; then
       local computed_hash file_count sig_hex
       read -r computed_hash file_count sig_hex <<< "$result"
       if verify_ed25519_with_openssl "$OFFICIAL_PUBLIC_KEY" "${work_dir}/msg.bin" "$sig_hex" "$work_dir"; then
-        echo "${computed_hash} ${file_count} openssl3"
-        return 0
+        rm -f "${work_dir}/msg.bin"
+        local verify_result="" verify_hash="" verify_count="" verify_backend=""
+        if verify_result="$(verify_manifest_with_python "$payload_dir" "$expected_version" "$expected_platform" "$OFFICIAL_PUBLIC_KEY" "openssl-verify-files" "$work_dir")"; then
+          read -r verify_hash verify_count verify_backend <<< "$verify_result"
+          if [[ "$verify_hash" != "$computed_hash" || "$verify_count" != "$file_count" ]]; then
+            rm -f "${work_dir}/verified-files.txt"
+            echo "manifest.json 验签前后摘要不一致 (openssl3)" >&2
+            return 1
+          fi
+          echo "${verify_hash} ${verify_count} ${verify_backend}"
+          return 0
+        else
+          rm -f "${work_dir}/verified-files.txt"
+          return 1
+        fi
       else
-        rm -f "${work_dir}/verified-files.txt"
+        rm -f "${work_dir}/msg.bin" "${work_dir}/verified-files.txt"
         echo "Ed25519 签名验证失败 (openssl3)" >&2
         return 1
       fi
     else
+      rm -f "${work_dir}/msg.bin" "${work_dir}/verified-files.txt"
       return 1
     fi
   fi
@@ -1734,12 +1757,52 @@ NODEJS
         }
         norm = line
         gsub(/\\/, "/", norm)
+        is_dir = (first == "d" || substr(norm, length(norm), 1) == "/")
         n = split(norm, segs, "/")
+        canon = ""
         for (i = 1; i <= n; i++) {
           if (segs[i] == "..") {
             printf("[安全护栏] 压缩包包含路径穿越条目 (%s)，已拒绝解压\n", line) > "/dev/stderr"
             failed = 1; exit 1
           }
+          if (segs[i] == "" || segs[i] == ".") {
+            continue
+          }
+          canon = (canon == "" ? segs[i] : canon "/" segs[i])
+        }
+        if (canon == "") {
+          if (is_dir) {
+            next
+          }
+          printf("[安全护栏] 压缩包包含非法空路径条目 (%s)，已拒绝解压\n", line) > "/dev/stderr"
+          failed = 1; exit 1
+        }
+        cn = split(canon, csegs, "/")
+        anc = ""
+        for (i = 1; i < cn; i++) {
+          anc = (i == 1 ? csegs[1] : anc "/" csegs[i])
+          if (anc in seen_files) {
+            printf("[安全护栏] 压缩包包含文件与目录同名冲突条目 (%s)，已拒绝解压\n", line) > "/dev/stderr"
+            failed = 1; exit 1
+          }
+          seen_dirs[anc] = 1
+        }
+        if (is_dir) {
+          if (canon in seen_files) {
+            printf("[安全护栏] 压缩包包含文件与目录同名冲突条目 (%s)，已拒绝解压\n", line) > "/dev/stderr"
+            failed = 1; exit 1
+          }
+          seen_dirs[canon] = 1
+        } else {
+          if (canon in seen_files) {
+            printf("[安全护栏] 压缩包包含重复条目 (%s)，已拒绝解压\n", line) > "/dev/stderr"
+            failed = 1; exit 1
+          }
+          if (canon in seen_dirs) {
+            printf("[安全护栏] 压缩包包含文件与目录同名冲突条目 (%s)，已拒绝解压\n", line) > "/dev/stderr"
+            failed = 1; exit 1
+          }
+          seen_files[canon] = 1
         }
         if (size > max_entry_bytes) {
           printf("[安全护栏] 压缩包单文件大小 (%d) 超过上限 (%d): %s\n", size, max_entry_bytes, line) > "/dev/stderr"
@@ -1769,11 +1832,19 @@ NODEJS
       dest_path="${stage_dir}/${norm_name}"
 
       if [[ "${entry_mode:0:1}" == "d" || "$norm_name" == */ ]]; then
+        if [[ -e "$dest_path" || -L "$dest_path" ]] && [[ ! -d "$dest_path" || -L "$dest_path" ]]; then
+          echo "[安全护栏] 压缩包目录条目与已有路径冲突: ${entry_name}" >&2
+          return 1
+        fi
         mkdir -p "$dest_path" || return 1
         continue
       fi
 
       mkdir -p "$(dirname "$dest_path")" || return 1
+      if [[ -e "$dest_path" || -L "$dest_path" ]]; then
+        echo "[安全护栏] 压缩包包含重复或冲突条目，拒绝覆盖已有文件: ${entry_name}" >&2
+        return 1
+      fi
       remaining=$((MAX_ZIP_TOTAL_BYTES - total_extracted))
       if [[ "$remaining" -lt 0 ]]; then
         remaining=0
@@ -1790,12 +1861,21 @@ NODEJS
       escaped_name="${escaped_name//\*/\\*}"
       escaped_name="${escaped_name//\?/\\?}"
 
-      local pipe_ok=0 rc_unzip=0 rc_head=0
-      if unzip -p -- "$zip_path" "$escaped_name" 2>/dev/null | head -c "$read_cap" > "$dest_path"; then
+      local pipe_ok=0 rc_extract=0
+      if (
+        set -C
+        { exec 3>"$dest_path"; } 2>/dev/null || exit 98
+        set -o pipefail
+        unzip -p -- "$zip_path" "$escaped_name" 2>/dev/null | head -c "$read_cap" >&3
+      ); then
         pipe_ok=1
       else
-        rc_unzip=${PIPESTATUS[0]:-1}
-        rc_head=${PIPESTATUS[1]:-1}
+        rc_extract=$?
+      fi
+
+      if [[ "$rc_extract" -eq 98 ]]; then
+        echo "[安全护栏] 压缩包包含重复或冲突条目，拒绝覆盖已有文件: ${entry_name}" >&2
+        return 1
       fi
 
       written="$(wc -c < "$dest_path" | tr -d '[:space:]')"
@@ -1806,7 +1886,7 @@ NODEJS
       fi
       if [[ "$pipe_ok" -ne 1 ]]; then
         rm -f "$dest_path"
-        echo "[错误] 解压条目失败: ${entry_name} (unzip=${rc_unzip}, head=${rc_head})" >&2
+        echo "[错误] 解压条目失败: ${entry_name} (rc=${rc_extract})" >&2
         return 1
       fi
 

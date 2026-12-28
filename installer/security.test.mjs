@@ -22,7 +22,6 @@ import {
   MAX_ZIP_TOTAL_BYTES,
   deployVerifiedPayload,
   extractZipSafelyToStaging,
-  extractZipToDir,
   findAgyExe,
   inspectZipBuffer,
   runJoinFlow,
@@ -239,13 +238,18 @@ test('install.sh find_agy_bin ignores CWD agy, relative PATH, and shell function
 test('cli.mjs rejects malicious zips (path traversal, abs path, symlink, entry count, size)', async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'agy-sec-zip-'));
   try {
-    const targetDir = path.join(tmp, 'out', 'agy-usage');
+    // Legacy unverified extractZipToDir must no longer be exported
+    const cliExports = await import('./bin/cli.mjs');
+    assert.equal('extractZipToDir' in cliExports, false, 'cli.mjs must not export extractZipToDir');
+
+    const stageDir = path.join(tmp, 'stage-reject');
+    await mkdir(stageDir, { recursive: true });
 
     // 1. Path traversal
     const zipTraversal = path.join(tmp, 'traversal.zip');
     createTestZip(zipTraversal, [{ name: '../evil.txt', data: 'boom' }]);
     await assert.rejects(
-      () => extractZipToDir(zipTraversal, targetDir, DARWIN_TARGET),
+      () => extractZipSafelyToStaging(zipTraversal, stageDir),
       /路径穿越/
     );
 
@@ -253,7 +257,7 @@ test('cli.mjs rejects malicious zips (path traversal, abs path, symlink, entry c
     const zipAbs = path.join(tmp, 'abs.zip');
     createTestZip(zipAbs, [{ name: '/tmp/evil.txt', data: 'boom' }]);
     await assert.rejects(
-      () => extractZipToDir(zipAbs, targetDir, DARWIN_TARGET),
+      () => extractZipSafelyToStaging(zipAbs, stageDir),
       /绝对路径/
     );
 
@@ -261,7 +265,7 @@ test('cli.mjs rejects malicious zips (path traversal, abs path, symlink, entry c
     const zipSymlink = path.join(tmp, 'symlink.zip');
     createTestZip(zipSymlink, [{ name: 'evil_link', data: '/etc/passwd', symlink: true }]);
     await assert.rejects(
-      () => extractZipToDir(zipSymlink, targetDir, DARWIN_TARGET),
+      () => extractZipSafelyToStaging(zipSymlink, stageDir),
       /符号链接/
     );
 
@@ -269,7 +273,7 @@ test('cli.mjs rejects malicious zips (path traversal, abs path, symlink, entry c
     const zipReparse = path.join(tmp, 'reparse.zip');
     createTestZip(zipReparse, [{ name: 'reparse_file', data: 'x', reparse: true }]);
     await assert.rejects(
-      () => extractZipToDir(zipReparse, targetDir, DARWIN_TARGET),
+      () => extractZipSafelyToStaging(zipReparse, stageDir),
       /重解析点/
     );
 
@@ -281,7 +285,7 @@ test('cli.mjs rejects malicious zips (path traversal, abs path, symlink, entry c
     const zipMany = path.join(tmp, 'many.zip');
     createTestZip(zipMany, manyEntries);
     await assert.rejects(
-      () => extractZipToDir(zipMany, targetDir, DARWIN_TARGET),
+      () => extractZipSafelyToStaging(zipMany, stageDir),
       /条目数/
     );
 
@@ -301,18 +305,20 @@ test('cli.mjs rejects malicious zips (path traversal, abs path, symlink, entry c
     const totalBuf = await readFile(zipHugeTotal);
     assert.throws(() => inspectZipBuffer(totalBuf), /总解压大小/);
 
-    // Target directory must never have been created
-    await assert.rejects(() => lstat(targetDir), { code: 'ENOENT' });
+    // Staging directory must remain completely empty after all rejections
+    assert.deepEqual(await readdir(stageDir), []);
 
     // 8. Valid archive succeeds
     const zipValid = path.join(tmp, 'valid.zip');
+    const validStage = path.join(tmp, 'stage-valid');
+    await mkdir(validStage, { recursive: true });
     createTestZip(zipValid, [
       { name: 'plugin.json', data: '{"name":"agy-usage"}' },
       { name: 'manifest.json', data: '{}' },
       { name: 'agy-usage', data: '#!/bin/sh\necho ok\n' },
     ]);
-    await extractZipToDir(zipValid, targetDir, DARWIN_TARGET);
-    const pj = await readFile(path.join(targetDir, 'plugin.json'), 'utf8');
+    await extractZipSafelyToStaging(zipValid, validStage);
+    const pj = await readFile(path.join(validStage, 'plugin.json'), 'utf8');
     assert.equal(pj, '{"name":"agy-usage"}');
   } finally {
     await rm(tmp, { recursive: true, force: true });
@@ -392,13 +398,6 @@ test('cli.mjs streaming zlib extraction blocks forged-CD Zip Bombs (single entry
       `single-file bomb wrote too many bytes: ${singleWritten}`
     );
 
-    const targetDir = path.join(tmp, 'target-untouched');
-    await assert.rejects(
-      () => extractZipToDir(singleBombZip, targetDir, DARWIN_TARGET),
-      /实际解压大小超过单文件上限/
-    );
-    await assert.rejects(() => lstat(targetDir), { code: 'ENOENT' });
-
     // 2a. Multi-file forged-CD Zip Bomb (declared total < 10 MiB): 3 entries declaring 1024 bytes each, inflating to 40 MiB each (120 MiB total)
     const multiBombZip = path.join(tmp, 'forged-multi.zip');
     createForgedZipBomb(multiBombZip, [
@@ -421,12 +420,6 @@ test('cli.mjs streaming zlib extraction blocks forged-CD Zip Bombs (single entry
       `multi-file bomb wrote too many bytes: ${multiWritten}`
     );
 
-    await assert.rejects(
-      () => extractZipToDir(multiBombZip, targetDir, DARWIN_TARGET),
-      /实际总解压大小超过上限|与中央目录声明.*不一致/
-    );
-    await assert.rejects(() => lstat(targetDir), { code: 'ENOENT' });
-
     // 2b. Multi-file streaming MAX_ZIP_TOTAL_BYTES abort: two honest 40 MiB entries + one forged-CD 40 MiB entry (declared 1024)
     const totalLimitBombZip = path.join(tmp, 'forged-total-limit.zip');
     createForgedZipBomb(totalLimitBombZip, [
@@ -445,11 +438,6 @@ test('cli.mjs streaming zlib extraction blocks forged-CD Zip Bombs (single entry
       totalLimitWritten <= MAX_ZIP_TOTAL_BYTES + 65536,
       `total-limit bomb wrote too many bytes: ${totalLimitWritten}`
     );
-    await assert.rejects(
-      () => extractZipToDir(totalLimitBombZip, targetDir, DARWIN_TARGET),
-      /实际总解压大小超过上限/
-    );
-    await assert.rejects(() => lstat(targetDir), { code: 'ENOENT' });
 
     // 3. Valid archive with Store + Deflate, regular 0644, executable 0755, and setuid 4755 (must be stripped)
     const validZip = path.join(tmp, 'valid-perms.zip');
@@ -475,7 +463,8 @@ with zipfile.ZipFile(sys.argv[1], "w") as zf:
     assert.equal(pyRes.status, 0, pyRes.stderr);
 
     const okTarget = path.join(tmp, 'ok-target');
-    await extractZipToDir(validZip, okTarget, DARWIN_TARGET);
+    await mkdir(okTarget, { recursive: true });
+    await extractZipSafelyToStaging(validZip, okTarget);
     assert.equal(await readFile(path.join(okTarget, 'plugin.json'), 'utf8'), '{"name":"agy-usage"}');
     assert.equal(await readFile(path.join(okTarget, 'manifest.json'), 'utf8'), '{"schema":"v1"}');
     assert.equal(await readFile(path.join(okTarget, 'agy-usage'), 'utf8'), '#!/bin/sh\necho ok\n');
@@ -484,10 +473,11 @@ with zipfile.ZipFile(sys.argv[1], "w") as zf:
     assert.equal(pjMode, 0o644, `plugin.json should be 0644, got 0o${pjMode.toString(8)}`);
     assert.equal(binMode, 0o755, `agy-usage should be 0755 without setuid, got 0o${binMode.toString(8)}`);
 
-    // 4. Static check: cli.mjs must not invoke unzip or ditto
+    // 4. Static check: cli.mjs must not invoke unzip or ditto, and must not define extractZipToDir
     const cliSrc = await readFile(CLI_MJS, 'utf8');
     assert.doesNotMatch(cliSrc, /spawnSync\(\s*['"]unzip['"]/);
     assert.doesNotMatch(cliSrc, /spawnSync\(\s*['"]ditto['"]/);
+    assert.doesNotMatch(cliSrc, /\bextractZipToDir\b/);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
@@ -665,18 +655,74 @@ with zipfile.ZipFile(sys.argv[1], "w", compression=zipfile.ZIP_DEFLATED) as zf:
         `${backend.name} corrupt CRC archive must clean up partial file, wrote ${corruptWritten} bytes`
       );
 
-      // Duplicate entry archive rejected by exclusive creation in python3 & node backends
-      if (backend.name === 'python3' || backend.name === 'node') {
-        const dupStage = path.join(tmp, `stage-dup-${backend.name}`);
-        await mkdir(dupStage, { recursive: true });
-        const dupRes = runUnderIfNot(dupZip, dupStage, backend.pathEnv);
-        assert.equal(
-          dupRes.status,
-          42,
-          `${backend.name} must reject duplicate entries under \`if !\` (got ${dupRes.status}, stderr=${dupRes.stderr})`
+      // Duplicate entry archive rejected across all 3 backends (python3, node, unzip-bounded)
+      const dupStage = path.join(tmp, `stage-dup-${backend.name}`);
+      await mkdir(dupStage, { recursive: true });
+      const dupRes = runUnderIfNot(dupZip, dupStage, backend.pathEnv);
+      assert.equal(
+        dupRes.status,
+        42,
+        `${backend.name} must reject duplicate entries under \`if !\` (got ${dupRes.status}, stderr=${dupRes.stderr})`
+      );
+      if (backend.name === 'unzip-bounded') {
+        assert.deepEqual(
+          await readdir(dupStage),
+          [],
+          'unzip-bounded must reject duplicate entries during pre-check before writing files'
         );
       }
     }
+
+    // Additional unzip-bounded overwrite & collision edge cases
+    // 1. Normalized duplicate path (./plugin.json vs plugin.json)
+    const normDupZip = path.join(tmp, 'norm-dup.zip');
+    createTestZip(normDupZip, [
+      { name: 'plugin.json', data: '{"v":1}' },
+      { name: './plugin.json', data: '{"v":2}' },
+    ]);
+    const normDupStage = path.join(tmp, 'stage-norm-dup');
+    await mkdir(normDupStage, { recursive: true });
+    const normDupRes = runUnderIfNot(normDupZip, normDupStage, unzipBinDir);
+    assert.equal(normDupRes.status, 42, `unzip-bounded must reject normalized duplicate paths: ${normDupRes.stderr}`);
+    assert.deepEqual(await readdir(normDupStage), []);
+
+    // 2. File vs directory collision (foo/ and foo)
+    const dirFileConflictZip = path.join(tmp, 'dir-file-conflict.zip');
+    createTestZip(dirFileConflictZip, [
+      { name: 'foo/', data: '' },
+      { name: 'foo', data: 'conflict' },
+    ]);
+    const conflictStage = path.join(tmp, 'stage-dir-file-conflict');
+    await mkdir(conflictStage, { recursive: true });
+    const conflictRes = runUnderIfNot(dirFileConflictZip, conflictStage, unzipBinDir);
+    assert.equal(conflictRes.status, 42, `unzip-bounded must reject file/dir collision: ${conflictRes.stderr}`);
+    assert.deepEqual(await readdir(conflictStage), []);
+
+    // 3. Valid archive with duplicate directory entries must succeed
+    const dupDirValidZip = path.join(tmp, 'dup-dir-valid.zip');
+    createTestZip(dupDirValidZip, [
+      { name: 'pkg/', data: '' },
+      { name: 'pkg/', data: '' },
+      { name: 'pkg/plugin.json', data: '{"name":"agy-usage"}' },
+      { name: 'pkg/manifest.json', data: '{}' },
+    ]);
+    const dupDirStage = path.join(tmp, 'stage-dup-dir-valid');
+    await mkdir(dupDirStage, { recursive: true });
+    const dupDirRes = runUnderIfNot(dupDirValidZip, dupDirStage, unzipBinDir);
+    assert.equal(dupDirRes.status, 0, `unzip-bounded must allow duplicate directory entries: ${dupDirRes.stderr}`);
+    assert.equal(
+      await readFile(path.join(dupDirStage, 'pkg', 'plugin.json'), 'utf8'),
+      '{"name":"agy-usage"}'
+    );
+
+    // 4. Pre-existing file in stageDir must not be overwritten or deleted on collision
+    const preExistStage = path.join(tmp, 'stage-pre-exist');
+    await mkdir(preExistStage, { recursive: true });
+    const existingFile = path.join(preExistStage, 'plugin.json');
+    await writeFile(existingFile, '{"keep":true}');
+    const preExistRes = runUnderIfNot(validZip, preExistStage, unzipBinDir);
+    assert.equal(preExistRes.status, 42, `unzip-bounded must refuse to overwrite existing file: ${preExistRes.stderr}`);
+    assert.equal(await readFile(existingFile, 'utf8'), '{"keep":true}');
 
     // Static check: install.sh must not contain unbounded unzip -q -o
     const shSrc = await readFile(INSTALL_SH, 'utf8');
@@ -1019,8 +1065,9 @@ test('install.ps1 contains all required security guardrails and --invite-stdin p
   assert.match(ps1, /Get-Command\s+agy\s+-CommandType\s+Application/);
   assert.match(ps1, /Test-TrustedAgyExe/);
 
-  // Req 2: ZipArchive entry-by-entry extraction, no ExtractToDirectory
+  // Req 2: ZipArchive entry-by-entry extraction, no ExtractToDirectory, no legacy Expand-ZipArchiveSafe
   assert.doesNotMatch(ps1, /ExtractToDirectory/);
+  assert.doesNotMatch(ps1, /Expand-ZipArchiveSafe/);
   assert.match(ps1, /ZipFile\]::OpenRead/);
   assert.match(ps1, /\$MaxZipEntries\s*=\s*64/);
   assert.match(ps1, /0xA000/);
@@ -1267,7 +1314,7 @@ test('install.sh rejects smuggled files/dotfiles/subdirs across all backends and
 
       const backends = [
         { name: 'node', cmd: `verify_manifest_with_node "${fix.payloadDir}" "9.9.9" "darwin-arm64" "${testPubKey}" "${workDir}"` },
-        { name: 'python3-openssl', cmd: `verify_manifest_with_python "${fix.payloadDir}" "9.9.9" "darwin-arm64" "${testPubKey}" 1 "${workDir}"` },
+        { name: 'python3-openssl-verify-files', cmd: `verify_manifest_with_python "${fix.payloadDir}" "9.9.9" "darwin-arm64" "${testPubKey}" "openssl-verify-files" "${workDir}"` },
         { name: 'python3-direct', cmd: `verify_manifest_with_python "${fix.payloadDir}" "9.9.9" "darwin-arm64" "${testPubKey}" 0 "${workDir}"` },
         { name: 'perl', cmd: `verify_manifest_with_perl "${fix.payloadDir}" "9.9.9" "darwin-arm64" "${testPubKey}" "${workDir}"` },
       ];
@@ -1277,6 +1324,43 @@ test('install.sh rejects smuggled files/dotfiles/subdirs across all backends and
         assert.notEqual(res.status, 0, `install.sh ${b.name} backend should reject ${tc.name}`);
         assert.match(res.stderr, /未在 manifest\.json 中声明的/, `${b.name} stderr: ${res.stderr}`);
       }
+    }
+
+    // 1b. OpenSSL 3 path: verify Ed25519 signature strictly BEFORE verify_disk_files() and clean up msg.bin / verified-files.txt
+    const opensslCheck = runPatchedSh('openssl_supports_ed25519_rawin');
+    if (opensslCheck.status === 0) {
+      const tamperedFix = createSignedPayloadFixture(tmp, keyFile, '9.9.9', 'darwin-arm64');
+      const manifestPath = path.join(tamperedFix.payloadDir, 'manifest.json');
+      const manifestObj = JSON.parse(await readFile(manifestPath, 'utf8'));
+      // Flip first hex nibble of signature so format stays valid (128 hex chars) but signature is invalid
+      const firstChar = manifestObj.signature[0].toLowerCase() === 'a' ? 'b' : 'a';
+      manifestObj.signature = firstChar + manifestObj.signature.slice(1);
+      await writeFile(manifestPath, JSON.stringify(manifestObj, null, 2));
+      // Also plant an unverified extra file; if verify_disk_files() ran before signature verification,
+      // stderr would complain about the extra file instead of Ed25519 signature failure!
+      await writeFile(path.join(tamperedFix.payloadDir, 'unverified-extra.bin'), 'should-not-be-scanned-first');
+
+      const badWorkDir = path.join(tmp, 'openssl3-tampered-work');
+      await mkdir(badWorkDir, { recursive: true });
+      const badRes = runPatchedSh(
+        `verify_staged_manifest "${tamperedFix.payloadDir}" "9.9.9" "darwin-arm64" "${badWorkDir}"`
+      );
+      assert.notEqual(badRes.status, 0, 'OpenSSL 3 path must reject tampered signature');
+      assert.match(
+        badRes.stderr,
+        /Ed25519 签名验证失败 \(openssl3\)/,
+        `OpenSSL 3 path must fail at Ed25519 verification before disk scan, got stderr: ${badRes.stderr}`
+      );
+      await assert.rejects(
+        () => lstat(path.join(badWorkDir, 'verified-files.txt')),
+        { code: 'ENOENT' },
+        'OpenSSL 3 path must not leave verified-files.txt when signature is invalid'
+      );
+      await assert.rejects(
+        () => lstat(path.join(badWorkDir, 'msg.bin')),
+        { code: 'ENOENT' },
+        'OpenSSL 3 path must clean up temporary msg.bin when signature is invalid'
+      );
     }
 
     // 2. Single-wrapper directory with sibling regular or hidden file is rejected by resolve_staged_payload_dir
@@ -1294,6 +1378,9 @@ test('install.sh rejects smuggled files/dotfiles/subdirs across all backends and
     // 3. Clean payload passes all backends, writes verified-files.txt, and deploy_verified_files copies only listed files
     const cleanFix = createSignedPayloadFixture(tmp, keyFile, '9.9.9', 'darwin-arm64');
     const cleanBackends = [
+      ...(opensslCheck.status === 0
+        ? [{ name: 'openssl3', cmd: (wd) => `verify_staged_manifest "${cleanFix.payloadDir}" "9.9.9" "darwin-arm64" "${wd}"` }]
+        : []),
       { name: 'node', cmd: (wd) => `verify_manifest_with_node "${cleanFix.payloadDir}" "9.9.9" "darwin-arm64" "${testPubKey}" "${wd}"` },
       { name: 'python3-direct', cmd: (wd) => `verify_manifest_with_python "${cleanFix.payloadDir}" "9.9.9" "darwin-arm64" "${testPubKey}" 0 "${wd}"` },
       { name: 'perl', cmd: (wd) => `verify_manifest_with_perl "${cleanFix.payloadDir}" "9.9.9" "darwin-arm64" "${testPubKey}" "${wd}"` },
@@ -1306,6 +1393,10 @@ test('install.sh rejects smuggled files/dotfiles/subdirs across all backends and
       assert.equal(res.status, 0, `install.sh ${b.name} clean verify failed: ${res.stderr}`);
       const listContent = (await readFile(path.join(wd, 'verified-files.txt'), 'utf8')).trim().split('\n');
       assert.deepEqual(listContent, ['agy-usage', 'hooks.json', 'manifest.json', 'mcp_config.json', 'plugin.json']);
+      if (b.name === 'openssl3') {
+        assert.match(res.stdout.trim(), /\bopenssl3$/);
+        await assert.rejects(() => lstat(path.join(wd, 'msg.bin')), { code: 'ENOENT' });
+      }
       verifiedListPath = path.join(wd, 'verified-files.txt');
     }
 
