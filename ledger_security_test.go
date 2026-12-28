@@ -212,10 +212,30 @@ func TestProtectedLedgersEncryptAndFailClosedOnTamper(t *testing.T) {
 		t.Fatalf("corrupted history.json was accepted instead of failing closed: %+v", hb.Pools)
 	}
 
-	// Rebuilding after tamper succeeds cleanly.
-	rebuilt := dirs.mergeAndPersistVerifiedCalls(account, map[string]call{callID: liveCall}, nil, now.Add(-time.Hour), now)
-	if len(rebuilt) != 1 {
-		t.Fatalf("expected rebuilt verified calls after tamper, got %+v", rebuilt)
+	// Tampered verified-calls.json must fail closed without overwriting the on-disk file.
+	tamperedVCPath := filepath.Join(dirs.data, verifiedCallsFile)
+	tamperedVCBytes, err := os.ReadFile(tamperedVCPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rebuilt, mergeErr := dirs.mergeAndPersistVerifiedCallsWithErr(context.Background(), account, map[string]call{callID: liveCall}, nil, now.Add(-time.Hour), now); mergeErr == nil || rebuilt != nil {
+		t.Fatalf("expected mergeAndPersistVerifiedCallsWithErr to fail closed on tampered file, got rebuilt=%+v err=%v", rebuilt, mergeErr)
+	}
+	afterTamperBytes, err := os.ReadFile(tamperedVCPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(tamperedVCBytes, afterTamperBytes) {
+		t.Fatal("tampered verified-calls.json was modified despite fail-closed error")
+	}
+
+	// Rebuilding succeeds cleanly only after explicitly removing the corrupted file.
+	if err := os.Remove(tamperedVCPath); err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := dirs.mergeAndPersistVerifiedCallsWithErr(context.Background(), account, map[string]call{callID: liveCall}, nil, now.Add(-time.Hour), now)
+	if err != nil || len(rebuilt) != 1 {
+		t.Fatalf("expected rebuilt verified calls after explicit remove, got rebuilt=%+v err=%v", rebuilt, err)
 	}
 	if vc, ok := dirs.loadVerifiedCalls(); !ok || len(vc.Calls) != 1 {
 		t.Fatalf("rebuilt verified-calls.json failed to reload: ok=%v book=%+v", ok, vc)

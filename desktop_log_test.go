@@ -2158,3 +2158,263 @@ func TestHashDesktopLogCompletePrefixOverlongTrailingPartialAndCompleteLines(t *
 		}
 	})
 }
+
+func TestAnchorsWritePathsFailClosedOnLoadErrors(t *testing.T) {
+	const otherAccount = "other@example.com"
+
+	seedMultiAccountAnchors := func(t *testing.T, dirs paths, now time.Time) (string, string, []byte) {
+		t.Helper()
+		writeDesktopProfile(t, dirs, account)
+		root := filepath.Join(dirs.roaming, "Antigravity")
+		writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-2*time.Minute), "resp-live-pre-0001"))
+
+		acctA := anchorBinding(account)
+		acctB := anchorBinding(otherAccount)
+		idA := digest("resp-seed-anchor-a")
+		idB := digest("resp-seed-anchor-b")
+		book := anchorBook{
+			Accounts: map[string]anchorAccount{
+				acctA: {
+					Proofs: map[string]desktopProof{
+						idA: {
+							Owner: digest(idA + account),
+							From:  now.Add(-10 * time.Minute).UnixNano(),
+							At:    now.Add(-9 * time.Minute).UnixNano(),
+							Until: now.Add(-8 * time.Minute).UnixNano(),
+						},
+					},
+				},
+				acctB: {
+					Proofs: map[string]desktopProof{
+						idB: {
+							Owner: digest(idB + otherAccount),
+							From:  now.Add(-10 * time.Minute).UnixNano(),
+							At:    now.Add(-9 * time.Minute).UnixNano(),
+							Until: now.Add(-8 * time.Minute).UnixNano(),
+						},
+					},
+				},
+			},
+		}
+		if err := dirs.saveAnchorsUnlocked(book); err != nil {
+			t.Fatalf("seed anchors.json: %v", err)
+		}
+		anchorPath := filepath.Join(dirs.data, anchorFile)
+		raw, err := os.ReadFile(anchorPath)
+		if err != nil {
+			t.Fatalf("read seeded anchors.json: %v", err)
+		}
+		return root, anchorPath, raw
+	}
+
+	makeDesktopCall := func(root, id string, now time.Time) map[string]call {
+		return map[string]call{
+			id: {
+				ID:          id,
+				Model:       "gemini-4-carbon",
+				DesktopRoot: root,
+				Began:       now.Add(-2 * time.Minute),
+				At:          now.Add(-time.Minute),
+				End:         now,
+				tokens:      tokens{Input: 1000, Output: 500},
+			},
+		}
+	}
+
+	assertAllThreeWritePathsFailAndPreserveBytes := func(t *testing.T, dirs paths, root, anchorPath string, wantBytes []byte, now time.Time) {
+		t.Helper()
+		if err := dirs.recordDesktopAtGuarded(context.Background(), root, nil, account, "conv-fail", 1, 0, "PreInvocation", now); err == nil {
+			t.Fatal("recordDesktopAtGuarded succeeded despite load error")
+		}
+		if err := dirs.persistDesktopProofsContext(context.Background(), account, makeDesktopCall(root, "resp-new-proof", now), now); err == nil {
+			t.Fatal("persistDesktopProofsContext succeeded despite load error")
+		}
+		if err := dirs.persistDesktopLogEntries(context.Background(), root, nil, account, anchorBinding(account), map[string]time.Time{"resp-new-log": now}, now); err == nil {
+			t.Fatal("persistDesktopLogEntries succeeded despite load error")
+		}
+		if wantBytes != nil {
+			gotBytes, err := os.ReadFile(anchorPath)
+			if err != nil {
+				t.Fatalf("anchors.json disappeared or became unreadable: %v", err)
+			}
+			if !bytes.Equal(wantBytes, gotBytes) {
+				t.Fatal("anchors.json bytes were modified despite fail-closed load error")
+			}
+		}
+	}
+
+	t.Run("transient_keystore_outage_preserves_multi_account_history", func(t *testing.T) {
+		setOutage := stubTransientKeyStoreOutage(t)
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		root, anchorPath, origBytes := seedMultiAccountAnchors(t, dirs, now)
+
+		setOutage(true)
+		assertAllThreeWritePathsFailAndPreserveBytes(t, dirs, root, anchorPath, origBytes, now)
+		setOutage(false)
+
+		// After recovery, all historical accounts must remain intact and new writes merge cleanly.
+		if err := dirs.persistDesktopProofsContext(context.Background(), account, makeDesktopCall(root, "resp-after-recovery", now), now); err != nil {
+			t.Fatalf("persistDesktopProofsContext after recovery failed: %v", err)
+		}
+		if err := dirs.persistDesktopLogEntries(context.Background(), root, nil, account, anchorBinding(account), map[string]time.Time{"resp-log-after-recovery": now}, now); err != nil {
+			t.Fatalf("persistDesktopLogEntries after recovery failed: %v", err)
+		}
+		if err := dirs.recordDesktopAtGuarded(context.Background(), root, nil, account, "conv-after-recovery", 1, 0, "PreInvocation", now); err != nil {
+			t.Fatalf("recordDesktopAtGuarded after recovery failed: %v", err)
+		}
+
+		book, _, _, err := dirs.loadAnchorsUnlocked()
+		if err != nil {
+			t.Fatalf("loadAnchorsUnlocked after recovery failed: %v", err)
+		}
+		acctA := book.Accounts[anchorBinding(account)]
+		acctB := book.Accounts[anchorBinding(otherAccount)]
+		if _, ok := acctA.Proofs[digest("resp-seed-anchor-a")]; !ok {
+			t.Fatal("original account A proof lost after transient outage")
+		}
+		if _, ok := acctA.Proofs[digest("resp-after-recovery")]; !ok {
+			t.Fatal("new proof from persistDesktopProofsContext missing after recovery")
+		}
+		if _, ok := acctA.Proofs[digest("resp-log-after-recovery")]; !ok {
+			t.Fatal("new proof from persistDesktopLogEntries missing after recovery")
+		}
+		if len(acctA.Pending) != 1 {
+			t.Fatalf("expected 1 pending invocation after recovery, got %d", len(acctA.Pending))
+		}
+		if _, ok := acctB.Proofs[digest("resp-seed-anchor-b")]; !ok {
+			t.Fatal("foreign account B proof lost after transient outage")
+		}
+	})
+
+	t.Run("corrupted_ciphertext_fails_closed_without_overwrite", func(t *testing.T) {
+		stubAuthenticatedSealer(t)
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		root, anchorPath, _ := seedMultiAccountAnchors(t, dirs, now)
+
+		flipLastByte(t, anchorPath)
+		tamperedBytes, err := os.ReadFile(anchorPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertAllThreeWritePathsFailAndPreserveBytes(t, dirs, root, anchorPath, tamperedBytes, now)
+	})
+
+	t.Run("io_read_failure_fails_closed_without_overwrite", func(t *testing.T) {
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			now := time.Now().Truncate(time.Second)
+			dirs := testPaths(t)
+			stubIdentity(t, account)
+			root, anchorPath, origBytes := seedMultiAccountAnchors(t, dirs, now)
+
+			if err := os.Chmod(anchorPath, 0000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(anchorPath, 0600) })
+
+			assertAllThreeWritePathsFailAndPreserveBytes(t, dirs, root, anchorPath, nil, now)
+
+			if err := os.Chmod(anchorPath, 0600); err != nil {
+				t.Fatal(err)
+			}
+			afterBytes, err := os.ReadFile(anchorPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(origBytes, afterBytes) {
+				t.Fatal("anchors.json bytes changed after chmod 0000 read failure")
+			}
+		}
+
+		// Cross-platform I/O read failure: file exceeding maxProtectedFileBytes.
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+		root := filepath.Join(dirs.roaming, "Antigravity")
+		writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-2*time.Minute), "resp-oversize-0001"))
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		anchorPath := filepath.Join(dirs.data, anchorFile)
+		oversized := bytes.Repeat([]byte("x"), maxProtectedFileBytes+16)
+		if err := os.WriteFile(anchorPath, oversized, 0600); err != nil {
+			t.Fatal(err)
+		}
+		assertAllThreeWritePathsFailAndPreserveBytes(t, dirs, root, anchorPath, oversized, now)
+	})
+
+	t.Run("empty_legacy_plaintext_returns_invalidStorage_and_fails_closed", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+		root := filepath.Join(dirs.roaming, "Antigravity")
+		writeDesktopLog(t, dirs, desktopResponseLine(now.Add(-2*time.Minute), "resp-empty-legacy-01"))
+		if err := os.MkdirAll(dirs.data, 0700); err != nil {
+			t.Fatal(err)
+		}
+		anchorPath := filepath.Join(dirs.data, anchorFile)
+		emptyPlain := []byte("{}")
+		if err := os.WriteFile(anchorPath, emptyPlain, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := dirs.loadAnchorsUnlocked(); !errors.Is(err, invalidStorage) || errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("loadAnchorsUnlocked on empty legacy plaintext = %v, want invalidStorage", err)
+		}
+		assertAllThreeWritePathsFailAndPreserveBytes(t, dirs, root, anchorPath, emptyPlain, now)
+	})
+
+	t.Run("concurrent_read_write_with_transient_outage", func(t *testing.T) {
+		setOutage := stubTransientKeyStoreOutage(t)
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		root, _, _ := seedMultiAccountAnchors(t, dirs, now)
+
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 12; i++ {
+				setOutage(i%2 == 0)
+				time.Sleep(time.Millisecond)
+			}
+			setOutage(false)
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				_ = dirs.loadAnchorsContext(context.Background())
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 8; i++ {
+				_ = dirs.persistDesktopProofsContext(context.Background(), account, makeDesktopCall(root, fmt.Sprintf("resp-conc-proof-%d", i), now), now)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 8; i++ {
+				_ = dirs.persistDesktopLogEntries(context.Background(), root, nil, account, anchorBinding(account), map[string]time.Time{fmt.Sprintf("resp-conc-log-%d", i): now}, now)
+			}
+		}()
+		wg.Wait()
+		setOutage(false)
+
+		book, _, _, err := dirs.loadAnchorsUnlocked()
+		if err != nil {
+			t.Fatalf("loadAnchorsUnlocked after concurrent test failed: %v", err)
+		}
+		if _, ok := book.Accounts[anchorBinding(account)].Proofs[digest("resp-seed-anchor-a")]; !ok {
+			t.Fatal("account A seed proof lost during concurrent transient outages")
+		}
+		if _, ok := book.Accounts[anchorBinding(otherAccount)].Proofs[digest("resp-seed-anchor-b")]; !ok {
+			t.Fatal("account B seed proof lost during concurrent transient outages")
+		}
+	})
+}
