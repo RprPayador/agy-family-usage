@@ -1260,4 +1260,156 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.equal(await find("#personal").isHidden(), true);
     assert.match(await find("#state").innerText(), /0\.4\.23.*0\.4\.22.*重启 Antigravity/);
   });
+
+  test(`${engine} renders adaptive 8-member heartbeat lanes aligned with trend chart and supports hover/keyboard tooltip`, async context => {
+    const t0 = start;
+    const activeSlotAt = t0 + 6 * hour;
+    const idleObsAt = t0 + 18 * hour;
+    const memberNames = ["陈明", "林雪", "周凯", "苏晴", "赵宇", "许诺", "唐薇", "沈默"];
+    const members = memberNames.map((name, idx) => {
+      const delta = 1.4 + idx * 0.35;
+      return {
+        name,
+        you: idx === 0,
+        usage: [{
+          pool: "Gemini",
+          at: now - 2 * minute,
+          input: delta * 0.6,
+          output: delta * 0.4,
+          cache: 0.2,
+          totalTokens: 12_000_000 + idx * 1_000_000,
+          timelineSource: "buckets",
+          timeline: [
+            { at: t0 + 2 * hour, usd: delta * 0.5, deltaUsd: delta * 0.5 },
+            { at: activeSlotAt, usd: delta * 1.6, deltaUsd: delta * 1.1 },
+            { at: now - 2 * minute, usd: delta * 2.2, deltaUsd: delta * 0.6 }
+          ],
+          unpriced: 0,
+          incomplete: false
+        }]
+      };
+    });
+    const eightMemberReport = {
+      group: "8人并发家庭",
+      now,
+      uploadAllowed: true,
+      pools: [{
+        name: "Gemini",
+        start: t0,
+        reset,
+        read: now - 2 * minute,
+        used: 44.5,
+        capacityX: 20,
+        estimate: 280.0,
+        observations: [
+          { at: t0, used: 0, usd: 0 },
+          { at: activeSlotAt, used: 22.0, usd: 24.0 },
+          { at: idleObsAt, used: 31.0, usd: 32.0 },
+          { at: now - 2 * minute, used: 44.5, usd: 48.0 }
+        ]
+      }],
+      members
+    };
+
+    const { find, capture } = await openPanel(context, engine, {
+      local: { ...local, version: "0.4.23" },
+      report: eightMemberReport,
+      personal: sample().personal
+    });
+
+    const assertHeartbeatAtWidth = async (width, label) => {
+      await capture(label, width, "light");
+      const stats = await find("main").evaluate(root => {
+        const trendSvg = root.querySelector("#familyTrend .svg-stage svg");
+        const hbStage = root.querySelector("#familyTrend .heartbeat-stage");
+        const hbSvg = hbStage?.querySelector("svg.heartbeat-svg");
+        if (!trendSvg || !hbStage || !hbSvg) return null;
+        const gridLine = trendSvg.querySelector("line.chart-grid");
+        const tracks = [...hbSvg.querySelectorAll("line.heartbeat-lane-track")];
+        const rects = [...hbSvg.querySelectorAll("rect")].map(r => {
+          const box = r.getBoundingClientRect();
+          return {
+            w: box.width,
+            h: box.height,
+            memberIdx: r.getAttribute("data-member-idx"),
+            isObs: r.classList.contains("heartbeat-obs-tick"),
+            opacity: parseFloat(r.getAttribute("opacity") || "1")
+          };
+        });
+        const vb = (hbSvg.getAttribute("viewBox") || "").trim().split(/\s+/).map(Number);
+        const svgRect = hbSvg.getBoundingClientRect();
+        return {
+          stageH: hbStage.getBoundingClientRect().height,
+          vbW: vb[2],
+          vbH: vb[3],
+          rectW: svgRect.width,
+          rectH: svgRect.height,
+          mainX1: parseFloat(gridLine.getAttribute("x1")),
+          mainX2: parseFloat(gridLine.getAttribute("x2")),
+          trackCount: tracks.length,
+          trackX1: tracks[0] ? parseFloat(tracks[0].getAttribute("x1")) : -1,
+          trackX2: tracks[0] ? parseFloat(tracks[0].getAttribute("x2")) : -1,
+          hasCursorLine: Boolean(hbSvg.querySelector("line.heartbeat-cursor")),
+          rects
+        };
+      });
+      assert.ok(stats, `${label}: trend and heartbeat SVGs must render`);
+      assert.equal(stats.trackCount, 8, `${label}: expected 8 lane tracks`);
+      assert.equal(stats.hasCursorLine, true, `${label}: expected <line class="heartbeat-cursor">`);
+      assert.ok(stats.stageH >= 70, `${label}: adaptive 8-member stage height (${stats.stageH}) must expand`);
+      assert.ok(Math.abs(stats.vbW - stats.rectW) <= 2, `${label}: hb viewBox width matches rendered`);
+      assert.ok(Math.abs(stats.vbH - stats.rectH) <= 2, `${label}: hb viewBox height matches rendered`);
+      const distortion = Math.abs((stats.vbW / stats.vbH) / (stats.rectW / stats.rectH) - 1);
+      assert.ok(distortion <= 0.03, `${label}: hb aspect distortion ${distortion} <= 3%`);
+      assert.ok(Math.abs(stats.trackX1 - stats.mainX1) <= 0.5, `${label}: heartbeat plotL aligns with main padL`);
+      assert.ok(Math.abs(stats.trackX2 - stats.mainX2) <= 0.5, `${label}: heartbeat plotR aligns with main padR`);
+
+      const distinctLanes = new Set(stats.rects.filter(r => r.memberIdx !== null).map(r => r.memberIdx));
+      assert.equal(distinctLanes.size, 8, `${label}: all 8 concurrent members must render in distinct lanes`);
+      const obsRects = stats.rects.filter(r => r.isObs);
+      assert.ok(obsRects.length >= 3, `${label}: system observation ticks must render`);
+      for (const r of obsRects) {
+        assert.ok(r.opacity > 0.5, `${label}: obs tick opacity ${r.opacity} must exceed 0.3`);
+      }
+      for (const r of stats.rects) {
+        assert.ok(r.w > 0 && r.w <= 4, `${label}: heartbeat rect width ${r.w} must be in (0, 4]`);
+        assert.ok(r.h >= 1.4, `${label}: heartbeat rect height ${r.h} must stay positive and visible`);
+      }
+    };
+
+    await assertHeartbeatAtWidth(1600, "v7-heartbeat-8m-1600-light");
+    await assertHeartbeatAtWidth(380, "v7-heartbeat-8m-380-light");
+    await assertHeartbeatAtWidth(1040, "v7-heartbeat-8m-1040-light");
+
+    // Hover over an active member tick and verify tooltip + main readout sync
+    const hbStage = find("#familyTrend .heartbeat-stage");
+    const hoverTarget = await find("main").evaluate(root => {
+      const stage = root.querySelector("#familyTrend .heartbeat-stage");
+      const stageBox = stage.getBoundingClientRect();
+      const firstMemberTick = stage.querySelector('rect[data-member-idx="0"]');
+      const tickBox = firstMemberTick.getBoundingClientRect();
+      return {
+        x: Math.round(tickBox.left - stageBox.left + tickBox.width / 2),
+        y: Math.round(stageBox.height / 2)
+      };
+    });
+    const initialReadout = await find("#familyTrend .trend-readout").innerText();
+    await hbStage.hover({ position: hoverTarget });
+    const hbTip = find("#familyTrend .heartbeat-tip");
+    await hbTip.waitFor({ state: "visible" });
+    const tipText = await hbTip.innerText();
+    assert.match(tipText, /陈明/, "heartbeat tooltip should list active member");
+    assert.match(tipText, /\+\$/, "heartbeat tooltip should show member delta USD");
+    const syncedReadout = await find("#familyTrend .trend-readout").innerText();
+    assert.notEqual(syncedReadout, initialReadout, "heartbeat hover should sync main trend readout");
+
+    // Keyboard navigation and Escape dismiss
+    await hbStage.focus();
+    await hbStage.press("Home");
+    assert.equal(await hbStage.getAttribute("aria-valuenow"), "1");
+    await hbStage.press("ArrowRight");
+    assert.equal(await hbStage.getAttribute("aria-valuenow"), "2");
+    await hbStage.press("Escape");
+    assert.equal(await hbTip.isHidden(), true, "Escape should hide heartbeat tooltip");
+  });
 }
