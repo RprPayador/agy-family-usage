@@ -100,6 +100,9 @@ func (dirs paths) readReport(withPersonal bool) panelResult {
 	// Reuse fresh cached quota.json (<2 min for same login/membership) without
 	// spawning `agy usage`; otherwise run localQuota concurrently with /v1/check.
 	qc, haveFreshQuota := dirs.readCachedQuota(member, login, quotaCacheTTL)
+	if haveFreshQuota && cachedQuotaHasExpiredPool([]byte(qc.Raw), login, member.Permit, qc.At, time.Now().UnixMilli()) {
+		haveFreshQuota = false
+	}
 	var quotaCh chan quotaCache
 	var qCancel context.CancelFunc
 	if !haveFreshQuota {

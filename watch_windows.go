@@ -17,6 +17,15 @@ func writeWatchPID(handle lockHandle, text string) {
 	_ = windows.WriteFile(handle, data, &written, nil)
 }
 
+func matchWindowsAgyProcess(exeName string) bool {
+	switch strings.ToLower(strings.TrimSpace(exeName)) {
+	case "agy.exe", "antigravity.exe", "orca.exe", "orcad.exe", "acp-server.exe":
+		return true
+	default:
+		return false
+	}
+}
+
 func agyRunning() bool {
 	list, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
@@ -30,8 +39,7 @@ func agyRunning() bool {
 		return false
 	}
 	for err = windows.Process32First(list, &entry); err == nil; err = windows.Process32Next(list, &entry) {
-		name := strings.ToLower(windows.UTF16ToString(entry.ExeFile[:]))
-		if name != "agy.exe" && name != "antigravity.exe" {
+		if !matchWindowsAgyProcess(windows.UTF16ToString(entry.ExeFile[:])) {
 			continue
 		}
 		var session uint32
