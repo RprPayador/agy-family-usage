@@ -365,12 +365,18 @@ func (dirs paths) cliDirsWithDiag(since time.Time) ([]string, int) {
 		}
 	}
 	roots := []string{filepath.Join(gemini, "sessions")}
+	addRoot := func(root string) {
+		if !slices.ContainsFunc(roots, func(other string) bool { return pathEqual(root, other) }) {
+			roots = append(roots, root)
+		}
+	}
 	var orcaBases []string
 	for _, raw := range []string{
 		filepath.Join(dirs.roaming, "orca"),
 		filepath.Join(dirs.roaming, "orca-dev"),
 		filepath.Join(dirs.home, ".orca"),
 		filepath.Join(dirs.home, ".orca-dev"),
+		os.Getenv("ORCA_USER_DATA"),
 		os.Getenv("ORCA_USER_DATA_PATH"),
 		os.Getenv("ORCA_DEV_USER_DATA_PATH"),
 	} {
@@ -387,9 +393,7 @@ func (dirs paths) cliDirsWithDiag(since time.Time) ([]string, int) {
 			continue
 		}
 		if sessionsRoot := filepath.Join(base, "agy-sessions"); isRegularDir(sessionsRoot) {
-			if !slices.ContainsFunc(roots, func(other string) bool { return pathEqual(sessionsRoot, other) }) {
-				roots = append(roots, sessionsRoot)
-			}
+			addRoot(sessionsRoot)
 		}
 		for _, parent := range []string{"antigravity-agy-chat", "antigravity-chat"} {
 			parentDir := filepath.Join(base, parent)
@@ -401,6 +405,25 @@ func (dirs paths) cliDirsWithDiag(since time.Time) ([]string, int) {
 				continue
 			}
 			addFixed(acpDir)
+		}
+		if profilesRoot := filepath.Join(base, "antigravity-profiles"); isRegularDir(profilesRoot) {
+			entries, _ := os.ReadDir(profilesRoot)
+			for _, entry := range entries {
+				name := entry.Name()
+				if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || strings.HasPrefix(name, ".login-") {
+					continue
+				}
+				profileDir := filepath.Join(profilesRoot, name)
+				if !isRegularDir(profileDir) {
+					continue
+				}
+				if cliDir := filepath.Join(profileDir, "antigravity-cli"); isRegularDir(cliDir) {
+					addFixed(cliDir)
+				}
+				if profileSessions := filepath.Join(profileDir, "sessions"); isRegularDir(profileSessions) {
+					addRoot(profileSessions)
+				}
+			}
 		}
 	}
 	for _, t3Base := range []string{os.Getenv("T3CODE_HOME"), filepath.Join(dirs.home, ".t3")} {
@@ -439,11 +462,11 @@ func (dirs paths) cliDirsWithDiag(since time.Time) ([]string, int) {
 			if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 				continue
 			}
-			if index == 0 {
-				brainInfo, brainErr := os.Stat(filepath.Join(slot, "brain"))
-				if brainErr != nil || !brainInfo.IsDir() {
-					continue
-				}
+			if index == 0 &&
+				!isRegularDir(filepath.Join(slot, "brain")) &&
+				!isRegularDir(filepath.Join(slot, "conversations")) &&
+				!isRegularDir(filepath.Join(slot, "log")) {
+				continue
 			}
 			if slices.ContainsFunc(fixed, func(other string) bool { return pathEqual(slot, other) }) {
 				continue
