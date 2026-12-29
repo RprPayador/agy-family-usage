@@ -426,6 +426,168 @@ func TestCLIDirsOrcaAndOrcadDiscoveryDedupAndSymlinkRejection(t *testing.T) {
 	}
 }
 
+func TestCLIDirsOrcaUserDataIsolatedProfilesAndEarlyFallbackSlots(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	// 1. Headless orcad custom root via ORCA_USER_DATA (with duplicate via ORCA_USER_DATA_PATH).
+	customOrca := t.TempDir()
+	t.Setenv("ORCA_USER_DATA", customOrca)
+	t.Setenv("ORCA_USER_DATA_PATH", filepath.Join(customOrca, "."))
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+
+	customSessionSlot := filepath.Join(customOrca, "agy-sessions", "slot-custom-env")
+	customManagedACP := filepath.Join(customOrca, "antigravity-chat", "antigravity-acp")
+
+	// 2. Isolated account profiles under <orcaBase>/antigravity-profiles/<accountId>.
+	profilesRoot := filepath.Join(customOrca, "antigravity-profiles")
+	profileCLI := filepath.Join(profilesRoot, "acct-alpha", "antigravity-cli")
+	profileSessionSlot := filepath.Join(profilesRoot, "acct-alpha", "sessions", "slot-profile-fallback")
+
+	// Entries that MUST be skipped under antigravity-profiles.
+	loginTmpCLI := filepath.Join(profilesRoot, ".login-temp123", "antigravity-cli")
+	selectedHostFile := filepath.Join(profilesRoot, "selected-host")
+
+	for _, dir := range []string{customSessionSlot, customManagedACP, profileCLI, profileSessionSlot, loginTmpCLI} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(selectedHostFile, []byte("acct-alpha"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlinked profile dir and symlinked antigravity-cli/sessions dirs that MUST be rejected.
+	symlinkTarget := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(symlinkTarget, "antigravity-cli"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(symlinkTarget, "slot-linked"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	symlinkProfile := filepath.Join(profilesRoot, "acct-symlink")
+	symlinkBetaDir := filepath.Join(profilesRoot, "acct-beta")
+	symlinkBetaCLI := filepath.Join(symlinkBetaDir, "antigravity-cli")
+	symlinkBetaSessions := filepath.Join(symlinkBetaDir, "sessions")
+	if err := os.MkdirAll(symlinkBetaDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	symlinksCreated := true
+	if err := os.Symlink(symlinkTarget, symlinkProfile); err != nil {
+		symlinksCreated = false
+		t.Logf("skipping symlink assertions (os.Symlink unavailable): %v", err)
+	} else {
+		if err := os.Symlink(filepath.Join(symlinkTarget, "antigravity-cli"), symlinkBetaCLI); err != nil {
+			symlinksCreated = false
+		}
+		if err := os.Symlink(symlinkTarget, symlinkBetaSessions); err != nil {
+			symlinksCreated = false
+		}
+	}
+
+	// 3. ~/.gemini/sessions/* early cross-drive fallback slots.
+	geminiSessions := filepath.Join(dirs.home, ".gemini", "sessions")
+	slotOnlyLog := filepath.Join(geminiSessions, "hash-only-log")
+	slotOnlyConv := filepath.Join(geminiSessions, "hash-only-conv")
+	slotOnlyBrain := filepath.Join(geminiSessions, "hash-only-brain")
+	slotEmpty := filepath.Join(geminiSessions, "hash-empty")
+	slotFileSubdirs := filepath.Join(geminiSessions, "hash-file-subdirs")
+	slotSymlinkSubdirs := filepath.Join(geminiSessions, "hash-symlink-subdirs")
+	slotItselfSymlink := filepath.Join(geminiSessions, "hash-symlink-slot")
+
+	for _, dir := range []string{
+		filepath.Join(slotOnlyLog, "log"),
+		filepath.Join(slotOnlyConv, "conversations"),
+		filepath.Join(slotOnlyBrain, "brain"),
+		slotEmpty,
+		slotFileSubdirs,
+		slotSymlinkSubdirs,
+	} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, sub := range []string{"brain", "conversations", "log"} {
+		if err := os.WriteFile(filepath.Join(slotFileSubdirs, sub), []byte("not-a-dir"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if symlinksCreated {
+		for _, sub := range []string{"brain", "conversations", "log"} {
+			if err := os.Symlink(symlinkTarget, filepath.Join(slotSymlinkSubdirs, sub)); err != nil {
+				symlinksCreated = false
+			}
+		}
+		if err := os.Symlink(slotOnlyLog, slotItselfSymlink); err != nil {
+			symlinksCreated = false
+		}
+	}
+
+	got := dirs.cliDirs()
+	containsFold := func(target string) int {
+		count := 0
+		for _, item := range got {
+			if strings.EqualFold(item, target) {
+				count++
+			}
+		}
+		return count
+	}
+
+	for _, want := range []string{
+		customSessionSlot,
+		customManagedACP,
+		profileCLI,
+		profileSessionSlot,
+		slotOnlyLog,
+		slotOnlyConv,
+		slotOnlyBrain,
+	} {
+		if n := containsFold(want); n != 1 {
+			t.Fatalf("expected %q exactly once in cliDirs(), got count=%d all=%v", want, n, got)
+		}
+	}
+
+	for _, forbidden := range []string{loginTmpCLI, selectedHostFile, slotEmpty, slotFileSubdirs} {
+		if n := containsFold(forbidden); n != 0 {
+			t.Fatalf("expected %q to be excluded by cliDirs(), got %v", forbidden, got)
+		}
+	}
+	if symlinksCreated {
+		for _, forbidden := range []string{
+			filepath.Join(symlinkProfile, "antigravity-cli"),
+			symlinkBetaCLI,
+			filepath.Join(symlinkBetaSessions, "slot-linked"),
+			slotSymlinkSubdirs,
+			slotItselfSymlink,
+		} {
+			if n := containsFold(forbidden); n != 0 {
+				t.Fatalf("expected symlink path %q to be rejected by cliDirs(), got %v", forbidden, got)
+			}
+		}
+	}
+
+	// Verify end-to-end evidence() collects logs and steps from isolated profiles and early fallback slots.
+	writeLog(t, profileCLI, account, "resp-profile-cli-0001")
+	writeStep(t, profileCLI, "conv-profile-cli", "resp-profile-cli-0001", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 1100, Output: 210})
+
+	writeLog(t, profileSessionSlot, account, "resp-profile-sess-0002")
+	writeStep(t, profileSessionSlot, "conv-profile-sess", "resp-profile-sess-0002", "gemini-4-carbon-d", now.Add(-9*time.Minute), tokens{Input: 1200, Output: 220})
+
+	writeLog(t, slotOnlyLog, account, "resp-fallback-log-0003")
+	writeStep(t, slotOnlyLog, "conv-fallback-log", "resp-fallback-log-0003", "gemini-4-helium-d", now.Add(-8*time.Minute), tokens{Input: 1300, Output: 230})
+
+	calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	if len(skips) != 0 {
+		t.Fatalf("unexpected skips: %v", skips)
+	}
+	for _, id := range []string{"resp-profile-cli-0001", "resp-profile-sess-0002", "resp-fallback-log-0003"} {
+		if _, ok := calls[id]; !ok {
+			t.Fatalf("expected evidence() to collect %s, got %+v", id, calls)
+		}
+	}
+}
+
 func TestStepsFingerprintCacheHitAndInvalidation(t *testing.T) {
 	globalStepDBCache.clear()
 	now := time.Now().Truncate(time.Second)

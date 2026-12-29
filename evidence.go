@@ -314,12 +314,18 @@ func (dirs paths) cliDirs() []string {
 		}
 	}
 	roots := []string{filepath.Join(gemini, "sessions")}
+	addRoot := func(root string) {
+		if !slices.ContainsFunc(roots, func(other string) bool { return pathEqual(root, other) }) {
+			roots = append(roots, root)
+		}
+	}
 	var orcaBases []string
 	for _, raw := range []string{
 		filepath.Join(dirs.roaming, "orca"),
 		filepath.Join(dirs.roaming, "orca-dev"),
 		filepath.Join(dirs.home, ".orca"),
 		filepath.Join(dirs.home, ".orca-dev"),
+		os.Getenv("ORCA_USER_DATA"),
 		os.Getenv("ORCA_USER_DATA_PATH"),
 		os.Getenv("ORCA_DEV_USER_DATA_PATH"),
 	} {
@@ -336,9 +342,7 @@ func (dirs paths) cliDirs() []string {
 			continue
 		}
 		if sessionsRoot := filepath.Join(base, "agy-sessions"); isRegularDir(sessionsRoot) {
-			if !slices.ContainsFunc(roots, func(other string) bool { return pathEqual(sessionsRoot, other) }) {
-				roots = append(roots, sessionsRoot)
-			}
+			addRoot(sessionsRoot)
 		}
 		for _, parent := range []string{"antigravity-agy-chat", "antigravity-chat"} {
 			parentDir := filepath.Join(base, parent)
@@ -351,6 +355,25 @@ func (dirs paths) cliDirs() []string {
 			}
 			addUnique(acpDir)
 		}
+		if profilesRoot := filepath.Join(base, "antigravity-profiles"); isRegularDir(profilesRoot) {
+			entries, _ := os.ReadDir(profilesRoot)
+			for _, entry := range entries {
+				name := entry.Name()
+				if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || strings.HasPrefix(name, ".login-") {
+					continue
+				}
+				profileDir := filepath.Join(profilesRoot, name)
+				if !isRegularDir(profileDir) {
+					continue
+				}
+				if cliDir := filepath.Join(profileDir, "antigravity-cli"); isRegularDir(cliDir) {
+					addUnique(cliDir)
+				}
+				if profileSessions := filepath.Join(profileDir, "sessions"); isRegularDir(profileSessions) {
+					addRoot(profileSessions)
+				}
+			}
+		}
 	}
 	for index, root := range roots {
 		entries, _ := os.ReadDir(root)
@@ -359,11 +382,14 @@ func (dirs paths) cliDirs() []string {
 				continue
 			}
 			slot := filepath.Join(root, entry.Name())
-			if index == 0 {
-				info, err := os.Stat(filepath.Join(slot, "brain"))
-				if err != nil || !info.IsDir() {
-					continue
-				}
+			if !isRegularDir(slot) {
+				continue
+			}
+			if index == 0 &&
+				!isRegularDir(filepath.Join(slot, "brain")) &&
+				!isRegularDir(filepath.Join(slot, "conversations")) &&
+				!isRegularDir(filepath.Join(slot, "log")) {
+				continue
 			}
 			addUnique(slot)
 		}

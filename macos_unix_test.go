@@ -97,9 +97,21 @@ func TestUnixAgyProcessMatchingAndCandidates(t *testing.T) {
 		"/opt/homebrew/bin/agy acp",
 		"/usr/local/bin/agy usage --output-format json",
 		"agy",
+		"antigravity",
+		"orca",
+		"orcad --port 8080",
+		"/usr/local/bin/orcad --data /tmp/orca",
+		"/usr/local/bin/acp-server --stdio",
+		"acp-server",
 		"/Applications/Antigravity.app/Contents/MacOS/Antigravity --lang=zh-CN",
 		"/Applications/Antigravity.app/Contents/MacOS/Electron",
 		"/Users/tester/Applications/Antigravity - Insiders.app/Contents/MacOS/Antigravity",
+		"/Applications/Orca.app/Contents/MacOS/Orca",
+		"/Users/foo bar/Applications/Orca.app/Contents/MacOS/Orca --headless",
+		"/Users/foo bar/.gemini/bin/agy acp",
+		"/Users/foo bar/bin/orcad --host 127.0.0.1",
+		"/Users/foo bar/bin/acp-server",
+		"/Users/foo bar/agy/bin/agy acp",
 	} {
 		if !matchUnixAgyProcess(wantTrue) {
 			t.Errorf("expected matchUnixAgyProcess(%q) == true", wantTrue)
@@ -109,8 +121,18 @@ func TestUnixAgyProcessMatchingAndCandidates(t *testing.T) {
 		"",
 		"/Users/tester/.gemini/config/plugins/agy-usage/agy-usage watch",
 		"./agy-usage mcp",
+		"/Users/foo bar/bin/agy-usage watch",
 		"/Users/tester/Library/Application Support/agy-family-usage/plugin-updates/agy-0.4.16-0123456789abcdef watch",
 		"/usr/bin/python3 script.py",
+		"python3 orca.py",
+		"python3 script.py --orca",
+		"vim orca",
+		"/usr/bin/vim /Users/tester/orca",
+		"/bin/sh -c /usr/local/bin/orcad",
+		"/usr/bin/cat ./orca",
+		"/usr/local/bin/orca-helper --daemon",
+		"/usr/local/bin/orca-monitor",
+		"/Users/foo bar/bin/orca-helper",
 	} {
 		if matchUnixAgyProcess(wantFalse) {
 			t.Errorf("expected matchUnixAgyProcess(%q) == false", wantFalse)
