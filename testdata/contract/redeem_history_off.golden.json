@@ -1,0 +1,10 @@
+{
+  "permit": {
+    "code": "4444444444444444",
+    "from": 1798163519000,
+    "fullLedger": false,
+    "salt": "3333333333333333333333333333333333333333333333333333333333333333",
+    "until": 1798969046000
+  },
+  "upload": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+}

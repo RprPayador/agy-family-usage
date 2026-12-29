@@ -266,7 +266,7 @@ func TestDecodeResponsePreservesRetainedAndAutoUpgrade(t *testing.T) {
 		}
 	})
 
-	t.Run("autoUpgrade_tristate_decoding", func(t *testing.T) {
+	t.Run("policy_autoUpgrade_tristate_decoding", func(t *testing.T) {
 		cases := []struct {
 			name    string
 			payload string
@@ -275,23 +275,23 @@ func TestDecodeResponsePreservesRetainedAndAutoUpgrade(t *testing.T) {
 		}{
 			{
 				name:    "omitted",
-				payload: `{"group":"g","now":1766133480000,"uploadAllowed":true,"pools":[],"members":[]}`,
+				payload: `{"intervalSeconds":300,"uploadAllowed":true}`,
 				wantNil: true,
 			},
 			{
 				name:    "true",
-				payload: `{"group":"g","now":1766133480000,"uploadAllowed":true,"autoUpgrade":true,"pools":[],"members":[]}`,
+				payload: `{"intervalSeconds":300,"uploadAllowed":true,"autoUpgrade":true}`,
 				wantVal: true,
 			},
 			{
 				name:    "false",
-				payload: `{"group":"g","now":1766133480000,"uploadAllowed":true,"autoUpgrade":false,"pools":[],"members":[]}`,
+				payload: `{"intervalSeconds":300,"uploadAllowed":true,"autoUpgrade":false}`,
 				wantVal: false,
 			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				var got familyReport
+				var got clientPolicy
 				if !decodeResponse([]byte(tc.payload), &got) {
 					t.Fatalf("decodeResponse failed for %s", tc.name)
 				}
@@ -305,6 +305,18 @@ func TestDecodeResponsePreservesRetainedAndAutoUpgrade(t *testing.T) {
 					t.Fatalf("got AutoUpgrade = %v, want %v", got.AutoUpgrade, tc.wantVal)
 				}
 			})
+		}
+		// familyReport must remain tolerant if a server ever sends autoUpgrade, without binding or re-emitting it.
+		var rep familyReport
+		if !decodeResponse([]byte(`{"group":"g","now":1766133480000,"uploadAllowed":true,"autoUpgrade":false,"pools":[],"members":[]}`), &rep) {
+			t.Fatalf("familyReport decodeResponse should tolerate unknown autoUpgrade")
+		}
+		encoded, err := json.Marshal(rep)
+		if err != nil {
+			t.Fatalf("marshal familyReport: %v", err)
+		}
+		if strings.Contains(string(encoded), `"autoUpgrade"`) {
+			t.Fatalf("familyReport must not re-emit ghost field autoUpgrade: %s", encoded)
 		}
 	})
 }

@@ -736,20 +736,22 @@ func TestEstimateMetaHeaderAndReportRoundTrip(t *testing.T) {
 	grant := testPermit(now)
 
 	var mu sync.Mutex
-	seenHeaders := map[string][]string{}
+	seenEstimateMeta := map[string][]string{}
+	seenEarlyReset := map[string][]string{}
+	seenDevices := map[string][]string{}
+	seenLimits := map[string][]string{}
 	includeMeta := true
 
 	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		mu.Lock()
 		key := req.URL.Path
 		if req.URL.Path == "/v1/check" && req.Header.Get("Accept") == reportMediaType {
-			if req.Header.Get("X-Magpie-Family-Limits") == "1" {
-				key = "/v1/check:panel"
-			} else {
-				key = "/v1/check:report"
-			}
+			key = "/v1/check:report"
 		}
-		seenHeaders[key] = append(seenHeaders[key], req.Header.Get(hdrEstimateMeta))
+		seenEstimateMeta[key] = append(seenEstimateMeta[key], req.Header.Get(hdrEstimateMeta))
+		seenEarlyReset[key] = append(seenEarlyReset[key], req.Header.Get(hdrEarlyReset))
+		seenDevices[key] = append(seenDevices[key], req.Header.Get("X-Magpie-Family-Devices"))
+		seenLimits[key] = append(seenLimits[key], req.Header.Get("X-Magpie-Family-Limits"))
 		withMeta := includeMeta
 		mu.Unlock()
 
@@ -813,12 +815,12 @@ func TestEstimateMetaHeaderAndReportRoundTrip(t *testing.T) {
 		},
 	}
 
-	// 1. /v1/usage must send X-Magpie-Family-Estimate-Meta: 1
+	// 1. /v1/usage must NOT send redundant X-Magpie-Family-Estimate-Meta
 	snap := snapshot{Basis: basis, At: now.UnixMilli(), Windows: []window{}}
 	if err := member.post(t.Context(), "/v1/usage", member.Upload, &snap, nil); err != nil {
 		t.Fatalf("post /v1/usage failed: %v", err)
 	}
-	// 2. /v1/check (permit) must send X-Magpie-Family-Estimate-Meta: 1
+	// 2. /v1/check (permit) must NOT send redundant X-Magpie-Family-Estimate-Meta
 	if err := member.check(t.Context()); err != nil {
 		t.Fatalf("check /v1/check failed: %v", err)
 	}
@@ -895,15 +897,29 @@ func TestEstimateMetaHeaderAndReportRoundTrip(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	for _, pathKey := range []string{"/v1/usage", "/v1/check", "/v1/check:report", "/v1/check:panel"} {
-		vals := seenHeaders[pathKey]
+	for _, nonReportPath := range []string{"/v1/usage", "/v1/check"} {
+		vals := seenEstimateMeta[nonReportPath]
 		if len(vals) == 0 {
-			t.Fatalf("no request recorded for %s", pathKey)
+			t.Fatalf("no request recorded for %s", nonReportPath)
 		}
 		for _, v := range vals {
-			if v != "1" {
-				t.Fatalf("path %s sent %s=%q, want \"1\"", pathKey, hdrEstimateMeta, v)
+			if v != "" {
+				t.Fatalf("non-report path %s sent %s=%q, want empty", nonReportPath, hdrEstimateMeta, v)
 			}
+		}
+	}
+	reportVals := seenEstimateMeta["/v1/check:report"]
+	if len(reportVals) < 3 {
+		t.Fatalf("expected >= 3 report requests (report, panelReport, readReport, legacy), got %d", len(reportVals))
+	}
+	for i := range reportVals {
+		if seenEstimateMeta["/v1/check:report"][i] != "1" ||
+			seenEarlyReset["/v1/check:report"][i] != "1" ||
+			seenDevices["/v1/check:report"][i] != "1" ||
+			seenLimits["/v1/check:report"][i] != "1" {
+			t.Fatalf("report request %d missing unified capability headers: estimateMeta=%q earlyReset=%q devices=%q limits=%q",
+				i, seenEstimateMeta["/v1/check:report"][i], seenEarlyReset["/v1/check:report"][i],
+				seenDevices["/v1/check:report"][i], seenLimits["/v1/check:report"][i])
 		}
 	}
 }
@@ -2125,7 +2141,7 @@ func TestServerResponseForwardCompatibilityContract(t *testing.T) {
 		t.Fatalf("check permit with unknown fields failed: %v", err)
 	}
 
-	// 3. /v1/check (standard report) with unknown fields + deviceCount + effectiveUsageSince succeeds.
+	// 3. /v1/check (standard report) with unknown fields + deviceCount succeeds.
 	rep, err := member.report(t.Context())
 	if err != nil {
 		t.Fatalf("report with unknown fields failed: %v", err)
@@ -2133,19 +2149,19 @@ func TestServerResponseForwardCompatibilityContract(t *testing.T) {
 	if rep.Group != "ContractGroup" || len(rep.Members) != 1 || len(rep.Members[0].Usage) != 1 {
 		t.Fatalf("unexpected report shape: %+v", rep)
 	}
-	if rep.Members[0].DeviceCount != 3 || rep.Members[0].EffectiveUsageSince != effectiveSince {
-		t.Fatalf("memberRow fields not decoded: deviceCount=%d effectiveUsageSince=%d", rep.Members[0].DeviceCount, rep.Members[0].EffectiveUsageSince)
+	if rep.Members[0].DeviceCount != 3 {
+		t.Fatalf("memberRow.DeviceCount not decoded: got %d, want 3", rep.Members[0].DeviceCount)
 	}
 	if rep.Members[0].Usage[0].DeviceCount != 2 {
 		t.Fatalf("memberUse.DeviceCount not decoded: got %d, want 2", rep.Members[0].Usage[0].DeviceCount)
 	}
 
-	// 4. /v1/check (panel report) with unknown fields + deviceCount + effectiveUsageSince succeeds.
+	// 4. /v1/check (panel report) with unknown fields + deviceCount succeeds.
 	panelRep, err := member.panelReport(t.Context())
 	if err != nil {
 		t.Fatalf("panelReport with unknown fields failed: %v", err)
 	}
-	if panelRep.Members[0].DeviceCount != 3 || panelRep.Members[0].EffectiveUsageSince != effectiveSince ||
+	if panelRep.Members[0].DeviceCount != 3 ||
 		panelRep.Members[0].Usage[0].DeviceCount != 2 || panelRep.Limits["Gemini"].CapacityX != 20 {
 		t.Fatalf("unexpected panelReport decoded fields: %+v", panelRep)
 	}
@@ -2156,13 +2172,13 @@ func TestServerResponseForwardCompatibilityContract(t *testing.T) {
 		t.Fatalf("policy with unknown fields failed: err=%v pol=%+v", err, pol)
 	}
 
-	// 6. Zero values for DeviceCount and EffectiveUsageSince are omitted via omitempty.
+	// 6. Zero values for DeviceCount are omitted via omitempty.
 	zeroRow := memberRow{Name: "Zero", Usage: []memberUse{{Pool: "Gemini", At: now.UnixMilli()}}}
 	marshaled, err := json.Marshal(zeroRow)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(marshaled), "deviceCount") || strings.Contains(string(marshaled), "effectiveUsageSince") {
+	if strings.Contains(string(marshaled), "deviceCount") {
 		t.Fatalf("zero optional fields should be omitted on marshal: %s", marshaled)
 	}
 
