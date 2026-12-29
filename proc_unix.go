@@ -30,7 +30,10 @@ func spawnWatch() {
 func agyExeCandidates(dirs paths) []string {
 	var list []string
 	if dirs.home != "" {
-		list = append(list, filepath.Join(dirs.home, ".local", "bin", "agy"))
+		list = append(list,
+			filepath.Join(dirs.home, ".local", "bin", "agy"),
+			filepath.Join(dirs.home, ".gemini", "bin", "agy"),
+		)
 	}
 	if runtime.GOOS == "darwin" {
 		list = append(list,

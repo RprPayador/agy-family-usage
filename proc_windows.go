@@ -43,6 +43,9 @@ func (dirs paths) findAgyExe() string {
 		if exe := filepath.Join(dirs.home, ".local", "bin", "agy.exe"); isRegular(exe) {
 			return exe
 		}
+		if exe := filepath.Join(dirs.home, ".gemini", "bin", "agy.exe"); isRegular(exe) {
+			return exe
+		}
 	}
 	return ""
 }
