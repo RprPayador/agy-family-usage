@@ -32,6 +32,40 @@ func processAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
+func isUnixAgyExeName(name string) bool {
+	switch name {
+	case "agy", "antigravity", "orca", "orcad", "acp-server":
+		return true
+	default:
+		return false
+	}
+}
+
+// looksLikeSingleUnixPathPrefix reports whether prefix before "/<exe>" can be a
+// single absolute executable directory path (possibly containing spaces) rather
+// than a separate command followed by path or flag arguments.
+func looksLikeSingleUnixPathPrefix(prefix string) bool {
+	for i := 0; i < len(prefix); i++ {
+		if prefix[i] != ' ' && prefix[i] != '\t' {
+			continue
+		}
+		rest := prefix[i+1:]
+		if rest == "" {
+			return false
+		}
+		if rest[0] == '/' {
+			return false
+		}
+		if rest[0] == '-' && (len(rest) == 1 || (rest[1] != ' ' && rest[1] != '\t')) {
+			return false
+		}
+		if rest == "." || rest == ".." || strings.HasPrefix(rest, "./") || strings.HasPrefix(rest, "../") {
+			return false
+		}
+	}
+	return true
+}
+
 func matchUnixAgyProcess(args string) bool {
 	trimmed := strings.TrimSpace(args)
 	if trimmed == "" {
@@ -42,15 +76,36 @@ func matchUnixAgyProcess(args string) bool {
 		return false
 	}
 	if strings.Contains(trimmed, "/Antigravity.app/Contents/MacOS/") ||
-		strings.Contains(trimmed, "/Antigravity - Insiders.app/Contents/MacOS/") {
+		strings.Contains(trimmed, "/Antigravity - Insiders.app/Contents/MacOS/") ||
+		strings.Contains(trimmed, "/Orca.app/Contents/MacOS/") {
 		return true
 	}
-	exe := trimmed
-	if idx := strings.IndexAny(trimmed, " \t"); idx >= 0 {
-		exe = trimmed[:idx]
+	exe := lower
+	if idx := strings.IndexAny(lower, " \t"); idx >= 0 {
+		exe = lower[:idx]
 	}
-	base := strings.ToLower(filepath.Base(exe))
-	return base == "agy" || base == "antigravity"
+	if isUnixAgyExeName(filepath.Base(exe)) {
+		return true
+	}
+	if strings.HasPrefix(lower, "/") {
+		for _, name := range []string{"agy", "antigravity", "orca", "orcad", "acp-server"} {
+			needle := "/" + name
+			for offset := 0; offset < len(lower); {
+				rel := strings.Index(lower[offset:], needle)
+				if rel < 0 {
+					break
+				}
+				pos := offset + rel
+				end := pos + len(needle)
+				if (end == len(lower) || lower[end] == ' ' || lower[end] == '\t') &&
+					looksLikeSingleUnixPathPrefix(lower[:pos]) {
+					return true
+				}
+				offset = pos + 1
+			}
+		}
+	}
+	return false
 }
 
 func agyRunning() bool {

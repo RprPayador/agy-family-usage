@@ -807,13 +807,18 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	}
 	now = time.Now()
 	var pools []reading
+	var hasExpiredPool bool
 	if quotaErr == nil {
 		var readings []reading
-		readings, quotaErr = parseUsageWithReason([]byte(quota.Raw), login, member.Permit, quota.At)
+		var parseExpired bool
+		readings, parseExpired, quotaErr = parseUsageDetailed([]byte(quota.Raw), login, member.Permit, quota.At)
 		if quotaErr == nil {
-			pools = choosePools(readings, member.Permit, now.UnixMilli())
+			var chooseExpired bool
+			pools, chooseExpired = choosePoolsDetailed(readings, member.Permit, now.UnixMilli())
+			hasExpiredPool = parseExpired || chooseExpired
 			if len(pools) == 0 {
 				quotaErr = quotaNoReset
+				hasExpiredPool = false
 			}
 		}
 	}
@@ -879,24 +884,40 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	}
 	book.update(report)
 	bookErr := dirs.saveBookForSlot(slotKey, book)
-	out := dirs.sentSlot(slotKey, &saved, st, time.Now())
-	if bookErr != nil && out.State == "sent" {
+	var out reportStatus
+	if hasExpiredPool {
+		out = dirs.partialQuotaSlot(slotKey, &saved, st, time.Now())
+	} else {
+		out = dirs.sentSlot(slotKey, &saved, st, time.Now())
+	}
+	if bookErr != nil && out.State != invalidStorage.Error() {
 		out.State = invalidStorage.Error()
 	}
 	return out
 }
 
 func (dirs paths) sentSlot(slotKey string, saved *stateData, st reportStatus, now time.Time) reportStatus {
+	return dirs.completeSlot(slotKey, saved, st, now, "sent", 0)
+}
+
+func (dirs paths) partialQuotaSlot(slotKey string, saved *stateData, st reportStatus, now time.Time) reportStatus {
+	return dirs.completeSlot(slotKey, saved, st, now, noQuota.Error(), time.Minute)
+}
+
+func (dirs paths) completeSlot(slotKey string, saved *stateData, st reportStatus, now time.Time, state string, nextDelay time.Duration) reportStatus {
 	if saved.Interval < 60 || saved.Interval > 3600 {
 		saved.Interval = 300
 	}
-	saved.LastState = "sent"
+	if nextDelay <= 0 {
+		nextDelay = time.Duration(saved.Interval) * time.Second
+	}
+	saved.LastState = state
 	saved.Sent = now.UnixMilli()
-	saved.Next = now.Add(time.Duration(saved.Interval) * time.Second).UnixMilli()
+	saved.Next = now.Add(nextDelay).UnixMilli()
 	saved.Retry = 0
 	saved.Pending = nil
 	saved.PendingBinding = ""
-	st.State, st.Sent, st.Next, st.Retry, st.Pending, st.Audit = "sent", saved.Sent, saved.Next, 0, false, saved.Audit
+	st.State, st.Sent, st.Next, st.Retry, st.Pending, st.Audit = state, saved.Sent, saved.Next, 0, false, saved.Audit
 	st.AutoUpgrade = boolPtr(dirs.localAutoUpgradeEnabled())
 	st.ServerAutoUpgrade = boolPtr(saved.serverAutoUpgradeAllowed())
 	if familyupdate.Newer(saved.AvailableUpdate, version) {
@@ -1248,6 +1269,12 @@ func (dirs paths) readCachedQuotaContext(ctx context.Context, member membership,
 		}
 	}
 	schemaMigrated := false
+	legacyKey := legacyQuotaSlotKey(binding)
+	if !found && legacyKey != "" {
+		if c, ok := store.Slots[legacyKey]; ok && c.Binding == binding {
+			cached, found, schemaMigrated = c, true, true
+		}
+	}
 	if !found && legacy != nil && legacy.Binding == binding {
 		cached, found, schemaMigrated = *legacy, true, true
 	}
@@ -1261,20 +1288,45 @@ func (dirs paths) readCachedQuotaContext(ctx context.Context, member membership,
 						if s.Slots == nil {
 							s.Slots = map[string]quotaCache{}
 						}
+						var legacyEntry quotaCache
+						hasLegacyEntry := false
+						if legacyKey != "" {
+							if c, ok := s.Slots[legacyKey]; ok && c.Binding == binding && c.Raw != "" {
+								legacyEntry, hasLegacyEntry = c, true
+							}
+						}
 						if stillPlaintext {
 							freshCached := cached
 							if c, ok := s.Slots[slotKey]; ok && c.Binding == binding && c.Raw != "" {
 								freshCached = c
+							} else if hasLegacyEntry {
+								freshCached = legacyEntry
 							} else if freshLegacy != nil && freshLegacy.Binding == binding && freshLegacy.Raw != "" {
 								freshCached = *freshLegacy
 							}
 							s.Slots[slotKey] = freshCached
+							if legacyKey != "" && legacyKey != slotKey {
+								delete(s.Slots, legacyKey)
+							}
 							s.Schema = multiSlotVersion
 							_ = qDirs.migrateLegacyStorage(quotaCacheFile, s)
 							cached = freshCached
 						} else if schemaMigrated {
 							if c, ok := s.Slots[slotKey]; ok && c.Binding == binding && c.Raw != "" {
+								if legacyKey != "" && legacyKey != slotKey {
+									if _, ok := s.Slots[legacyKey]; ok {
+										delete(s.Slots, legacyKey)
+										_ = qDirs.saveQuotaStore(s)
+									}
+								}
 								cached = c
+							} else if hasLegacyEntry {
+								s.Slots[slotKey] = legacyEntry
+								if legacyKey != slotKey {
+									delete(s.Slots, legacyKey)
+								}
+								_ = qDirs.saveQuotaStore(s)
+								cached = legacyEntry
 							} else if freshLegacy != nil && freshLegacy.Binding == binding && freshLegacy.Raw != "" {
 								s.Slots[slotKey] = *freshLegacy
 								_ = qDirs.saveQuotaStore(s)
@@ -1292,7 +1344,8 @@ func (dirs paths) readCachedQuotaContext(ctx context.Context, member membership,
 }
 
 func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, login string, timeout time.Duration) (quotaCache, error) {
-	if cached, ok := dirs.readCachedQuotaContext(ctx, member, login, quotaCacheTTL, min(timeout, stateLockTimeout)); ok {
+	if cached, ok := dirs.readCachedQuotaContext(ctx, member, login, quotaCacheTTL, min(timeout, stateLockTimeout)); ok &&
+		!cachedQuotaHasExpiredPool([]byte(cached.Raw), login, member.Permit, cached.At, time.Now().UnixMilli()) {
 		return cached, nil
 	}
 	// Never hold quota.lock while invoking external agy.exe subprocess.
@@ -1334,13 +1387,17 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 			store.Slots = map[string]quotaCache{}
 		}
 		if legacy != nil && legacy.Binding != "" && legacy.Binding != binding {
-			legacyKey := digest("legacy-quota\x00" + legacy.Binding)
-			if _, exists := store.Slots[legacyKey]; !exists {
-				store.Slots[legacyKey] = *legacy
+			if legacyKey := legacyQuotaSlotKey(legacy.Binding); legacyKey != "" {
+				if _, exists := store.Slots[legacyKey]; !exists {
+					store.Slots[legacyKey] = *legacy
+				}
 			}
 		}
 		if slotKey != "" {
 			store.Slots[slotKey] = cached
+			if legacyKey := legacyQuotaSlotKey(binding); legacyKey != "" && legacyKey != slotKey {
+				delete(store.Slots, legacyKey)
+			}
 		}
 		_ = qDirs.saveQuotaStore(store)
 		return cached, nil

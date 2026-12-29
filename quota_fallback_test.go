@@ -629,3 +629,274 @@ func TestPolicyHelloQuotaDiagnosticCompatAndStage2(t *testing.T) {
 		}
 	})
 }
+
+func twoPoolQuotaDocument(geminiReset, claudeReset time.Time, geminiLeft, claudeLeft float64) []byte {
+	formatBucket := func(id string, left float64, reset time.Time) string {
+		if reset.IsZero() {
+			return `{"id":"` + id + `","window":"weekly","remaining_fraction":` + jsonFloat(left) + `}`
+		}
+		return `{"id":"` + id + `","window":"weekly","remaining_fraction":` + jsonFloat(left) + `,"reset_time":"` + reset.UTC().Format(time.RFC3339Nano) + `"}`
+	}
+	return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[` +
+		`{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Carbon","buckets":[` + formatBucket("gemini-weekly", geminiLeft, geminiReset) + `]},` +
+		`{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5","buckets":[` + formatBucket("claude-weekly", claudeLeft, claudeReset) + `]}` +
+		`]}}}`)
+}
+
+func jsonFloat(v float64) string {
+	raw, _ := json.Marshal(v)
+	return string(raw)
+}
+
+func TestCachedQuotaHasExpiredPoolAndDetailedParsing(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	grant := testPermit(now)
+	readAt := now.Add(-30 * time.Second)
+	expiredReset := now.Add(-5 * time.Second)
+	validReset := now.Add(3 * 24 * time.Hour)
+
+	t.Run("one expired pool and one valid pool", func(t *testing.T) {
+		doc := twoPoolQuotaDocument(expiredReset, validReset, 0.2, 0.7)
+		if !cachedQuotaHasExpiredPool(doc, account, grant, readAt.UnixMilli(), now.UnixMilli()) {
+			t.Fatal("expected cachedQuotaHasExpiredPool=true when Gemini pool is expired")
+		}
+		readings, hasExpired, err := parseUsageDetailed(doc, account, grant, now.UnixMilli())
+		if err != nil {
+			t.Fatalf("parseUsageDetailed failed: %v", err)
+		}
+		if !hasExpired {
+			t.Fatal("expected hasExpired=true from parseUsageDetailed")
+		}
+		if len(readings) != 1 || readings[0].Pool != "Claude & GPT" {
+			t.Fatalf("expected only Claude & GPT active, got %+v", readings)
+		}
+	})
+
+	t.Run("expired bucket covered by valid bucket for same pool", func(t *testing.T) {
+		doc := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[` +
+			`{"name":"Gemini Models","description":"Gemini Neon","buckets":[` +
+			`{"id":"gemini-weekly-old","window":"weekly","remaining_fraction":0.1,"reset_time":"` + expiredReset.UTC().Format(time.RFC3339Nano) + `"},` +
+			`{"id":"gemini-weekly-new","window":"weekly","remaining_fraction":0.9,"reset_time":"` + validReset.UTC().Format(time.RFC3339Nano) + `"}` +
+			`]}]}}}`)
+		if cachedQuotaHasExpiredPool(doc, account, grant, readAt.UnixMilli(), now.UnixMilli()) {
+			t.Fatal("expected covered pool not to count as expired in cache check")
+		}
+		readings, hasExpired, err := parseUsageDetailed(doc, account, grant, now.UnixMilli())
+		if err != nil {
+			t.Fatalf("parseUsageDetailed failed: %v", err)
+		}
+		if hasExpired {
+			t.Fatal("expected hasExpired=false when expired bucket is covered by active bucket for same pool")
+		}
+		if len(readings) != 1 || readings[0].Pool != "Gemini" {
+			t.Fatalf("unexpected readings: %+v", readings)
+		}
+	})
+
+	t.Run("untriggered and disabled weekly buckets are not expired", func(t *testing.T) {
+		doc := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[` +
+			`{"name":"Gemini Models","description":"Gemini Neon","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":1}]},` +
+			`{"name":"Legacy Pool","description":"Gemini Carbon","buckets":[{"id":"legacy-weekly","window":"weekly","remaining_fraction":0.5,"disabled":true,"reset_time":"` + expiredReset.UTC().Format(time.RFC3339Nano) + `"}]},` +
+			`{"name":"Claude and GPT models","description":"Claude Opus 5.5","buckets":[{"id":"claude-weekly","window":"weekly","remaining_fraction":0.8,"reset_time":"` + validReset.UTC().Format(time.RFC3339Nano) + `"}]}` +
+			`]}}}`)
+		if cachedQuotaHasExpiredPool(doc, account, grant, readAt.UnixMilli(), now.UnixMilli()) {
+			t.Fatal("untriggered or disabled buckets must not trigger expired cache invalidation")
+		}
+		readings, hasExpired, err := parseUsageDetailed(doc, account, grant, now.UnixMilli())
+		if err != nil || hasExpired || len(readings) != 1 || readings[0].Pool != "Claude & GPT" {
+			t.Fatalf("unexpected parseUsageDetailed result: readings=%+v hasExpired=%v err=%v", readings, hasExpired, err)
+		}
+	})
+
+	t.Run("pool expires between readAt and now caught by choosePoolsDetailed", func(t *testing.T) {
+		justExpired := readAt.Add(10 * time.Second) // valid at readAt, expired at now
+		doc := twoPoolQuotaDocument(justExpired, validReset, 0.4, 0.8)
+		if !cachedQuotaHasExpiredPool(doc, account, grant, readAt.UnixMilli(), now.UnixMilli()) {
+			t.Fatal("expected cachedQuotaHasExpiredPool=true after pool crossed reset between readAt and now")
+		}
+		readings, parseExpired, err := parseUsageDetailed(doc, account, grant, readAt.UnixMilli())
+		if err != nil || parseExpired || len(readings) != 2 {
+			t.Fatalf("at readAt both pools should be valid: readings=%+v parseExpired=%v err=%v", readings, parseExpired, err)
+		}
+		pools, chooseExpired := choosePoolsDetailed(readings, grant, now.UnixMilli())
+		if !chooseExpired {
+			t.Fatal("expected chooseExpired=true when one pool expired before now")
+		}
+		if len(pools) != 1 || pools[0].Pool != "Claude & GPT" {
+			t.Fatalf("expected only Claude & GPT selected, got %+v", pools)
+		}
+	})
+}
+
+func TestExpiredPoolCacheInvalidationAndPartialQuotaFastRetry(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	srv := newFallbackFamilyServer(now)
+	httpSrv := httptest.NewServer(srv)
+	t.Cleanup(httpSrv.Close)
+
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(t, cli, account, "response-exp-001", "response-exp-002")
+	writeStep(t, cli, "conv-exp", "response-exp-001", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 150000, Output: 30000, Read: 500000})
+	writeStep(t, cli, "conv-exp", "response-exp-002", "claude-opus-5-5", now.Add(-8*time.Minute), tokens{Input: 100000, Output: 20000, Read: 400000})
+
+	invite := httpSrv.URL + "#" + srv.secret + srv.permit.Code
+	if _, err := dirs.join(invite, scope{CLI: true}); err != nil {
+		t.Fatalf("join failed: %v", err)
+	}
+
+	// Seed a fresh (<2m) quota cache where Gemini has already passed its reset boundary.
+	expiredReset := now.Add(-10 * time.Second)
+	validReset := now.Add(3 * 24 * time.Hour)
+	partialDoc := twoPoolQuotaDocument(expiredReset, validReset, 0.25, 0.65)
+	cacheQuotaDocument(t, dirs, now.Add(-30*time.Second), partialDoc)
+
+	var fetchCalls int
+	currentDoc := partialDoc
+	prevErr := usageSourceErr
+	usageSourceErr = func(context.Context, paths) ([]byte, error) {
+		fetchCalls++
+		return currentDoc, nil
+	}
+	t.Cleanup(func() { usageSourceErr = prevErr })
+
+	// 1. Sync with cached expired pool: must bypass 2m cache, call usageSourceErr,
+	// upload the still-valid Claude & GPT pool, record state="quota", and schedule ~1m retry.
+	beforePartial := time.Now()
+	st := dirs.syncRun(true)
+	if fetchCalls != 1 {
+		t.Fatalf("expected expired pool in 2m cache to trigger refresh (fetchCalls=1), got %d", fetchCalls)
+	}
+	if st.State != "quota" {
+		t.Fatalf("expected partial expired sync state=%q, got %+v", "quota", st)
+	}
+	if st.Sent == 0 || st.Retry != 0 || st.Pending {
+		t.Fatalf("unexpected partial quota status fields: %+v", st)
+	}
+	nextDelay := time.UnixMilli(st.Next).Sub(beforePartial)
+	if nextDelay < 45*time.Second || nextDelay > 75*time.Second {
+		t.Fatalf("expected ~1m fast retry delay, got %v (st.Next=%d)", nextDelay, st.Next)
+	}
+	if len(srv.rawUploads) != 1 {
+		t.Fatalf("expected 1 upload for valid pool, got %d", len(srv.rawUploads))
+	}
+	snap1 := strictServerSnapshotCheck(t, srv.rawUploads[0], srv.permit, time.Now())
+	if len(snap1.Windows) != 1 || snap1.Windows[0].Pool != "Claude & GPT" {
+		t.Fatalf("expected only Claude & GPT uploaded during partial expiry, got %+v", snap1.Windows)
+	}
+
+	// Verify persisted slot state reflects quota state and ~1m next schedule.
+	store, _, err := dirs.loadMemberships()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slotKey, slot, ok := store.slotForLogin(account)
+	if !ok {
+		t.Fatal("missing slot for account")
+	}
+	saved, _, err := dirs.loadSlotState(slotKey, slot.Legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.LastState != "quota" || saved.Retry != 0 || saved.Pending != nil || saved.Next != st.Next {
+		t.Fatalf("unexpected persisted state after partial quota sync: %+v", saved)
+	}
+
+	// 2. Upstream now returns both pools with valid future resets.
+	// Because the cache written in step 1 still had an expired pool, syncRun must
+	// immediately invalidate the 2m cache, report "quota" to /v1/policy, upload both pools,
+	// record state="sent", and return to the normal 300s interval.
+	currentDoc = twoPoolQuotaDocument(validReset, validReset, 0.95, 0.60)
+	beforeFull := time.Now()
+	st2 := dirs.syncRun(true)
+	if fetchCalls != 2 {
+		t.Fatalf("expected second sync to bypass expired cache (fetchCalls=2), got %d", fetchCalls)
+	}
+	if st2.State != "sent" {
+		t.Fatalf("expected full valid sync state=sent, got %+v", st2)
+	}
+	fullDelay := time.UnixMilli(st2.Next).Sub(beforeFull)
+	if fullDelay < 285*time.Second || fullDelay > 315*time.Second {
+		t.Fatalf("expected normal ~300s interval after full recovery, got %v", fullDelay)
+	}
+	if len(srv.rawUploads) != 2 {
+		t.Fatalf("expected 2nd upload after recovery, got %d", len(srv.rawUploads))
+	}
+	snap2 := strictServerSnapshotCheck(t, srv.rawUploads[1], srv.permit, time.Now())
+	if len(snap2.Windows) != 2 {
+		t.Fatalf("expected both pools uploaded after recovery, got %+v", snap2.Windows)
+	}
+	if len(srv.policyStates) < 2 || srv.policyStates[1] != "quota" {
+		t.Fatalf("expected second /v1/policy hello to report state=quota, got %v", srv.policyStates)
+	}
+
+	// 3. When all pools are expired and server has no active fallback pools, preserve quota:no_reset.
+	allExpiredDoc := twoPoolQuotaDocument(expiredReset, expiredReset, 0.1, 0.2)
+	cacheQuotaDocument(t, dirs, time.Now().Add(-10*time.Second), allExpiredDoc)
+	currentDoc = allExpiredDoc
+	st3 := dirs.syncRun(true)
+	if fetchCalls != 3 {
+		t.Fatalf("expected all-expired cache to trigger refresh (fetchCalls=3), got %d", fetchCalls)
+	}
+	if st3.State != quotaNoReset.Error() {
+		t.Fatalf("expected all-expired state=%q, got %+v", quotaNoReset.Error(), st3)
+	}
+	if len(srv.rawUploads) != 2 {
+		t.Fatalf("expected no upload when all pools expired, got %d", len(srv.rawUploads))
+	}
+}
+
+func TestPanelReadReportInvalidatesExpiredPoolCacheAndKeepsFallback(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	srv := newFallbackFamilyServer(now)
+	httpSrv := httptest.NewServer(srv)
+	t.Cleanup(httpSrv.Close)
+
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+
+	invite := httpSrv.URL + "#" + srv.secret + srv.permit.Code
+	if _, err := dirs.join(invite, scope{CLI: true}); err != nil {
+		t.Fatalf("join failed: %v", err)
+	}
+
+	expiredReset := now.Add(-10 * time.Second)
+	validReset := now.Add(3 * 24 * time.Hour)
+	partialDoc := twoPoolQuotaDocument(expiredReset, validReset, 0.25, 0.65)
+	cacheQuotaDocument(t, dirs, now.Add(-20*time.Second), partialDoc)
+
+	var fetchCalls int
+	var fetchErr error
+	refreshedDoc := twoPoolQuotaDocument(validReset, validReset, 0.90, 0.65)
+	prevErr := usageSourceErr
+	usageSourceErr = func(context.Context, paths) ([]byte, error) {
+		fetchCalls++
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+		return refreshedDoc, nil
+	}
+	t.Cleanup(func() { usageSourceErr = prevErr })
+
+	// 1. Expired pool in 2m cache must trigger localQuota refresh in readReport.
+	res := dirs.readReport(false)
+	if res.Report == nil || res.ReportState != "" {
+		t.Fatalf("expected panel readReport to succeed, got state=%q report=%+v", res.ReportState, res.Report)
+	}
+	if fetchCalls != 1 {
+		t.Fatalf("expected panel readReport to refresh expired cache (fetchCalls=1), got %d", fetchCalls)
+	}
+
+	// 2. When localQuota refresh fails, readReport must still fall back cleanly to 10m cache.
+	cacheQuotaDocument(t, dirs, now.Add(-20*time.Second), partialDoc)
+	fetchErr = quotaExecErr
+	res2 := dirs.readReport(false)
+	if res2.Report == nil || res2.ReportState != "" {
+		t.Fatalf("expected panel readReport to fall back cleanly on localQuota error, got state=%q", res2.ReportState)
+	}
+	if fetchCalls != 2 {
+		t.Fatalf("expected panel readReport to attempt refresh before fallback (fetchCalls=2), got %d", fetchCalls)
+	}
+}

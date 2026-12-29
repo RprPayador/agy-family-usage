@@ -1630,3 +1630,257 @@ func TestPendingSnapshotBindingValidationRejectsUnboundOrForeign(t *testing.T) {
 		})
 	}
 }
+
+func TestMultiAccountCrossAccountFirstWriteLegacyCacheFallbackAndCleanup(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+
+	const acctA = "alice-xwrite@example.invalid"
+	const acctB = "bob-xwrite@example.invalid"
+
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-a-xwrite")
+	srvA := httptest.NewServer(famA)
+	t.Cleanup(srvA.Close)
+
+	famB := newFakeFamilyForAccount(now, acctB, "FamilyB", "fam-b-xwrite")
+	srvB := httptest.NewServer(famB)
+	t.Cleanup(srvB.Close)
+
+	var currentLogin atomic.Value
+	currentLogin.Store(acctA)
+	prevID := identitySource
+	identitySource = func() string { return currentLogin.Load().(string) }
+	t.Cleanup(func() { identitySource = prevID })
+
+	var usageFrac atomic.Value
+	usageFrac.Store(0.75)
+	prevUsage := usageSource
+	usageSource = func(_ context.Context, _ paths) []byte {
+		return quotaDocumentFor(now, currentLogin.Load().(string), usageFrac.Load().(float64))
+	}
+	t.Cleanup(func() { usageSource = prevUsage })
+
+	// Join both accounts so memberships exist for guard() checks.
+	if _, err := dirs.join(srvA.URL+"#"+famA.secret+famA.permit.Code, scope{CLI: true, Desktop: true}); err != nil {
+		t.Fatal(err)
+	}
+	currentLogin.Store(acctB)
+	if _, err := dirs.join(srvB.URL+"#"+famB.secret+famB.permit.Code, scope{CLI: true, Desktop: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	mStore, _, err := dirs.loadMemberships()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slotA := loginSlotKey(acctA)
+	slotB := loginSlotKey(acctB)
+	memberA := mStore.Slots[slotA].Member
+	memberB := mStore.Slots[slotB].Member
+	bindingA := memberA.localBinding(acctA)
+	bindingB := memberB.localBinding(acctB)
+
+	if legacyPersonalSlotKey("") != "" || legacyQuotaSlotKey("") != "" {
+		t.Fatal("expected empty legacy synthetic keys for empty binding")
+	}
+
+	t.Run("personal.dat and personal-view.dat fallback read and write cleanup", func(t *testing.T) {
+		legacyKeyA := legacyPersonalSlotKey(bindingA)
+		for _, tc := range []struct {
+			file   string
+			schema int
+		}{
+			{file: personalFile, schema: 0},
+			{file: personalViewFile, schema: personalViewSchema},
+		} {
+			// Seed v1 single-slot file owned by Account A.
+			cacheA := personalCache{
+				Schema:  tc.schema,
+				At:      now.Add(-30 * time.Second).UnixMilli(),
+				Binding: bindingA,
+			}
+			if err := dirs.save(tc.file, cacheA); err != nil {
+				t.Fatalf("seed v1 %s: %v", tc.file, err)
+			}
+
+			// Account B writes first, upgrading the file to v2 and stashing A under legacyKeyA.
+			cacheB := personalCache{
+				Schema:  tc.schema,
+				At:      now.Add(-15 * time.Second).UnixMilli(),
+				Binding: bindingB,
+			}
+			if err := dirs.savePersonalSlotLocked(context.Background(), tc.file, slotB, cacheB); err != nil {
+				t.Fatalf("savePersonalSlotLocked(%s, B): %v", tc.file, err)
+			}
+
+			ps, legacy, err := dirs.loadPersonalStore(tc.file)
+			if err != nil || legacy != nil {
+				t.Fatalf("expected v2 %s with nil legacy, got legacy=%v err=%v", tc.file, legacy, err)
+			}
+			if _, ok := ps.Slots[legacyKeyA]; !ok {
+				t.Fatalf("expected %s to preserve A under legacy key %s, got %+v", tc.file, legacyKeyA, ps.Slots)
+			}
+			if _, ok := ps.Slots[slotA]; ok {
+				t.Fatalf("expected %s slotA not yet populated before A writes", tc.file)
+			}
+
+			// Account A reads via both loadPersonalSlot and loadPersonalSlotSafe (read-only fallback).
+			gotA, fromLegacy, err := dirs.loadPersonalSlot(tc.file, slotA, bindingA)
+			if err != nil || !fromLegacy || gotA.At != cacheA.At || gotA.Binding != bindingA {
+				t.Fatalf("loadPersonalSlot(%s, A) = (%+v, fromLegacy=%v, err=%v); want At=%d", tc.file, gotA, fromLegacy, err, cacheA.At)
+			}
+			gotSafeA, fromLegacySafe, err := dirs.loadPersonalSlotSafe(context.Background(), tc.file, slotA, bindingA)
+			if err != nil || !fromLegacySafe || gotSafeA.At != cacheA.At || gotSafeA.Binding != bindingA {
+				t.Fatalf("loadPersonalSlotSafe(%s, A) = (%+v, fromLegacy=%v, err=%v); want At=%d", tc.file, gotSafeA, fromLegacySafe, err, cacheA.At)
+			}
+
+			// Empty binding must not match legacy synthetic key.
+			if _, _, err := dirs.loadPersonalSlot(tc.file, slotA, ""); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected ErrNotExist for empty binding on %s, got %v", tc.file, err)
+			}
+
+			// Tampered / mismatched binding stored under a synthetic key must be rejected.
+			badBinding := digest("mismatched-personal-binding")
+			badKey := legacyPersonalSlotKey(badBinding)
+			ps.Slots[badKey] = personalCache{Schema: tc.schema, At: now.UnixMilli(), Binding: bindingB}
+			if err := dirs.save(tc.file, ps); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := dirs.loadPersonalSlot(tc.file, digest("other-slot"), badBinding); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected ErrNotExist for binding mismatch under legacy key on %s, got %v", tc.file, err)
+			}
+
+			// Account A writes to its canonical slot; legacyKeyA must be cleaned up and slotB preserved.
+			newCacheA := personalCache{
+				Schema:  tc.schema,
+				At:      now.UnixMilli(),
+				Binding: bindingA,
+			}
+			if err := dirs.savePersonalSlotLocked(context.Background(), tc.file, slotA, newCacheA); err != nil {
+				t.Fatalf("savePersonalSlotLocked(%s, A): %v", tc.file, err)
+			}
+
+			psAfter, legacyAfter, err := dirs.loadPersonalStore(tc.file)
+			if err != nil || legacyAfter != nil {
+				t.Fatalf("loadPersonalStore(%s) after A write: legacy=%v err=%v", tc.file, legacyAfter, err)
+			}
+			if _, ok := psAfter.Slots[legacyKeyA]; ok {
+				t.Fatalf("expected %s legacyKeyA deleted after A write, still present: %+v", tc.file, psAfter.Slots)
+			}
+			if got := psAfter.Slots[slotA]; got.At != newCacheA.At || got.Binding != bindingA {
+				t.Fatalf("expected %s slotA updated to %+v, got %+v", tc.file, newCacheA, got)
+			}
+			if got := psAfter.Slots[slotB]; got.At != cacheB.At || got.Binding != bindingB {
+				t.Fatalf("expected %s slotB preserved as %+v, got %+v", tc.file, cacheB, got)
+			}
+		}
+	})
+
+	t.Run("quota.json read-time fallback migration and cleanup", func(t *testing.T) {
+		legacyKeyA := legacyQuotaSlotKey(bindingA)
+		rawA := string(quotaDocumentFor(now, acctA, 0.42))
+		// Seed v1 single-slot quota.json owned by Account A.
+		if err := dirs.save(quotaCacheFile, quotaCache{
+			At:      now.Add(-20 * time.Second).UnixMilli(),
+			Raw:     rawA,
+			Binding: bindingA,
+		}); err != nil {
+			t.Fatalf("seed v1 quota.json: %v", err)
+		}
+
+		// Account B writes first via quotaWithTimeoutErr, upgrading quota.json to v2.
+		currentLogin.Store(acctB)
+		usageFrac.Store(0.88)
+		if qcB, err := dirs.quotaWithTimeoutErr(context.Background(), memberB, acctB, 5*time.Second); err != nil || qcB.Binding != bindingB {
+			t.Fatalf("quotaWithTimeoutErr(B) = (%+v, %v)", qcB, err)
+		}
+
+		qs, legacy, _, err := dirs.loadQuotaStore()
+		if err != nil || legacy != nil {
+			t.Fatalf("expected v2 quota.json with nil legacy, got legacy=%v err=%v", legacy, err)
+		}
+		if _, ok := qs.Slots[legacyKeyA]; !ok {
+			t.Fatalf("expected legacyKeyA preserved in quota.json, got %+v", qs.Slots)
+		}
+		if _, ok := qs.Slots[slotA]; ok {
+			t.Fatalf("expected slotA absent before A reads, got %+v", qs.Slots)
+		}
+
+		// Account A reads cached quota; should hit legacyKeyA, migrate to slotA, and delete legacyKeyA.
+		currentLogin.Store(acctA)
+		gotA, ok := dirs.readCachedQuota(memberA, acctA, quotaCacheTTL)
+		if !ok || gotA.Raw != rawA || gotA.Binding != bindingA {
+			t.Fatalf("readCachedQuota(A) = (%+v, ok=%v); want rawA", gotA, ok)
+		}
+
+		qsAfter, legacyAfter, _, err := dirs.loadQuotaStore()
+		if err != nil || legacyAfter != nil {
+			t.Fatalf("loadQuotaStore after A read: legacy=%v err=%v", legacyAfter, err)
+		}
+		if _, ok := qsAfter.Slots[legacyKeyA]; ok {
+			t.Fatalf("expected legacyKeyA removed after A read-time migration, still present: %+v", qsAfter.Slots)
+		}
+		if got := qsAfter.Slots[slotA]; got.Raw != rawA || got.Binding != bindingA {
+			t.Fatalf("expected slotA migrated with rawA, got %+v", got)
+		}
+		if got, ok := qsAfter.Slots[slotB]; !ok || got.Binding != bindingB {
+			t.Fatalf("expected slotB preserved, got %+v", qsAfter.Slots)
+		}
+	})
+
+	t.Run("quota.json write-time cleanup when legacy entry is stale and binding mismatch rejection", func(t *testing.T) {
+		legacyKeyA := legacyQuotaSlotKey(bindingA)
+		staleRawA := string(quotaDocumentFor(now.Add(-10*time.Minute), acctA, 0.30))
+		// Seed v1 single-slot quota.json owned by Account A with an expired timestamp (> quotaCacheTTL).
+		if err := dirs.save(quotaCacheFile, quotaCache{
+			At:      now.Add(-5 * time.Minute).UnixMilli(),
+			Raw:     staleRawA,
+			Binding: bindingA,
+		}); err != nil {
+			t.Fatalf("seed stale v1 quota.json: %v", err)
+		}
+
+		// Account B writes first, upgrading to v2 and preserving A under legacyKeyA.
+		currentLogin.Store(acctB)
+		usageFrac.Store(0.91)
+		if _, err := dirs.quotaWithTimeoutErr(context.Background(), memberB, acctB, 5*time.Second); err != nil {
+			t.Fatalf("quotaWithTimeoutErr(B): %v", err)
+		}
+
+		// Account A fetches fresh quota (stale entry misses TTL), writing slotA and deleting legacyKeyA.
+		currentLogin.Store(acctA)
+		usageFrac.Store(0.55)
+		gotA, err := dirs.quotaWithTimeoutErr(context.Background(), memberA, acctA, 5*time.Second)
+		if err != nil || gotA.Binding != bindingA || gotA.Raw == staleRawA {
+			t.Fatalf("quotaWithTimeoutErr(A) = (%+v, %v); want fresh quota", gotA, err)
+		}
+
+		qsAfter, _, _, err := dirs.loadQuotaStore()
+		if err != nil {
+			t.Fatalf("loadQuotaStore: %v", err)
+		}
+		if _, ok := qsAfter.Slots[legacyKeyA]; ok {
+			t.Fatalf("expected legacyKeyA cleaned up after A fresh write, still present: %+v", qsAfter.Slots)
+		}
+		if got := qsAfter.Slots[slotA]; got.Raw != gotA.Raw || got.Binding != bindingA {
+			t.Fatalf("expected slotA written with fresh quota, got %+v", got)
+		}
+		if got, ok := qsAfter.Slots[slotB]; !ok || got.Binding != bindingB {
+			t.Fatalf("expected slotB preserved, got %+v", qsAfter.Slots)
+		}
+
+		// Binding mismatch under legacyKeyA must be rejected by readCachedQuota.
+		delete(qsAfter.Slots, slotA)
+		qsAfter.Slots[legacyKeyA] = quotaCache{
+			At:      now.UnixMilli(),
+			Raw:     string(quotaDocumentFor(now, acctB, 0.25)),
+			Binding: bindingB,
+		}
+		if err := dirs.saveQuotaStore(qsAfter); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := dirs.readCachedQuota(memberA, acctA, quotaCacheTTL); ok {
+			t.Fatalf("expected binding mismatch under legacyKeyA to be rejected, got %+v", got)
+		}
+	})
+}
