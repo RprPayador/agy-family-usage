@@ -2875,12 +2875,30 @@ func (dirs paths) loadVerifiedCallsUnlocked() (verifiedCallBook, bool, bool, err
 }
 
 func (dirs paths) loadVerifiedCalls() (verifiedCallBook, bool) {
-	book, plaintextMigrated, schemaMigrated, err := dirs.loadVerifiedCallsUnlocked()
+	return dirs.loadVerifiedCallsContext(context.Background())
+}
+
+func (dirs paths) loadVerifiedCallsContext(ctx context.Context) (verifiedCallBook, bool) {
+	unlock, err := dirs.lockShared(ctx, verifiedCallsLockFile, stateLockTimeout)
 	if err != nil {
 		return verifiedCallBook{}, false
 	}
+	book, plaintextMigrated, schemaMigrated, loadErr := dirs.loadVerifiedCallsUnlocked()
+	unlock()
+	if loadErr != nil {
+		return verifiedCallBook{}, false
+	}
 	if plaintextMigrated || schemaMigrated {
-		_ = dirs.persistVerifiedCallsUnlocked(book, plaintextMigrated)
+		if exUnlock, exErr := dirs.lockExclusive(ctx, verifiedCallsLockFile, stateLockTimeout); exErr == nil {
+			vDirs := dirs.withHeldLock(verifiedCallsLockFile)
+			if fresh, stillPlaintext, stillSchema, freshErr := vDirs.loadVerifiedCallsUnlocked(); freshErr == nil {
+				if stillPlaintext || stillSchema {
+					_ = vDirs.persistVerifiedCallsUnlocked(fresh, stillPlaintext)
+				}
+				book = fresh
+			}
+			exUnlock()
+		}
 	}
 	return book.withLoginView(dirs.login()), true
 }

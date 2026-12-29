@@ -1486,6 +1486,151 @@ func TestMultiAccountStopSlotByHashUsesPersistedLocalBindingAndSurvivesSaltRotat
 	}
 }
 
+func TestSingleSlotNonLegacyDoesNotInheritLegacyStateOrPending(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	const acctA = "solo-new@example.invalid"
+
+	famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-solo-nonlegacy")
+	srvA := httptest.NewServer(famA)
+	t.Cleanup(srvA.Close)
+
+	stubIdentity(t, acctA)
+	prevUsage := usageSource
+	usageSource = func(_ context.Context, _ paths) []byte {
+		return quotaDocumentFor(now, acctA, 0.70)
+	}
+	t.Cleanup(func() { usageSource = prevUsage })
+
+	invite := srvA.URL + "#" + famA.secret + famA.permit.Code
+	if st, err := dirs.join(invite, scope{CLI: true}); err != nil || st.State != "waiting" {
+		t.Fatalf("join failed: %v %+v", err, st)
+	}
+
+	// Plant a leftover legacy state.dat with a stale Pending snapshot while the
+	// membership store has only 1 non-legacy slot.
+	legacyPending := &snapshot{
+		Basis: basis,
+		At:    now.Add(-2 * time.Minute).UnixMilli(),
+		Windows: []window{{
+			Pool:   "gemini",
+			Codes:  []string{famA.permit.Code},
+			Read:   now.Add(-2 * time.Minute).UnixMilli(),
+			Reset:  now.Add(3 * 24 * time.Hour).UnixMilli(),
+			Used:   0.99,
+			Last:   now.Add(-2 * time.Minute).UnixMilli(),
+			amount: amount{Input: 99.0, Output: 1.0, InputTokens: 999999},
+		}},
+	}
+	if err := dirs.saveStateStore(stateStore{
+		Schema: multiSlotVersion,
+		Slots:  map[string]stateData{},
+		Legacy: &stateData{
+			LastState: "offline",
+			Interval:  300,
+			Pending:   legacyPending,
+		},
+	}); err != nil {
+		t.Fatalf("saveStateStore legacy: %v", err)
+	}
+
+	cliDir := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeCLILogFile(t, cliDir, "acp-server-20261218_090522-2001.log", acctA, "resp-solo-fresh-0001")
+	writeStep(t, cliDir, "conv-solo", "resp-solo-fresh-0001", "gemini-4-carbon", now.Add(-5*time.Minute), tokens{Input: 100000, Output: 20000})
+
+	st := dirs.syncRun(true)
+	if st.State != "sent" || st.Pending {
+		t.Fatalf("expected clean sync for single non-legacy slot, got %+v", st)
+	}
+	famA.mu.Lock()
+	uploads := slices.Clone(famA.uploads)
+	famA.mu.Unlock()
+	if len(uploads) != 1 {
+		t.Fatalf("expected exactly 1 upload (fresh collection), got %d", len(uploads))
+	}
+	if got := uploads[0].Windows[0].total(); got >= 50.0 {
+		t.Fatalf("non-legacy single slot inherited and uploaded legacy Pending snapshot: usd=%.2f", got)
+	}
+}
+
+func TestPendingSnapshotBindingValidationRejectsUnboundOrForeign(t *testing.T) {
+	cases := []struct {
+		name           string
+		pendingBinding string
+	}{
+		{name: "missing_binding", pendingBinding: ""},
+		{name: "foreign_binding", pendingBinding: digest("foreign-account-binding")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			dirs := testPaths(t)
+			const acctA = "bound-user@example.invalid"
+
+			famA := newFakeFamilyForAccount(now, acctA, "FamilyA", "fam-bind-"+tc.name)
+			srvA := httptest.NewServer(famA)
+			t.Cleanup(srvA.Close)
+
+			stubIdentity(t, acctA)
+			prevUsage := usageSource
+			usageSource = func(_ context.Context, _ paths) []byte {
+				return quotaDocumentFor(now, acctA, 0.65)
+			}
+			t.Cleanup(func() { usageSource = prevUsage })
+
+			invite := srvA.URL + "#" + famA.secret + famA.permit.Code
+			if st, err := dirs.join(invite, scope{CLI: true}); err != nil || st.State != "waiting" {
+				t.Fatalf("join failed: %v %+v", err, st)
+			}
+
+			slotKey := loginSlotKey(acctA)
+			bogusPending := &snapshot{
+				Basis: basis,
+				At:    now.Add(-1 * time.Minute).UnixMilli(),
+				Windows: []window{{
+					Pool:   "gemini",
+					Codes:  []string{famA.permit.Code},
+					Read:   now.Add(-1 * time.Minute).UnixMilli(),
+					Reset:  now.Add(3 * 24 * time.Hour).UnixMilli(),
+					Used:   0.88,
+					Last:   now.Add(-1 * time.Minute).UnixMilli(),
+					amount: amount{Input: 88.0, Output: 2.0, InputTokens: 888888},
+				}},
+			}
+			if err := dirs.saveSlotState(slotKey, stateData{
+				LastState:      "offline",
+				Interval:       300,
+				Pending:        bogusPending,
+				PendingBinding: tc.pendingBinding,
+			}, false); err != nil {
+				t.Fatalf("saveSlotState: %v", err)
+			}
+
+			cliDir := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+			writeCLILogFile(t, cliDir, "acp-server-20261218_090522-2002.log", acctA, "resp-bound-fresh-0001")
+			writeStep(t, cliDir, "conv-bound", "resp-bound-fresh-0001", "gemini-4-carbon", now.Add(-5*time.Minute), tokens{Input: 100000, Output: 20000})
+
+			st := dirs.syncRun(true)
+			if st.State != "sent" || st.Pending {
+				t.Fatalf("expected sync to discard invalid Pending and send fresh snapshot, got %+v", st)
+			}
+			famA.mu.Lock()
+			uploads := slices.Clone(famA.uploads)
+			famA.mu.Unlock()
+			if len(uploads) != 1 {
+				t.Fatalf("expected 1 upload (fresh only), got %d", len(uploads))
+			}
+			if got := uploads[0].Windows[0].total(); got >= 50.0 {
+				t.Fatalf("invalid Pending (%s) was uploaded: usd=%.2f", tc.name, got)
+			}
+			saved, _, err := dirs.loadSlotState(slotKey, false)
+			if err != nil || saved.Pending != nil || saved.PendingBinding != "" {
+				t.Fatalf("expected Pending and PendingBinding cleared on disk, err=%v saved=%+v", err, saved)
+			}
+		})
+	}
+}
+
 func TestMultiAccountCrossAccountFirstWriteLegacyCacheFallbackAndCleanup(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	dirs := testPaths(t)

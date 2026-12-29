@@ -1625,8 +1625,16 @@ func TestUsagePoisonPendingClearedOn400AndFreshSnapshotSent(t *testing.T) {
 	now := time.Now()
 	family, _, dirs := setupSyncFixture(t, now)
 
-	// Pre-populate state.dat with a poison pending snapshot that passes the 24h
-	// local validity check but fails server-side validation (HTTP 400).
+	// Pre-populate slot state with a poison pending snapshot that passes the local
+	// binding and 24h validity checks but fails server-side validation (HTTP 400).
+	store, _, err := dirs.loadMemberships()
+	if err != nil {
+		t.Fatalf("loadMemberships: %v", err)
+	}
+	slotKey, slot, ok := store.slotForLogin(account)
+	if !ok {
+		t.Fatalf("missing slot for %s", account)
+	}
 	poison := &snapshot{
 		Basis: basis,
 		At:    now.Add(-2 * time.Minute).UnixMilli(),
@@ -1635,14 +1643,15 @@ func TestUsagePoisonPendingClearedOn400AndFreshSnapshotSent(t *testing.T) {
 		},
 	}
 	initial := stateData{
-		Version:   version,
-		Interval:  300,
-		Retry:     30000,
-		LastState: "offline",
-		Pending:   poison,
+		Version:        version,
+		Interval:       300,
+		Retry:          30000,
+		LastState:      "offline",
+		Pending:        poison,
+		PendingBinding: slot.Member.localBinding(account),
 	}
-	if err := dirs.save(stateFile, initial); err != nil {
-		t.Fatalf("save poison state.dat: %v", err)
+	if err := dirs.saveSlotState(slotKey, initial, false); err != nil {
+		t.Fatalf("save poison slot state: %v", err)
 	}
 
 	st := dirs.syncRun(true)
@@ -1656,7 +1665,7 @@ func TestUsagePoisonPendingClearedOn400AndFreshSnapshotSent(t *testing.T) {
 	if err := dirs.load(stateFile, &saved); err != nil {
 		t.Fatalf("load state.dat: %v", err)
 	}
-	if saved.Pending != nil || saved.Retry != 0 || saved.LastState != "sent" {
+	if saved.Pending != nil || saved.PendingBinding != "" || saved.Retry != 0 || saved.LastState != "sent" {
 		t.Fatalf("expected clean persisted state after recovery, got %+v", saved)
 	}
 }
@@ -1665,6 +1674,14 @@ func TestUsagePoisonPendingClearedEvenWhenFreshSnapshotAlsoRejected(t *testing.T
 	now := time.Now()
 	family, _, dirs := setupSyncFixture(t, now)
 
+	store, _, err := dirs.loadMemberships()
+	if err != nil {
+		t.Fatalf("loadMemberships: %v", err)
+	}
+	slotKey, slot, ok := store.slotForLogin(account)
+	if !ok {
+		t.Fatalf("missing slot for %s", account)
+	}
 	poison := &snapshot{
 		Basis: basis,
 		At:    now.Add(-2 * time.Minute).UnixMilli(),
@@ -1672,14 +1689,15 @@ func TestUsagePoisonPendingClearedEvenWhenFreshSnapshotAlsoRejected(t *testing.T
 			{Pool: "invalid-pool-name", Codes: []string{family.permit.Code}},
 		},
 	}
-	if err := dirs.save(stateFile, stateData{
-		Version:   version,
-		Interval:  300,
-		Retry:     30000,
-		LastState: "offline",
-		Pending:   poison,
-	}); err != nil {
-		t.Fatalf("save poison state.dat: %v", err)
+	if err := dirs.saveSlotState(slotKey, stateData{
+		Version:        version,
+		Interval:       300,
+		Retry:          30000,
+		LastState:      "offline",
+		Pending:        poison,
+		PendingBinding: slot.Member.localBinding(account),
+	}, false); err != nil {
+		t.Fatalf("save poison slot state: %v", err)
 	}
 
 	// Simulate persistent 400 (e.g. local clock still skewed >5m).
@@ -1695,7 +1713,7 @@ func TestUsagePoisonPendingClearedEvenWhenFreshSnapshotAlsoRejected(t *testing.T
 	if err := dirs.load(stateFile, &saved); err != nil {
 		t.Fatalf("load state.dat: %v", err)
 	}
-	if saved.Pending != nil || saved.Retry != 0 || saved.LastState != "rejected" {
+	if saved.Pending != nil || saved.PendingBinding != "" || saved.Retry != 0 || saved.LastState != "rejected" {
 		t.Fatalf("expected cleared pending in state.dat, got %+v", saved)
 	}
 
@@ -2246,5 +2264,175 @@ func TestStrictLocalAndMCPBoundariesRejectUnknownFields(t *testing.T) {
 	}
 	if _, rpcErr := session.handlePanelRPC(goodReq); rpcErr != nil {
 		t.Fatalf("valid MCP family_panel_action rejected: %+v", rpcErr)
+	}
+}
+
+func TestStalePendingFlushContinuesCurrentCollection(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	family, _, dirs := setupSyncFixture(t, now)
+	slotKey := loginSlotKey(account)
+
+	// Queue a pending snapshot on offline failure.
+	family.mu.Lock()
+	family.fail = true
+	family.mu.Unlock()
+	if st := dirs.syncRun(true); st.State != "offline" || !st.Pending {
+		t.Fatalf("expected offline with pending snapshot, got %+v", st)
+	}
+
+	saved, _, err := dirs.loadSlotState(slotKey, false)
+	if err != nil || saved.Pending == nil || saved.PendingBinding == "" {
+		t.Fatalf("expected Pending and PendingBinding persisted, err=%v saved=%+v", err, saved)
+	}
+
+	// Age the pending snapshot beyond one Interval (300s) so it is stale.
+	agedAt := now.Add(-10 * time.Minute).UnixMilli()
+	saved.Pending.At = agedAt
+	for i := range saved.Pending.Windows {
+		saved.Pending.Windows[i].Read = agedAt
+		if saved.Pending.Windows[i].Last > agedAt {
+			saved.Pending.Windows[i].Last = agedAt
+		}
+	}
+	if err := dirs.saveSlotState(slotKey, saved, false); err != nil {
+		t.Fatalf("saveSlotState aged pending: %v", err)
+	}
+
+	// Add a new call so current-cycle collection produces strictly higher spend
+	// and remove personal.dat to verify it gets refreshed after flushing stale pending.
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(t, cli, account, "response-00001", "response-stale-00002")
+	writeStep(t, cli, "conv-stale-2", "response-stale-00002", "gemini-4-carbon", now.Add(-2*time.Minute), tokens{Input: 200000, Output: 50000})
+	_ = os.Remove(filepath.Join(dirs.data, personalFile))
+
+	family.mu.Lock()
+	family.fail = false
+	family.mu.Unlock()
+
+	st := dirs.syncRun(true)
+	if st.State != "sent" || st.Pending || st.Retry != 0 {
+		t.Fatalf("expected stale pending flush + current sync to succeed, got %+v", st)
+	}
+	family.mu.Lock()
+	uploads := append([]snapshot(nil), family.uploads...)
+	family.mu.Unlock()
+	if len(uploads) != 2 {
+		t.Fatalf("expected 2 uploads (flushed stale pending + fresh current cycle), got %d", len(uploads))
+	}
+	if uploads[1].Windows[0].total() <= uploads[0].Windows[0].total() {
+		t.Fatalf("expected second upload to include newly collected call: first=%.4f second=%.4f",
+			uploads[0].Windows[0].total(), uploads[1].Windows[0].total())
+	}
+	if _, err := os.Stat(filepath.Join(dirs.data, personalFile)); err != nil {
+		t.Fatalf("expected personal.dat refreshed after stale pending flush: %v", err)
+	}
+}
+
+func TestStalePendingFlushDoesNotReuploadWhenCurrentCollectionFails(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	family, _, dirs := setupSyncFixture(t, now)
+	slotKey := loginSlotKey(account)
+
+	family.mu.Lock()
+	family.fail = true
+	family.mu.Unlock()
+	if st := dirs.syncRun(true); st.State != "offline" || !st.Pending {
+		t.Fatalf("expected offline with pending snapshot, got %+v", st)
+	}
+
+	saved, _, err := dirs.loadSlotState(slotKey, false)
+	if err != nil || saved.Pending == nil {
+		t.Fatalf("expected pending snapshot on disk, err=%v", err)
+	}
+	agedAt := now.Add(-10 * time.Minute).UnixMilli()
+	saved.Pending.At = agedAt
+	for i := range saved.Pending.Windows {
+		saved.Pending.Windows[i].Read = agedAt
+		if saved.Pending.Windows[i].Last > agedAt {
+			saved.Pending.Windows[i].Last = agedAt
+		}
+	}
+	if err := dirs.saveSlotState(slotKey, saved, false); err != nil {
+		t.Fatalf("saveSlotState aged pending: %v", err)
+	}
+
+	// Remove CLI evidence and verified-calls so current-cycle collection fails with
+	// noEvidence immediately after the stale pending snapshot is flushed.
+	cliConvDir := filepath.Join(dirs.home, ".gemini", "antigravity-cli", "conversations")
+	if entries, rdErr := os.ReadDir(cliConvDir); rdErr == nil {
+		for _, entry := range entries {
+			_ = os.RemoveAll(filepath.Join(cliConvDir, entry.Name()))
+		}
+	}
+	_ = os.Remove(filepath.Join(dirs.data, verifiedCallsFile))
+
+	family.mu.Lock()
+	family.fail = false
+	family.mu.Unlock()
+
+	st := dirs.syncRun(true)
+	if st.State != noEvidence.Error() || st.Pending {
+		t.Fatalf("expected noEvidence with Pending cleared after stale flush, got %+v", st)
+	}
+	family.mu.Lock()
+	uploadCount1 := len(family.uploads)
+	family.mu.Unlock()
+	if uploadCount1 != 1 {
+		t.Fatalf("expected 1 upload (stale pending flush), got %d", uploadCount1)
+	}
+	onDisk, _, err := dirs.loadSlotState(slotKey, false)
+	if err != nil || onDisk.Pending != nil || onDisk.PendingBinding != "" {
+		t.Fatalf("expected Pending/PendingBinding cleared on disk after stale flush, err=%v saved=%+v", err, onDisk)
+	}
+
+	// A subsequent sync while quota is still unavailable must NOT re-upload the flushed pending snapshot.
+	_ = dirs.syncRun(true)
+	family.mu.Lock()
+	uploadCount2 := len(family.uploads)
+	family.mu.Unlock()
+	if uploadCount2 != 1 {
+		t.Fatalf("flushed stale pending snapshot was re-uploaded: uploads=%d", uploadCount2)
+	}
+}
+
+func TestNoEvidenceWithSkipsPreservesExistingPersonalCache(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	family, _, dirs := setupSyncFixture(t, now)
+
+	if st := dirs.syncRun(true); st.State != "sent" || len(family.uploads) != 1 {
+		t.Fatalf("initial sync failed: %+v uploads=%d", st, len(family.uploads))
+	}
+	before := dirs.panelStatus().Personal
+	if len(before) == 0 || len(before[0].Buckets) == 0 {
+		t.Fatalf("expected populated personal.dat after initial sync, got %+v", before)
+	}
+
+	// Simulate transient scan failure: remove valid DB & verified-calls ledger and
+	// leave a corrupted conversation DB so evidenceWithConflicts reports skips > 0
+	// and collect returns noEvidence.
+	cliConvDir := filepath.Join(dirs.home, ".gemini", "antigravity-cli", "conversations")
+	entries, err := os.ReadDir(cliConvDir)
+	if err != nil {
+		t.Fatalf("ReadDir conversations: %v", err)
+	}
+	for _, entry := range entries {
+		_ = os.RemoveAll(filepath.Join(cliConvDir, entry.Name()))
+	}
+	if err := os.WriteFile(filepath.Join(cliConvDir, "corrupt.db"), []byte("not-a-valid-sqlite-database"), 0600); err != nil {
+		t.Fatalf("write corrupt db: %v", err)
+	}
+	_ = os.Remove(filepath.Join(dirs.data, verifiedCallsFile))
+
+	st := dirs.syncRun(true)
+	if st.State != noEvidence.Error() {
+		t.Fatalf("expected noEvidence state, got %+v", st)
+	}
+	if len(st.Skipped) == 0 {
+		t.Fatalf("expected non-empty Skipped diagnostics for corrupt DB, got %+v", st.Skipped)
+	}
+
+	after := dirs.panelStatus().Personal
+	if len(after) == 0 || len(after[0].Buckets) == 0 {
+		t.Fatalf("existing personal.dat was wiped during noEvidence with skips=%+v: after=%+v", st.Skipped, after)
 	}
 }

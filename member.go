@@ -38,6 +38,7 @@ type stateData struct {
 	Skipped           map[string]int `json:"skipped,omitempty"`
 	Audit             []string       `json:"audit,omitempty"`
 	Pending           *snapshot      `json:"pending,omitempty"`
+	PendingBinding    string         `json:"pendingBinding,omitempty"`
 }
 
 func (saved stateData) serverAutoUpgradeAllowed() bool {
@@ -545,7 +546,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	needsMembershipMigration := wasLegacy || migratedMembership || slotKey != canonicalKey || slot.AnchorBinding == "" || slot.VerifiedBinding == "" || slot.LocalBinding != currentLocalBinding
 	st.Server, st.Until, st.Scope = member.Server, member.Permit.Until, member.Scope
 	st.HistoryFrom = member.Permit.HistoryFrom
-	allowLegacyState := wasLegacy || len(store.Slots) == 1
+	allowLegacyState := wasLegacy
 	saved, migratedState, err := dirs.loadSlotState(canonicalKey, allowLegacyState)
 	if err != nil {
 		if errors.Is(err, errLockTimeout) {
@@ -781,25 +782,47 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	if err := verify(); err != nil {
 		return dirs.failSlot(slotKey, login, &saved, st, err, now)
 	}
-	if saved.Pending != nil && saved.Pending.Basis == basis && saved.Pending.At >= member.Permit.From && now.UnixMilli()-saved.Pending.At < (24*time.Hour).Milliseconds() {
+	expectedPendingBinding := member.localBinding(login)
+	if saved.Pending != nil && saved.PendingBinding == expectedPendingBinding && saved.Pending.Basis == basis && saved.Pending.At >= member.Permit.From && now.UnixMilli()-saved.Pending.At < (24*time.Hour).Milliseconds() {
+		pendingAt := saved.Pending.At
 		if err := member.post(ctx, "/v1/usage", member.Upload, saved.Pending, nil); err != nil {
 			if !errors.Is(err, rejected) {
 				return dirs.failSlot(slotKey, login, &saved, st, err, now)
 			}
 			saved.Pending = nil
+			saved.PendingBinding = ""
 		} else {
 			book := dirs.loadBookForSlot(member, slotKey)
 			book.update(*saved.Pending)
 			bookErr := dirs.saveBookForSlot(slotKey, book)
 			saved.Pending = nil
-			out := dirs.sentSlot(slotKey, &saved, st, time.Now())
-			if bookErr != nil && out.State == "sent" {
-				out.State = invalidStorage.Error()
+			saved.PendingBinding = ""
+			saved.Retry = 0
+			st.Pending = false
+			st.Retry = 0
+			interval := saved.Interval
+			if interval < 60 || interval > 3600 {
+				interval = 300
 			}
-			return out
+			if now.UnixMilli()-pendingAt >= int64(interval)*1000 {
+				saved.Sent = time.Now().UnixMilli()
+				st.Sent = saved.Sent
+				if dirs.saveSlotState(slotKey, saved, false) != nil {
+					st.State = invalidStorage.Error()
+					return st
+				}
+			} else {
+				out := dirs.sentSlot(slotKey, &saved, st, time.Now())
+				if bookErr != nil && out.State == "sent" {
+					out.State = invalidStorage.Error()
+				}
+				return out
+			}
 		}
 	}
 	saved.Pending = nil
+	saved.PendingBinding = ""
+	st.Pending = false
 	quota, quotaErr := dirs.quotaWithErr(ctx, member, login)
 	if quotaErr != nil && !isQuotaDiagnostic(quotaErr) {
 		if errors.Is(quotaErr, proxyEnvBlocked) {
@@ -857,7 +880,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		}
 	}
 	if err != nil {
-		if errors.Is(err, noEvidence) && ctx.Err() == nil && dirs.guard(member, login, time.Now()) == nil {
+		if errors.Is(err, noEvidence) && len(skips) == 0 && ctx.Err() == nil && dirs.guard(member, login, time.Now()) == nil {
 			_ = dirs.savePersonalSlotLocked(ctx, personalFile, slotKey, personal)
 		}
 		return dirs.failSlot(slotKey, login, &saved, st, err, now)
@@ -882,6 +905,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	if err != nil {
 		if errors.Is(err, offline) {
 			saved.Pending = &report
+			saved.PendingBinding = member.localBinding(login)
 		}
 		return dirs.failSlot(slotKey, login, &saved, st, err, now)
 	}
@@ -919,6 +943,7 @@ func (dirs paths) completeSlot(slotKey string, saved *stateData, st reportStatus
 	saved.Next = now.Add(nextDelay).UnixMilli()
 	saved.Retry = 0
 	saved.Pending = nil
+	saved.PendingBinding = ""
 	st.State, st.Sent, st.Next, st.Retry, st.Pending, st.Audit = state, saved.Sent, saved.Next, 0, false, saved.Audit
 	st.AutoUpgrade = boolPtr(dirs.localAutoUpgradeEnabled())
 	st.ServerAutoUpgrade = boolPtr(saved.serverAutoUpgradeAllowed())
@@ -995,7 +1020,7 @@ func (dirs paths) manualUpgrade() reportStatus {
 		st.UpgradeResult = proxyEnvBlocked.Error()
 		return st
 	}
-	allowLegacyState := slot.Legacy || len(store.Slots) == 1
+	allowLegacyState := slot.Legacy
 	saved, _, loadErr := dirs.loadSlotState(canonicalKey, allowLegacyState)
 	if loadErr != nil {
 		if errors.Is(loadErr, errLockTimeout) {
@@ -1111,14 +1136,14 @@ func (dirs paths) failSlot(slotKey, login string, saved *stateData, st reportSta
 	case errors.Is(err, denied):
 		return dirs.stopSlot(slotKey, login, "denied")
 	case errors.Is(err, readOnly):
-		saved.Pending, saved.Retry = nil, 0
+		saved.Pending, saved.PendingBinding, saved.Retry = nil, "", 0
 		if saved.Interval < 60 || saved.Interval > 3600 {
 			saved.Interval = 300
 		}
 		saved.Next = now.Add(time.Duration(saved.Interval) * time.Second).UnixMilli()
 		st.State, st.Pending = readOnly.Error(), false
 	case errors.Is(err, rejected):
-		saved.Pending, saved.Retry = nil, 0
+		saved.Pending, saved.PendingBinding, saved.Retry = nil, "", 0
 		if saved.Interval < 60 || saved.Interval > 3600 {
 			saved.Interval = 300
 		}
