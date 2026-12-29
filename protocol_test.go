@@ -526,3 +526,153 @@ func TestDecodeResponseMemberHeartbeatFields(t *testing.T) {
 		}
 	})
 }
+
+func TestEarlyResetHeaderAndTenFieldRoundTrip(t *testing.T) {
+	now := time.Now().UnixMilli()
+	cycleStart := now - int64(72*time.Hour/time.Millisecond)
+	earlyReset1 := now - int64(24*time.Hour/time.Millisecond)
+	earlyReset2 := now - int64(6*time.Hour/time.Millisecond)
+	postStart := earlyReset2
+	resetAt := cycleStart + int64(168*time.Hour/time.Millisecond)
+	usedVal := 12.5
+	obsUSD := 48.25
+
+	wantReport := familyReport{
+		Group:         "EarlyReset-Group",
+		Now:           now,
+		UploadAllowed: true,
+		Pools: []memberPool{{
+			Name:            "Gemini",
+			Start:           postStart,
+			CycleStart:      cycleStart,
+			Used:            &usedVal,
+			Read:            now - 60_000,
+			Reset:           resetAt,
+			EarlyResetCount: 2,
+			EarlyResetAt:    earlyReset2,
+			EarlyResets:     []int64{earlyReset1, earlyReset2},
+			Observations: []quotaObservation{{
+				At:   postStart + 60_000,
+				Used: 12.5,
+				USD:  &obsUSD,
+			}},
+			CycleObservations: []quotaObservation{
+				{At: cycleStart + 60_000, Used: 35.0, USD: &obsUSD},
+				{At: postStart + 60_000, Used: 12.5, USD: &obsUSD},
+			},
+			UsageTimeline: []memberPoint{{
+				At:          postStart + 60_000,
+				USD:         10.0,
+				DeltaUSD:    10.0,
+				TotalTokens: 1_000_000,
+			}},
+			CycleUsageTimeline: []memberPoint{
+				{At: cycleStart + 60_000, USD: 38.25, DeltaUSD: 38.25, TotalTokens: 4_000_000},
+				{At: postStart + 60_000, USD: 48.25, DeltaUSD: 10.0, TotalTokens: 5_000_000},
+			},
+		}},
+		Members: []memberRow{{
+			Name: "林尘",
+			You:  true,
+			Usage: []memberUse{{
+				Pool:                    "Gemini",
+				At:                      now - 60_000,
+				TotalTokens:             1_000_000,
+				TimelineSource:          "buckets",
+				Timeline:                []memberPoint{{At: postStart + 60_000, USD: 10.0, DeltaUSD: 10.0, TotalTokens: 1_000_000}},
+				PreReset:                &amount{Input: 12.0, Output: 20.25, Cache: 6.0, Unpriced: 2, Incomplete: true},
+				PreResetTokens:          4_000_000,
+				PreResetEstimatedTokens: true,
+				CycleTimeline: []memberPoint{
+					{At: cycleStart + 60_000, USD: 38.25, DeltaUSD: 38.25, TotalTokens: 4_000_000, EstimatedTokens: true},
+					{At: postStart + 60_000, USD: 48.25, DeltaUSD: 10.0, TotalTokens: 5_000_000, EstimatedTokens: true},
+				},
+				amount: amount{Input: 4.0, Output: 5.0, Cache: 1.0},
+			}},
+		}},
+	}
+	payloadBytes, err := json.Marshal(wantReport)
+	if err != nil {
+		t.Fatalf("marshal wantReport: %v", err)
+	}
+
+	gotHeaders := map[string]string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeaders[r.URL.Path] = r.Header.Get(hdrEarlyReset)
+		if r.URL.Path == "/v1/check" {
+			w.Header().Set("Content-Type", reportMediaType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payloadBytes)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	member := membership{
+		Server: server.URL,
+		redemption: redemption{
+			Upload: strings.Repeat("a", 64),
+		},
+	}
+
+	snap := &snapshot{
+		Basis: basis,
+		At:    now,
+		Windows: []window{{
+			Pool:   "Gemini",
+			amount: amount{Input: 1.0, Output: 2.0, Cache: 0.5},
+		}},
+	}
+	if err := member.request(t.Context(), "/v1/usage", member.Upload, snap, nil, false, false); err != nil {
+		t.Fatalf("/v1/usage request failed: %v", err)
+	}
+	if gotHeaders["/v1/usage"] != "" {
+		t.Fatalf("/v1/usage %s = %q, want empty (report capability headers belong on /v1/check report requests)", hdrEarlyReset, gotHeaders["/v1/usage"])
+	}
+
+	var decoded familyReport
+	if err := member.request(t.Context(), "/v1/check", member.Upload, nil, &decoded, false, true); err != nil {
+		t.Fatalf("/v1/check request failed: %v", err)
+	}
+	if gotHeaders["/v1/check"] != "1" {
+		t.Fatalf("/v1/check %s = %q, want \"1\"", hdrEarlyReset, gotHeaders["/v1/check"])
+	}
+
+	if len(decoded.Pools) != 1 || len(decoded.Members) != 1 || len(decoded.Members[0].Usage) != 1 {
+		t.Fatalf("unexpected decoded structure: %+v", decoded)
+	}
+	pool := decoded.Pools[0]
+	if pool.CycleStart != cycleStart || pool.EarlyResetCount != 2 || pool.EarlyResetAt != earlyReset2 ||
+		len(pool.EarlyResets) != 2 || pool.EarlyResets[0] != earlyReset1 || pool.EarlyResets[1] != earlyReset2 ||
+		len(pool.CycleObservations) != 2 || len(pool.CycleUsageTimeline) != 2 {
+		t.Fatalf("memberPool 6 early-reset fields mismatch: %+v", pool)
+	}
+	use := decoded.Members[0].Usage[0]
+	if use.PreReset == nil || use.PreReset.Input != 12.0 || use.PreReset.Output != 20.25 || use.PreReset.Cache != 6.0 ||
+		use.PreReset.Unpriced != 2 || !use.PreReset.Incomplete ||
+		use.PreResetTokens != 4_000_000 || !use.PreResetEstimatedTokens || len(use.CycleTimeline) != 2 {
+		t.Fatalf("memberUse 4 early-reset fields mismatch: %+v", use)
+	}
+
+	// Legacy server response omitting all 10 early-reset fields decodes cleanly to zero values.
+	legacyJSON := `{"group":"Legacy","now":` + fmt.Sprintf("%d", now) + `,"uploadAllowed":true,"pools":[{"name":"Gemini","read":` + fmt.Sprintf("%d", now) + `,"reset":` + fmt.Sprintf("%d", resetAt) + `}],"members":[{"name":"小林","usage":[{"pool":"Gemini","at":` + fmt.Sprintf("%d", now) + `,"input":1,"output":2,"cache":0}]}]}`
+	var legacy familyReport
+	if !decodeResponse([]byte(legacyJSON), &legacy) {
+		t.Fatalf("decodeResponse failed on legacy payload")
+	}
+	if legacy.Pools[0].CycleStart != 0 || legacy.Pools[0].EarlyResetCount != 0 || legacy.Pools[0].EarlyResetAt != 0 ||
+		len(legacy.Pools[0].EarlyResets) != 0 || len(legacy.Pools[0].CycleObservations) != 0 || len(legacy.Pools[0].CycleUsageTimeline) != 0 {
+		t.Fatalf("expected zero early-reset pool fields for legacy payload, got %+v", legacy.Pools[0])
+	}
+	if legacy.Members[0].Usage[0].PreReset != nil || legacy.Members[0].Usage[0].PreResetTokens != 0 ||
+		legacy.Members[0].Usage[0].PreResetEstimatedTokens || len(legacy.Members[0].Usage[0].CycleTimeline) != 0 {
+		t.Fatalf("expected zero early-reset memberUse fields for legacy payload, got %+v", legacy.Members[0].Usage[0])
+	}
+
+	// Strict decoding contract for local membership.dat remains intact.
+	var strictMember membership
+	if strict([]byte(`{"Server":"https://example.test","unknownFutureField":true}`), &strictMember) {
+		t.Fatalf("strict() must continue rejecting unknown fields for membership.dat")
+	}
+}
