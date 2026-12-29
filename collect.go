@@ -32,6 +32,11 @@ func (record reading) current(grant permit, now int64) bool {
 		record.Reset-week <= record.Read && record.Used >= 0 && record.Used <= 100
 }
 
+func (record reading) expired(grant permit, now int64) bool {
+	return record.Pool != "" && record.Read >= grant.From && record.Read <= now && record.Reset > 0 &&
+		record.Reset <= now && record.Reset-week <= record.Read && record.Used >= 0 && record.Used <= 100
+}
+
 type fraction struct {
 	Left  *float64 `json:"remainingFraction"`
 	Alt   *float64 `json:"remaining_fraction"`
@@ -262,71 +267,143 @@ func usageEmailMatches(login string, emails ...string) bool {
 	return true
 }
 
+type usageReport struct {
+	Status, Email string
+	Command       struct {
+		Name string
+		Data struct {
+			Email  string
+			Groups []struct {
+				DisplayName, Name, Description string
+				LegacyName                     string `json:"display_name"`
+				Buckets                        []bucket
+			}
+		}
+	}
+}
+
+func decodeUsageReport(raw []byte, login string) (usageReport, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return usageReport{}, quotaParseErr
+	}
+	var report usageReport
+	if json.Unmarshal(raw, &report) != nil || report.Status != "SUCCESS" || report.Command.Name != "usage" {
+		return usageReport{}, quotaParseErr
+	}
+	if !usageEmailMatches(login, report.Email, report.Command.Data.Email) {
+		return usageReport{}, quotaEmailMismatch
+	}
+	return report, nil
+}
+
+func usageGroupPoolName(displayName, legacyName, name string) string {
+	chosen := displayName
+	if chosen == "" {
+		chosen = legacyName
+	}
+	if chosen == "" {
+		chosen = name
+	}
+	return strings.ReplaceAll(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(chosen), " models"), " Models"), " and ", " & ")
+}
+
+func isWeeklyBucket(item bucket) bool {
+	id := normalize(item.BucketID + item.LegacyID + item.ID)
+	if id == "" || item.Disabled {
+		return false
+	}
+	switch normalize(item.Window) {
+	case "weekly", "week", "7d", "seven_days", "seven days":
+		return true
+	case "":
+		return strings.HasSuffix(id, "weekly") || strings.HasSuffix(id, "7d")
+	default:
+		return false
+	}
+}
+
+func cachedQuotaHasExpiredPool(raw []byte, login string, grant permit, readAt, now int64) bool {
+	report, err := decodeUsageReport(raw, login)
+	if err != nil {
+		return false
+	}
+	activePools := map[string]bool{}
+	expiredPools := map[string]bool{}
+	for _, group := range report.Command.Data.Groups {
+		pool := usageGroupPoolName(group.DisplayName, group.LegacyName, group.Name)
+		for _, item := range group.Buckets {
+			if !isWeeklyBucket(item) {
+				continue
+			}
+			left, ok := item.left()
+			if !ok {
+				continue
+			}
+			record := reading{Pool: pool, Read: readAt, Reset: item.deadline(), Used: math.Round((1-left)*1e8) / 1e6}
+			if record.current(grant, now) {
+				activePools[pool] = true
+			} else if record.expired(grant, now) {
+				expiredPools[pool] = true
+			}
+		}
+	}
+	for pool := range expiredPools {
+		if !activePools[pool] {
+			return true
+		}
+	}
+	return false
+}
+
 func parseUsage(raw []byte, login string, grant permit, now int64) []reading {
 	readings, _ := parseUsageWithReason(raw, login, grant, now)
 	return readings
 }
 
 func parseUsageWithReason(raw []byte, login string, grant permit, now int64) ([]reading, error) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil, quotaParseErr
-	}
-	var report struct {
-		Status, Email string
-		Command       struct {
-			Name string
-			Data struct {
-				Email  string
-				Groups []struct {
-					DisplayName, Name, Description string
-					LegacyName                     string `json:"display_name"`
-					Buckets                        []bucket
-				}
-			}
-		}
-	}
-	if json.Unmarshal(raw, &report) != nil || report.Status != "SUCCESS" || report.Command.Name != "usage" {
-		return nil, quotaParseErr
-	}
-	if !usageEmailMatches(login, report.Email, report.Command.Data.Email) {
-		return nil, quotaEmailMismatch
+	readings, _, err := parseUsageDetailed(raw, login, grant, now)
+	return readings, err
+}
+
+func parseUsageDetailed(raw []byte, login string, grant permit, now int64) ([]reading, bool, error) {
+	report, err := decodeUsageReport(raw, login)
+	if err != nil {
+		return nil, false, err
 	}
 	var result []reading
+	activePools := map[string]bool{}
+	expiredPools := map[string]bool{}
 	for _, group := range report.Command.Data.Groups {
-		name := group.DisplayName
-		if name == "" {
-			name = group.LegacyName
-		}
-		if name == "" {
-			name = group.Name
-		}
-		pool := strings.ReplaceAll(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(name), " models"), " Models"), " and ", " & ")
+		pool := usageGroupPoolName(group.DisplayName, group.LegacyName, group.Name)
 		models := extractPoolModels(group.Description, pool)
 		for _, item := range group.Buckets {
-			id := normalize(item.BucketID + item.LegacyID + item.ID)
-			if id == "" || item.Disabled {
-				continue
-			}
-			switch normalize(item.Window) {
-			case "weekly", "week", "7d", "seven_days", "seven days":
-			case "":
-				if !strings.HasSuffix(id, "weekly") && !strings.HasSuffix(id, "7d") {
-					continue
-				}
-			default:
+			if !isWeeklyBucket(item) {
 				continue
 			}
 			left, ok := item.left()
+			if !ok {
+				continue
+			}
 			record := reading{Pool: pool, Read: now, Reset: item.deadline(), Models: models, Used: math.Round((1-left)*1e8) / 1e6}
-			if ok && record.current(grant, now) {
+			if record.current(grant, now) {
 				result = append(result, record)
+				activePools[pool] = true
+			} else if record.expired(grant, now) {
+				expiredPools[pool] = true
 			}
 		}
 	}
-	if len(result) == 0 {
-		return nil, quotaNoReset
+	hasExpiredPool := false
+	for pool := range expiredPools {
+		if !activePools[pool] {
+			hasExpiredPool = true
+			break
+		}
 	}
-	return result, nil
+	if len(result) == 0 {
+		return nil, hasExpiredPool, quotaNoReset
+	}
+	return result, hasExpiredPool, nil
 }
 
 type localQuotaReading struct {
@@ -583,6 +660,11 @@ func anyReadingAcceptsModel(pools []reading, model string) bool {
 }
 
 func choosePools(all []reading, grant permit, now int64) []reading {
+	pools, _ := choosePoolsDetailed(all, grant, now)
+	return pools
+}
+
+func choosePoolsDetailed(all []reading, grant permit, now int64) ([]reading, bool) {
 	var latest int64
 	for _, item := range all {
 		if item.current(grant, now) {
@@ -590,13 +672,20 @@ func choosePools(all []reading, grant permit, now int64) []reading {
 		}
 	}
 	pools := map[string]reading{}
+	expiredPools := map[string]bool{}
 	for _, item := range all {
-		if !item.current(grant, now) || item.Read != latest {
+		if !item.current(grant, now) {
+			if item.expired(grant, now) {
+				expiredPools[item.Pool] = true
+			}
+			continue
+		}
+		if item.Read != latest {
 			continue
 		}
 		if before, exists := pools[item.Pool]; exists {
 			if before.Reset != item.Reset || before.Used != item.Used {
-				return nil
+				return nil, false
 			}
 			item.Models = append(slices.Clone(item.Models), before.Models...)
 		}
@@ -611,13 +700,20 @@ func choosePools(all []reading, grant permit, now int64) []reading {
 		pools[item.Pool] = item
 	}
 	if len(pools) > 32 {
-		return nil
+		return nil, false
 	}
 	var result []reading
 	for _, key := range slices.Sorted(maps.Keys(pools)) {
 		result = append(result, pools[key])
 	}
-	return result
+	hasExpiredPool := false
+	for name := range expiredPools {
+		if _, covered := pools[name]; !covered {
+			hasExpiredPool = true
+			break
+		}
+	}
+	return result, hasExpiredPool
 }
 
 type bookWindow struct {
