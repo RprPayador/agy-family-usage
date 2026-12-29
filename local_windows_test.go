@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1008,4 +1009,288 @@ func stubTransientKeyStoreOutage(t *testing.T) func(bool) {
 	return func(outage bool) {
 		failed.Store(outage)
 	}
+}
+
+func readWindowsDirDACLSDDL(t *testing.T, dir string) string {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(
+		dir,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION,
+	)
+	if err != nil || sd == nil {
+		t.Fatalf("GetNamedSecurityInfo(%q) failed: sd=%v err=%v", dir, sd, err)
+	}
+	return sd.String()
+}
+
+func createWindowsJunction(t *testing.T, linkPath, targetPath string) {
+	t.Helper()
+	out, err := exec.Command("cmd", "/c", "mklink", "/J", linkPath, targetPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("mklink /J %q %q failed: %v (%s)", linkPath, targetPath, err, string(out))
+	}
+	t.Cleanup(func() { _ = os.Remove(linkPath) })
+}
+
+func TestWindowsCustomDataDirValidationAndACLGuardrails(t *testing.T) {
+	realHome, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateBase, err := os.MkdirTemp(realHome, ".agy-usage-win-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(privateBase) })
+
+	// 1. Valid custom local private subdirectory (existing & non-existent) succeeds,
+	// preserves defaultData/trustedDataDir isolation, and applies protected user-only DACL.
+	t.Run("accepts valid private custom directory and applies protected user DACL", func(t *testing.T) {
+		validExisting := filepath.Join(privateBase, "valid-existing")
+		if err := os.Mkdir(validExisting, 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AGY_FAMILY_USAGE_DATA", validExisting)
+		dirs, err := layout()
+		if err != nil {
+			t.Fatalf("layout() rejected valid existing custom dir: %v", err)
+		}
+		if dirs.data != validExisting {
+			t.Fatalf("dirs.data = %q, want %q", dirs.data, validExisting)
+		}
+		wantDefault := filepath.Join(os.Getenv("LOCALAPPDATA"), "agy-family-usage")
+		if !pathEqual(dirs.defaultData, wantDefault) || !pathEqual(dirs.trustedDataDir(), wantDefault) {
+			t.Fatalf("trustedDataDir isolation broken: defaultData=%q trustedDataDir=%q want=%q",
+				dirs.defaultData, dirs.trustedDataDir(), wantDefault)
+		}
+		if err := ensureDataDir(dirs.data); err != nil {
+			t.Fatalf("ensureDataDir(%q) failed: %v", dirs.data, err)
+		}
+
+		sd, err := windows.GetNamedSecurityInfo(dirs.data, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		if err != nil || sd == nil {
+			t.Fatalf("GetNamedSecurityInfo failed: %v", err)
+		}
+		ctrl, _, err := sd.Control()
+		if err != nil {
+			t.Fatalf("sd.Control failed: %v", err)
+		}
+		if ctrl&windows.SE_DACL_PROTECTED == 0 {
+			t.Fatalf("expected SE_DACL_PROTECTED on %q, control=0x%x", dirs.data, ctrl)
+		}
+		token, err := windows.OpenCurrentProcessToken()
+		if err != nil {
+			t.Fatalf("OpenCurrentProcessToken failed: %v", err)
+		}
+		defer token.Close()
+		user, err := token.GetTokenUser()
+		if err != nil {
+			t.Fatalf("GetTokenUser failed: %v", err)
+		}
+		sddl := sd.String()
+		if !strings.Contains(sddl, user.User.Sid.String()) {
+			t.Fatalf("expected DACL SDDL %q to contain current user SID %s", sddl, user.User.Sid.String())
+		}
+
+		// Non-existent nested directory under a valid private ancestor is also accepted.
+		validNew := filepath.Join(privateBase, "nested-new", "agy-data")
+		t.Setenv("AGY_FAMILY_USAGE_DATA", "  "+validNew+"  ")
+		newDirs, err := layout()
+		if err != nil || newDirs.data != validNew {
+			t.Fatalf("layout() rejected valid non-existent custom dir: dirs=%+v err=%v", newDirs, err)
+		}
+		if err := ensureDataDir(newDirs.data); err != nil {
+			t.Fatalf("ensureDataDir(%q) failed: %v", newDirs.data, err)
+		}
+	})
+
+	// 2. Reject invalid/dangerous AGY_FAMILY_USAGE_DATA paths and preserve existing ACLs.
+	t.Run("rejects dangerous AGY_FAMILY_USAGE_DATA paths without modifying ACLs", func(t *testing.T) {
+		syncConsumer := filepath.Join(privateBase, "SyncConsumerRoot")
+		syncCommercial := filepath.Join(privateBase, "SyncCommercialRoot")
+		syncDefault := filepath.Join(privateBase, "SyncDefaultRoot")
+		for _, d := range []string{syncConsumer, syncCommercial, syncDefault} {
+			if err := os.Mkdir(d, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("OneDrive", syncDefault)
+		t.Setenv("OneDriveConsumer", syncConsumer)
+		t.Setenv("OneDriveCommercial", syncCommercial)
+
+		regularFile := filepath.Join(privateBase, "not-a-dir.txt")
+		if err := os.WriteFile(regularFile, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		privateTarget := filepath.Join(privateBase, "junction-target")
+		if err := os.Mkdir(privateTarget, 0700); err != nil {
+			t.Fatal(err)
+		}
+		junctionDirect := filepath.Join(privateBase, "junction-direct")
+		createWindowsJunction(t, junctionDirect, privateTarget)
+
+		junctionToCloud := filepath.Join(privateBase, "junction-to-cloud")
+		createWindowsJunction(t, junctionToCloud, syncDefault)
+
+		driveRoot := filepath.VolumeName(privateBase) + `\`
+		rejectedPaths := []string{
+			`relative\path`,
+			`C:relative-drive-path`,
+			`\\server\share\agy-data`,
+			`\\?\` + filepath.Join(privateBase, "device-extended"),
+			`\\.\` + filepath.Join(privateBase, "device-dot"),
+			driveRoot,
+			realHome,
+			os.Getenv("APPDATA"),
+			os.Getenv("LOCALAPPDATA"),
+			os.Getenv("SystemRoot"),
+			filepath.Join(os.Getenv("SystemRoot"), "Temp"),
+			os.Getenv("ProgramFiles"),
+			filepath.Join(os.Getenv("ProgramFiles"), "agy-data"),
+			os.Getenv("ProgramData"),
+			filepath.Join(os.Getenv("ProgramData"), "agy-data"),
+			os.Getenv("PUBLIC"),
+			filepath.Join(os.Getenv("PUBLIC"), "agy-data"),
+			os.Getenv("TEMP"),
+			filepath.Join(os.Getenv("TEMP"), "agy-data"),
+			filepath.Join(privateBase, "Dropbox", "agy-data"),
+			filepath.Join(privateBase, "Google Drive", "agy-data"),
+			filepath.Join(privateBase, "OneDrive - Personal", "agy-data"),
+			syncDefault,
+			filepath.Join(syncDefault, "agy-data"),
+			filepath.Join(syncConsumer, "agy-data"),
+			filepath.Join(syncCommercial, "agy-data"),
+			regularFile,
+			filepath.Join(regularFile, "child"),
+			junctionDirect,
+			filepath.Join(junctionToCloud, "child"),
+		}
+		if pf86 := os.Getenv("ProgramFiles(x86)"); pf86 != "" {
+			rejectedPaths = append(rejectedPaths, pf86, filepath.Join(pf86, "agy-data"))
+		}
+		if tmpDir := os.Getenv("TMP"); tmpDir != "" {
+			rejectedPaths = append(rejectedPaths, tmpDir, filepath.Join(tmpDir, "agy-data"))
+		}
+
+		// Record ACL before layout() checks on existing rejected directories.
+		beforeSyncACL := readWindowsDirDACLSDDL(t, syncDefault)
+		beforeTargetACL := readWindowsDirDACLSDDL(t, privateTarget)
+
+		for _, bad := range rejectedPaths {
+			if strings.TrimSpace(bad) == "" {
+				continue
+			}
+			t.Setenv("AGY_FAMILY_USAGE_DATA", bad)
+			if _, err := layout(); !errors.Is(err, invalidStorage) {
+				t.Fatalf("expected layout() to reject AGY_FAMILY_USAGE_DATA=%q with invalidStorage, got %v", bad, err)
+			}
+		}
+
+		if after := readWindowsDirDACLSDDL(t, syncDefault); after != beforeSyncACL {
+			t.Fatalf("rejected OneDrive dir ACL was modified: before=%q after=%q", beforeSyncACL, after)
+		}
+		if after := readWindowsDirDACLSDDL(t, privateTarget); after != beforeTargetACL {
+			t.Fatalf("junction target dir ACL was modified: before=%q after=%q", beforeTargetACL, after)
+		}
+	})
+
+	// 3. Reject existing directory owned by a different SID.
+	t.Run("rejects directory owned by another SID", func(t *testing.T) {
+		foreignDir := filepath.Join(privateBase, "foreign-owned")
+		if err := os.Mkdir(foreignDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		systemSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+		if err != nil {
+			t.Fatalf("CreateWellKnownSid failed: %v", err)
+		}
+		origOwnerFn := fileOwnerSIDFunc
+		origACL := dataDirACL
+		t.Cleanup(func() {
+			fileOwnerSIDFunc = origOwnerFn
+			dataDirACL = origACL
+		})
+		fileOwnerSIDFunc = func(string) (*windows.SID, error) {
+			return systemSID.Copy()
+		}
+		aclCalled := false
+		dataDirACL = func(string) error {
+			aclCalled = true
+			return nil
+		}
+
+		t.Setenv("AGY_FAMILY_USAGE_DATA", foreignDir)
+		if _, err := layout(); !errors.Is(err, invalidStorage) {
+			t.Fatalf("expected layout() to reject foreign-owned dir, got %v", err)
+		}
+		if err := ensureDataDir(foreignDir); !errors.Is(err, invalidStorage) {
+			t.Fatalf("expected ensureDataDir() to reject foreign-owned dir, got %v", err)
+		}
+		if aclCalled {
+			t.Fatal("dataDirACL must not be invoked on foreign-owned directory")
+		}
+	})
+
+	// 4. Direct paths{data: ...} calls to ensureDataDir, save, and openLockHandle
+	// must block dangerous paths and reparse points without calling dataDirACL.
+	t.Run("direct ensureDataDir save and openLockHandle block dangerous paths without calling dataDirACL", func(t *testing.T) {
+		stubAuthenticatedSealer(t)
+		origACL := dataDirACL
+		t.Cleanup(func() { dataDirACL = origACL })
+
+		aclCalls := 0
+		dataDirACL = func(string) error {
+			aclCalls++
+			return nil
+		}
+
+		targetDir := filepath.Join(privateBase, "direct-junction-target")
+		if err := os.Mkdir(targetDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		junctionDir := filepath.Join(privateBase, "direct-junction")
+		createWindowsJunction(t, junctionDir, targetDir)
+
+		driveRoot := filepath.VolumeName(privateBase) + `\`
+		blockedDirect := []string{
+			`relative\dir`,
+			`\\server\share\dir`,
+			driveRoot,
+			realHome,
+			os.Getenv("APPDATA"),
+			os.Getenv("LOCALAPPDATA"),
+			os.Getenv("SystemRoot"),
+			filepath.Join(os.Getenv("SystemRoot"), "Temp"),
+			os.Getenv("ProgramData"),
+			os.Getenv("PUBLIC"),
+			filepath.Join(os.Getenv("PUBLIC"), "agy-sub"),
+			os.Getenv("TEMP"),
+			filepath.Join(privateBase, "OneDrive", "agy-sub"),
+			junctionDir,
+		}
+
+		for _, bad := range blockedDirect {
+			if strings.TrimSpace(bad) == "" {
+				continue
+			}
+			dirs := paths{data: bad}
+			if err := ensureDataDir(bad); !errors.Is(err, invalidStorage) {
+				t.Fatalf("ensureDataDir(%q) = %v, want invalidStorage", bad, err)
+			}
+			if err := dirs.save(stateFile, stateData{LastState: "sent"}); !errors.Is(err, invalidStorage) {
+				t.Fatalf("save() on %q = %v, want invalidStorage", bad, err)
+			}
+			if handle, err := dirs.openLockHandle(syncLockFile); !errors.Is(err, invalidStorage) || handle != 0 {
+				if handle != 0 {
+					closeLock(handle)
+				}
+				t.Fatalf("openLockHandle() on %q = (%v, %v), want (0, invalidStorage)", bad, handle, err)
+			}
+		}
+		if aclCalls != 0 {
+			t.Fatalf("dataDirACL was called %d times on blocked paths, want 0", aclCalls)
+		}
+	})
 }

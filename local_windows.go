@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,7 +18,12 @@ import (
 
 type lockHandle = windows.Handle
 
-var storageMigrationMu sync.Mutex
+var (
+	storageMigrationMu   sync.Mutex
+	currentOwnerSIDsFunc = currentProcessOwnerSIDs
+	fileOwnerSIDFunc     = pathOwnerSID
+	fileAttributesFunc   = pathFileAttributes
+)
 
 func isTransientIOConflict(err error) bool {
 	if err == nil || errors.Is(err, os.ErrNotExist) {
@@ -33,12 +39,311 @@ func isPathNotFound(err error) bool {
 	return errors.Is(err, windows.ERROR_PATH_NOT_FOUND)
 }
 
+func isWindowsNotExist(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, windows.ERROR_FILE_NOT_FOUND) ||
+		errors.Is(err, windows.ERROR_PATH_NOT_FOUND)
+}
+
 func localPath(path string) bool {
 	return filepath.IsAbs(path) && len(filepath.VolumeName(path)) == 2
 }
 
 func pathEqual(a, b string) bool {
 	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+}
+
+func isUnderPath(path, base string) bool {
+	if strings.TrimSpace(path) == "" || strings.TrimSpace(base) == "" {
+		return false
+	}
+	cp := filepath.Clean(path)
+	cb := filepath.Clean(base)
+	if strings.EqualFold(cp, cb) {
+		return true
+	}
+	prefix := strings.ToLower(cb)
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	return strings.HasPrefix(strings.ToLower(cp), prefix)
+}
+
+func stripExtendedPathPrefix(path string) string {
+	if strings.HasPrefix(path, `\\?\`) && len(path) >= 6 && path[5] == ':' {
+		return path[4:]
+	}
+	return path
+}
+
+// canonicalDataDir normalizes dataDir by resolving symlinks, junctions, and 8.3
+// short names along the longest existing ancestor prefix.
+func canonicalDataDir(dataDir string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(dataDir))
+	if cleaned == "" || cleaned == "." {
+		return ""
+	}
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	cur := cleaned
+	var suffix []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			resolved = stripExtendedPathPrefix(resolved)
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			cleaned = filepath.Clean(resolved)
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+	return stripExtendedPathPrefix(cleaned)
+}
+
+func isDriveRoot(path string) bool {
+	cleaned := filepath.Clean(path)
+	vol := filepath.VolumeName(cleaned)
+	if len(vol) != 2 {
+		return false
+	}
+	return strings.EqualFold(cleaned, vol+string(filepath.Separator))
+}
+
+func matchesConfiguredDir(path, base string, under bool) bool {
+	base = strings.TrimSpace(base)
+	if !localPath(base) {
+		return false
+	}
+	if under {
+		if isUnderPath(path, base) {
+			return true
+		}
+		if canonBase := canonicalDataDir(base); canonBase != "" && isUnderPath(path, canonBase) {
+			return true
+		}
+		return false
+	}
+	if pathEqual(path, base) {
+		return true
+	}
+	if canonBase := canonicalDataDir(base); canonBase != "" && pathEqual(path, canonBase) {
+		return true
+	}
+	return false
+}
+
+func isPlatformCloudSyncPath(path string) bool {
+	for _, key := range []string{"OneDrive", "OneDriveConsumer", "OneDriveCommercial"} {
+		if matchesConfiguredDir(path, os.Getenv(key), true) {
+			return true
+		}
+	}
+	return false
+}
+
+func isProtectedUserRootDir(path string) bool {
+	if home, err := os.UserHomeDir(); err == nil && matchesConfiguredDir(path, home, false) {
+		return true
+	}
+	for _, key := range []string{"APPDATA", "LOCALAPPDATA"} {
+		if matchesConfiguredDir(path, os.Getenv(key), false) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSystemOrPublicPath(path string) bool {
+	for _, key := range []string{"SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "PUBLIC"} {
+		if matchesConfiguredDir(path, os.Getenv(key), true) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTempPath(path string) bool {
+	for _, key := range []string{"TEMP", "TMP"} {
+		if matchesConfiguredDir(path, os.Getenv(key), true) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDirectTempDir(path string) bool {
+	for _, key := range []string{"TEMP", "TMP"} {
+		if matchesConfiguredDir(path, os.Getenv(key), false) {
+			return true
+		}
+	}
+	return false
+}
+
+func pathFileAttributes(path string) (uint32, error) {
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	return windows.GetFileAttributes(ptr)
+}
+
+func pathOwnerSID(path string) (*windows.SID, error) {
+	sd, err := windows.GetNamedSecurityInfo(
+		path,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION,
+	)
+	if err != nil || sd == nil {
+		return nil, invalidStorage
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil {
+		return nil, invalidStorage
+	}
+	return owner.Copy()
+}
+
+func tokenDefaultOwnerSID(token windows.Token) (*windows.SID, error) {
+	n := uint32(64)
+	for {
+		buf := make([]byte, n)
+		err := windows.GetTokenInformation(token, windows.TokenOwner, &buf[0], uint32(len(buf)), &n)
+		if err == nil {
+			owner := *(**windows.SID)(unsafe.Pointer(&buf[0]))
+			if owner == nil {
+				return nil, invalidStorage
+			}
+			return owner.Copy()
+		}
+		if err != windows.ERROR_INSUFFICIENT_BUFFER || n <= uint32(len(buf)) {
+			return nil, err
+		}
+	}
+}
+
+func currentProcessOwnerSIDs() ([]*windows.SID, error) {
+	token, err := windows.OpenCurrentProcessToken()
+	if err != nil {
+		return nil, err
+	}
+	defer token.Close()
+	user, err := token.GetTokenUser()
+	if err != nil || user == nil || user.User.Sid == nil {
+		return nil, invalidStorage
+	}
+	userSID, err := user.User.Sid.Copy()
+	if err != nil {
+		return nil, err
+	}
+	sids := []*windows.SID{userSID}
+	if ownerSID, err := tokenDefaultOwnerSID(token); err == nil && ownerSID != nil && !ownerSID.Equals(userSID) {
+		sids = append(sids, ownerSID)
+	}
+	return sids, nil
+}
+
+func verifyDirOwner(path string) error {
+	allowedSIDs, err := currentOwnerSIDsFunc()
+	if err != nil || len(allowedSIDs) == 0 {
+		return invalidStorage
+	}
+	owner, err := fileOwnerSIDFunc(path)
+	if err != nil || owner == nil {
+		return invalidStorage
+	}
+	for _, allowed := range allowedSIDs {
+		if allowed != nil && owner.Equals(allowed) {
+			return nil
+		}
+	}
+	return invalidStorage
+}
+
+func validateNearestExistingAncestor(cleaned string, blockTempSubdirs bool) error {
+	cur := filepath.Dir(cleaned)
+	for {
+		pAttrs, pErr := fileAttributesFunc(cur)
+		if pErr == nil {
+			if pAttrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+				return fmt.Errorf("%w: non-directory component in data directory path", invalidStorage)
+			}
+			if isSystemOrPublicPath(cur) || isCloudSyncPath(cur) || (blockTempSubdirs && isTempPath(cur)) {
+				return fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA parent directory is in a restricted location", invalidStorage)
+			}
+			if pAttrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+				resolved, evalErr := filepath.EvalSymlinks(cur)
+				resolved = stripExtendedPathPrefix(resolved)
+				if evalErr != nil || !localPath(resolved) {
+					return fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA parent directory is a restricted reparse point", invalidStorage)
+				}
+				if isSystemOrPublicPath(resolved) || isCloudSyncPath(resolved) || (blockTempSubdirs && isTempPath(resolved)) {
+					return fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA parent directory points to a restricted location", invalidStorage)
+				}
+				rAttrs, rErr := fileAttributesFunc(resolved)
+				if rErr != nil || rAttrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+					return fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA parent directory is not a valid directory", invalidStorage)
+				}
+			}
+			return nil
+		}
+		if !isWindowsNotExist(pErr) {
+			return fmt.Errorf("%w: failed to inspect data directory path", invalidStorage)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return fmt.Errorf("%w: data directory parent path does not exist", invalidStorage)
+		}
+		cur = parent
+	}
+}
+
+func validateCustomDataDir(raw string) (string, error) {
+	if !localPath(raw) {
+		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA must be a local absolute path", invalidStorage)
+	}
+	cleaned := filepath.Clean(raw)
+	canon := canonicalDataDir(cleaned)
+	if isDriveRoot(cleaned) || (canon != "" && isDriveRoot(canon)) {
+		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot be a drive root directory", invalidStorage)
+	}
+	if isProtectedUserRootDir(cleaned) || (canon != "" && isProtectedUserRootDir(canon)) {
+		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot be user profile or AppData root directory", invalidStorage)
+	}
+	if isSystemOrPublicPath(cleaned) || (canon != "" && isSystemOrPublicPath(canon)) ||
+		isTempPath(cleaned) || (canon != "" && isTempPath(canon)) {
+		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot point to a system, shared, or temp directory", invalidStorage)
+	}
+	if isCloudSyncPath(cleaned) || (canon != "" && isCloudSyncPath(canon)) {
+		return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot point to a cloud-synced directory", invalidStorage)
+	}
+	attrs, err := fileAttributesFunc(cleaned)
+	if err == nil {
+		if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot be an NTFS reparse point", invalidStorage)
+		}
+		if attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA must be a directory", invalidStorage)
+		}
+		if verifyDirOwner(cleaned) != nil {
+			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA must be owned by current user", invalidStorage)
+		}
+		return cleaned, nil
+	}
+	if !isWindowsNotExist(err) {
+		return "", fmt.Errorf("%w: failed to inspect data directory path", invalidStorage)
+	}
+	if err := validateNearestExistingAncestor(cleaned, true); err != nil {
+		return "", err
+	}
+	return cleaned, nil
 }
 
 func layout() (paths, error) {
@@ -50,8 +355,12 @@ func layout() (paths, error) {
 	}
 	defaultData := filepath.Join(local, "agy-family-usage")
 	data := defaultData
-	if custom := os.Getenv("AGY_FAMILY_USAGE_DATA"); localPath(custom) {
-		data = custom
+	if custom := strings.TrimSpace(os.Getenv("AGY_FAMILY_USAGE_DATA")); custom != "" {
+		validated, err := validateCustomDataDir(custom)
+		if err != nil {
+			return paths{}, err
+		}
+		data = validated
 	}
 	cache := filepath.Join(home, ".cache", "magpie")
 	config := filepath.Join(home, ".config", "magpie")
@@ -121,11 +430,36 @@ func platformDataDirACL(dir string) error {
 }
 
 func ensureDataDir(dir string) error {
-	if os.MkdirAll(dir, 0700) != nil {
+	if !localPath(dir) {
+		return invalidStorage
+	}
+	cleaned := filepath.Clean(dir)
+	canon := canonicalDataDir(cleaned)
+	if isDriveRoot(cleaned) || (canon != "" && isDriveRoot(canon)) ||
+		isProtectedUserRootDir(cleaned) || (canon != "" && isProtectedUserRootDir(canon)) ||
+		isSystemOrPublicPath(cleaned) || (canon != "" && isSystemOrPublicPath(canon)) ||
+		isDirectTempDir(cleaned) || (canon != "" && isDirectTempDir(canon)) ||
+		isCloudSyncPath(cleaned) || (canon != "" && isCloudSyncPath(canon)) {
+		return invalidStorage
+	}
+	attrs, err := fileAttributesFunc(cleaned)
+	if isWindowsNotExist(err) {
+		if validateNearestExistingAncestor(cleaned, false) != nil {
+			return invalidStorage
+		}
+		if os.MkdirAll(cleaned, 0700) != nil {
+			return invalidStorage
+		}
+		attrs, err = fileAttributesFunc(cleaned)
+	}
+	if err != nil || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return invalidStorage
+	}
+	if verifyDirOwner(cleaned) != nil {
 		return invalidStorage
 	}
 	if dataDirACL != nil {
-		if dataDirACL(dir) != nil {
+		if dataDirACL(cleaned) != nil {
 			return invalidStorage
 		}
 	}
