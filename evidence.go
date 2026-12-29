@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"hash"
 	"io"
@@ -43,12 +44,14 @@ func (counts tokens) valid() bool {
 
 type call struct {
 	tokens
-	ID          string    `json:"response_id"`
-	Model       string    `json:"model"`
-	At          time.Time `json:"t"`
-	Began, End  time.Time `json:"-"`
-	Overlap     bool      `json:"-"`
-	DesktopRoot string    `json:"-"`
+	ID            string    `json:"response_id"`
+	Model         string    `json:"model"`
+	At            time.Time `json:"t"`
+	Began, End    time.Time `json:"-"`
+	Overlap       bool      `json:"-"`
+	DesktopRoot   string    `json:"-"`
+	VSCodeHub     bool      `json:"-"`
+	ConfirmedSelf bool      `json:"-"`
 }
 
 const (
@@ -96,15 +99,24 @@ var (
 )
 
 var (
-	maxDesktopLogBytes int64 = 64 << 20
-	maxLogIDEntries          = maxDesktopLogEntries
+	maxDesktopLogBytes       int64 = 64 << 20
+	maxLogIDEntries                = maxDesktopLogEntries
+	maxVSCodeStateDBBytes    int64 = 64 << 20
+	maxVSCodeStateValueBytes int64 = 16 << 20
+	maxVSCodeStateDBTimeout        = 3 * time.Second
+	maxVSCodeHubLogFiles           = 256
+	maxHubDiscoveryFileBytes int64 = 64 << 10
 )
+
+const vscodeExtensionStateKey = "google.google-antigravity"
 
 var (
 	processName              = regexp.MustCompile(`^(?:acp-server-\d{8}_\d{6}-\d+|cli-\d{8}_\d{6})\.log$`)
 	consumer                 = regexp.MustCompile(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+ server_oauth\.go:\d+\] applyAuthResult: email=([^,\s]+), authMethod=consumer, quotaProject=$`)
 	direct                   = regexp.MustCompile(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+ http_helpers\.go:\d+\] URL: https://(?:daily-)?cloudcode-pa\.googleapis\.com/v1internal:(?:streamGenerateContent\?alt=sse|generateContent) Trace: [\w-]+ ResponseID: ([\w-]{12,128})$`)
 	desktopTime              = regexp.MustCompile(`^I(\d{4} \d\d:\d\d:\d\d\.\d+)`)
+	vscodeHubPIDPattern      = regexp.MustCompile(`Starting language server process with pid (\d+)`)
+	hubDiscoveryName         = regexp.MustCompile(`^hub_\d+\.json$`)
 	desktopLogPrefix         = []byte("ERROR: logging before google.Init: ")
 	desktopAuthModulePattern = regexp.MustCompile(`(?i)(?:^|\s)[a-z0-9_/-]*(?:auth|oauth|login|session)[a-z0-9_.-]*\.go:\d+\]`)
 	desktopSignOutPattern    = regexp.MustCompile(`(?i)\b(?:logout|signout|sign_out|sign-out)\b`)
@@ -1526,15 +1538,17 @@ func (dirs paths) deleteAnchorAccountUnlocked(binding string) {
 }
 
 type desktopSource struct {
-	dir  string
-	root string
+	dir       string
+	root      string
+	vscodeHub bool
 }
 
 func (dirs paths) desktopSources() []desktopSource {
 	return []desktopSource{
 		{
-			dir:  filepath.Join(dirs.home, ".gemini", "antigravity"),
-			root: filepath.Join(dirs.roaming, "Antigravity"),
+			dir:       filepath.Join(dirs.home, ".gemini", "antigravity"),
+			root:      filepath.Join(dirs.roaming, "Antigravity"),
+			vscodeHub: true,
 		},
 		{
 			dir:  filepath.Join(dirs.home, ".gemini", "antigravity-insiders"),
@@ -1781,6 +1795,23 @@ func (dirs paths) recordDesktopAt(root, login, conversation string, invocation, 
 }
 
 func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard func(paths) error, login, conversation string, invocation, steps int, event string, at time.Time) error {
+	logPath := filepath.Join(root, "logs", "language_server.log")
+	return dirs.recordDesktopLogAtGuarded(ctx, root, logPath, func() bool {
+		return desktopProfileEmail(root) == normalize(login)
+	}, guard, login, conversation, invocation, steps, event, at)
+}
+
+func (dirs paths) recordVSCodeHubAtGuarded(ctx context.Context, appDir string, guard func(paths) error, login, conversation string, invocation, steps int, event string, at time.Time) error {
+	logPath := latestVSCodeHubLogPath(appDir)
+	if logPath == "" {
+		return noEvidence
+	}
+	return dirs.recordDesktopLogAtGuarded(ctx, "vscode-hub\x00"+logPath, logPath, func() bool {
+		return dirs.vscodeProfileEmail(ctx) == normalize(login)
+	}, guard, login, conversation, invocation, steps, event, at)
+}
+
+func (dirs paths) recordDesktopLogAtGuarded(ctx context.Context, scopeKey, logPath string, profileCheck func() bool, guard func(paths) error, login, conversation string, invocation, steps int, event string, at time.Time) error {
 	if runEnvAudit().Blocked {
 		return proxyEnvBlocked
 	}
@@ -1799,13 +1830,12 @@ func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard
 	}
 	defer unlock()
 	dirs = dirs.withHeldLock(desktopEvidenceLockFile)
-	if desktopProfileEmail(root) != login {
+	if profileCheck == nil || !profileCheck() {
 		return identityMissing
 	}
 	if dirs.login() != login {
 		return noEvidence
 	}
-	logPath := filepath.Join(root, "logs", "language_server.log")
 	book, plaintextMigrated, _, err := dirs.loadAnchorsUnlocked()
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -1832,10 +1862,10 @@ func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard
 			delete(acct.Proofs, key)
 		}
 	}
-	key := digest(root + "\x00" + conversation + "\x00" + strconv.Itoa(invocation) + "\x00" + strconv.Itoa(steps))
+	key := digest(scopeKey + "\x00" + conversation + "\x00" + strconv.Itoa(invocation) + "\x00" + strconv.Itoa(steps))
 	if event == "PreInvocation" {
 		completeBytes, prefixDigest, prefixState, err := hashDesktopLogCompletePrefix(logPath, login)
-		if err != nil || completeBytes == 0 || dirs.login() != login {
+		if err != nil || completeBytes == 0 || dirs.login() != login || !profileCheck() {
 			return noEvidence
 		}
 		if prefixState == desktopAuthForeignBlocked {
@@ -1846,7 +1876,7 @@ func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard
 	} else if prior, found := acct.Pending[key]; event == "PostInvocation" && found {
 		delete(acct.Pending, key)
 		delta, priorState, matched, err := readDesktopLogDelta(logPath, login, prior.Bytes, prior.Prefix, maxDesktopLogDelta)
-		if err != nil || dirs.login() != login {
+		if err != nil || dirs.login() != login || !profileCheck() {
 			return noEvidence
 		}
 		if matched && len(delta) > 0 {
@@ -1879,7 +1909,7 @@ func (dirs paths) persistDesktopProofsContext(ctx context.Context, login string,
 	}
 	var desktopCalls []call
 	for _, row := range calls {
-		if row.DesktopRoot != "" && row.ID != "" && !row.Began.IsZero() && !row.At.IsZero() && !row.End.IsZero() {
+		if (row.DesktopRoot != "" || row.VSCodeHub) && row.ID != "" && !row.Began.IsZero() && !row.At.IsZero() && !row.End.IsZero() {
 			desktopCalls = append(desktopCalls, row)
 		}
 	}
@@ -1896,8 +1926,24 @@ func (dirs paths) persistDesktopProofsContext(ctx context.Context, login string,
 		return identityMissing
 	}
 	verifiedRoots := map[string]bool{}
+	vscodeChecked := false
+	vscodeOK := false
 	var allowed []call
 	for _, row := range desktopCalls {
+		if row.ConfirmedSelf {
+			allowed = append(allowed, row)
+			continue
+		}
+		if row.VSCodeHub {
+			if !vscodeChecked {
+				vscodeOK = dirs.vscodeProfileEmail(ctx) == login
+				vscodeChecked = true
+			}
+			if vscodeOK {
+				allowed = append(allowed, row)
+			}
+			continue
+		}
 		ok, checked := verifiedRoots[row.DesktopRoot]
 		if !checked {
 			ok = desktopProfileEmail(row.DesktopRoot) == login
@@ -1999,11 +2045,13 @@ type desktopLogStamp struct {
 	login   string
 	size    int64
 	modTime int64
+	sig     string
 }
 
 // persistDesktopLogProofs performs a lightweight scan of active desktop
-// language_server.log files and anchors newly observed direct ResponseIDs into
-// anchors.json so legitimate calls survive an unexpected restart or log rotation.
+// language_server.log files and VS Code hub cli-*.log files, anchoring newly
+// observed direct ResponseIDs into anchors.json so legitimate calls survive
+// unexpected restarts or log rotation.
 func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]desktopLogStamp) error {
 	if runEnvAudit().Blocked {
 		return proxyEnvBlocked
@@ -2035,39 +2083,62 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 	guard := func(d paths) error { return d.guard(member, login, now) }
 	for _, src := range dirs.desktopSources() {
 		logPath := filepath.Join(src.root, "logs", "language_server.log")
-		info, err := os.Lstat(logPath)
-		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxDesktopLogBytes {
-			continue
-		}
-		stamp := desktopLogStamp{
-			login:   login,
-			size:    info.Size(),
-			modTime: info.ModTime().UnixNano(),
-		}
-		if seenLogs != nil && seenLogs[src.root] == stamp {
-			continue
-		}
-		res := desktopLogOwnership(src.root, login, since, now)
-		if len(res.verified) == 0 {
-			if seenLogs != nil && desktopProfileEmail(src.root) == login {
-				seenLogs[src.root] = stamp
+		if info, err := os.Lstat(logPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxDesktopLogBytes {
+			stamp := desktopLogStamp{
+				login:   login,
+				size:    info.Size(),
+				modTime: info.ModTime().UnixNano(),
 			}
-			continue
-		}
-		if err := dirs.persistDesktopLogEntries(context.Background(), src.root, guard, login, binding, res.verified, now); err != nil {
-			if errors.Is(err, proxyEnvBlocked) {
-				return proxyEnvBlocked
+			if seenLogs == nil || seenLogs[src.root] != stamp {
+				res := desktopLogOwnership(src.root, login, since, now)
+				if len(res.verified) == 0 {
+					if seenLogs != nil && desktopProfileEmail(src.root) == login {
+						seenLogs[src.root] = stamp
+					}
+				} else if err := dirs.persistDesktopLogEntries(context.Background(), src.root, guard, login, binding, res.verified, now); err != nil {
+					if errors.Is(err, proxyEnvBlocked) {
+						return proxyEnvBlocked
+					}
+				} else if seenLogs != nil {
+					seenLogs[src.root] = stamp
+				}
 			}
-			continue
 		}
-		if seenLogs != nil {
-			seenLogs[src.root] = stamp
+		if src.vscodeHub {
+			hubKey := "vscode-hub:" + src.dir
+			if stamp, hasLogs := vscodeHubLogDirStamp(src.dir, login, since); hasLogs && (seenLogs == nil || seenLogs[hubKey] != stamp) {
+				ctx := context.Background()
+				res, _ := dirs.vscodeHubLogOwnership(ctx, src.dir, login, since, now)
+				if len(res.verified) == 0 {
+					if seenLogs != nil && dirs.vscodeProfileEmail(ctx) == login {
+						seenLogs[hubKey] = stamp
+					}
+				} else {
+					needsProfile := res.usedDefaultTrust
+					profileCheck := func() bool {
+						return !needsProfile || dirs.vscodeProfileEmail(ctx) == login
+					}
+					if err := dirs.persistDesktopLogEntriesChecked(ctx, profileCheck, guard, login, binding, res.verified, now); err != nil {
+						if errors.Is(err, proxyEnvBlocked) {
+							return proxyEnvBlocked
+						}
+					} else if seenLogs != nil {
+						seenLogs[hubKey] = stamp
+					}
+				}
+			}
 		}
 	}
 	return nil
 }
 
 func (dirs paths) persistDesktopLogEntries(ctx context.Context, root string, guard func(paths) error, login, binding string, verified map[string]time.Time, now time.Time) error {
+	return dirs.persistDesktopLogEntriesChecked(ctx, func() bool {
+		return desktopProfileEmail(root) == login
+	}, guard, login, binding, verified, now)
+}
+
+func (dirs paths) persistDesktopLogEntriesChecked(ctx context.Context, profileCheck func() bool, guard func(paths) error, login, binding string, verified map[string]time.Time, now time.Time) error {
 	if runEnvAudit().Blocked {
 		return proxyEnvBlocked
 	}
@@ -2085,7 +2156,7 @@ func (dirs paths) persistDesktopLogEntries(ctx context.Context, root string, gua
 	if runEnvAudit().Blocked {
 		return proxyEnvBlocked
 	}
-	if dirs.login() != login || desktopProfileEmail(root) != login {
+	if dirs.login() != login || profileCheck == nil || !profileCheck() {
 		return identityMissing
 	}
 	if guard != nil {
@@ -2156,7 +2227,7 @@ func (dirs paths) persistDesktopLogEntries(ctx context.Context, root string, gua
 	if runEnvAudit().Blocked {
 		return proxyEnvBlocked
 	}
-	if dirs.login() != login || desktopProfileEmail(root) != login {
+	if dirs.login() != login || !profileCheck() {
 		return identityMissing
 	}
 	if guard != nil {
@@ -2186,9 +2257,14 @@ const (
 	desktopAuthDefaultTrusted desktopAuthState = iota
 	desktopAuthConfirmedSelf
 	desktopAuthForeignBlocked
+	desktopAuthUnconfirmed
 )
 
 func advanceDesktopAuthState(state desktopAuthState, ev desktopAuthEvent) desktopAuthState {
+	return advanceDesktopAuthStateStrict(state, ev, true)
+}
+
+func advanceDesktopAuthStateStrict(state desktopAuthState, ev desktopAuthEvent, allowDefaultTrust bool) desktopAuthState {
 	switch ev {
 	case desktopAuthForeign:
 		return desktopAuthForeignBlocked
@@ -2198,7 +2274,10 @@ func advanceDesktopAuthState(state desktopAuthState, ev desktopAuthEvent) deskto
 		if state == desktopAuthForeignBlocked {
 			return desktopAuthForeignBlocked
 		}
-		return desktopAuthDefaultTrusted
+		if allowDefaultTrust {
+			return desktopAuthDefaultTrusted
+		}
+		return desktopAuthUnconfirmed
 	default:
 		return state
 	}
@@ -2302,7 +2381,599 @@ func desktopLogEventAccepts(event time.Time, row call) bool {
 }
 
 type desktopLogResult struct {
-	verified map[string]time.Time
+	verified         map[string]time.Time
+	vscodeIDs        map[string]bool
+	confirmedSelfIDs map[string]bool
+	usedDefaultTrust bool
+}
+
+type desktopLogFileScan struct {
+	defaultTrusted map[string]time.Time
+	confirmedSelf  map[string]time.Time
+	rejected       map[string]bool
+	sawBoundary    bool
+	sawForeign     bool
+	aborted        bool
+}
+
+func recordLogEventTime(dst map[string]time.Time, id string, event time.Time, minEvent, maxEvent time.Time) {
+	if prev, exists := dst[id]; exists {
+		if !prev.Equal(event) {
+			dst[id] = time.Time{}
+		}
+		return
+	}
+	if !event.Before(minEvent) && !event.After(maxEvent) && len(dst) < maxDesktopLogEntries {
+		dst[id] = event
+	}
+}
+
+func mergeLogEventTimes(dst, src map[string]time.Time) {
+	for id, event := range src {
+		if prev, exists := dst[id]; exists {
+			if prev.IsZero() || event.IsZero() || !prev.Equal(event) {
+				dst[id] = time.Time{}
+			}
+			continue
+		}
+		if len(dst) < maxDesktopLogEntries {
+			dst[id] = event
+		}
+	}
+}
+
+func scanDesktopLogFile(logPath, login string, since, now time.Time, allowDefaultTrust bool) desktopLogFileScan {
+	res := desktopLogFileScan{
+		defaultTrusted: map[string]time.Time{},
+		confirmedSelf:  map[string]time.Time{},
+		rejected:       map[string]bool{},
+	}
+	login = normalize(login)
+	if login == "" {
+		res.aborted = true
+		return res
+	}
+	info, err := lstatFile(logPath)
+	if err != nil || !info.Mode().IsRegular() {
+		res.aborted = true
+		return res
+	}
+	file, err := openFile(logPath)
+	if err != nil {
+		res.aborted = true
+		return res
+	}
+	defer file.Close()
+	liveInfo, statErr := file.Stat()
+	if statErr != nil || !liveInfo.Mode().IsRegular() || liveInfo.Size() == 0 || liveInfo.Size() > maxDesktopLogBytes {
+		res.aborted = true
+		return res
+	}
+
+	reader := bufio.NewReaderSize(file, desktopLogBufBytes)
+	authState := desktopAuthUnconfirmed
+	if allowDefaultTrust {
+		authState = desktopAuthDefaultTrusted
+	}
+	minEvent := since.Add(-desktopLogSkew)
+	maxEvent := now.Add(desktopLogSkew)
+	var scanned int64
+
+	for {
+		line, readErr := reader.ReadSlice('\n')
+		scanned += int64(len(line))
+		if scanned > maxDesktopLogBytes {
+			clear(res.defaultTrusted)
+			clear(res.confirmedSelf)
+			res.aborted = true
+			return res
+		}
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			overlongForeign, overlongBoundary, overErr := scanOverlongDesktopLine(reader, line, &scanned, maxDesktopLogBytes, nil)
+			if overlongForeign {
+				authState = advanceDesktopAuthStateStrict(authState, desktopAuthForeign, allowDefaultTrust)
+				clear(res.defaultTrusted)
+				clear(res.confirmedSelf)
+				res.sawForeign = true
+			} else if overlongBoundary {
+				authState = advanceDesktopAuthStateStrict(authState, desktopAuthBoundary, allowDefaultTrust)
+				clear(res.defaultTrusted)
+				clear(res.confirmedSelf)
+				res.sawBoundary = true
+			}
+			if errors.Is(overErr, io.EOF) {
+				break
+			}
+			if overErr != nil {
+				clear(res.defaultTrusted)
+				clear(res.confirmedSelf)
+				res.aborted = true
+				return res
+			}
+			continue
+		}
+		if errors.Is(readErr, io.EOF) {
+			// Safely ignore any trailing partial line not terminated by '\n'.
+			break
+		}
+		if readErr != nil {
+			clear(res.defaultTrusted)
+			clear(res.confirmedSelf)
+			res.aborted = true
+			return res
+		}
+		trimmed := trimDesktopLogLine(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		ev := classifyDesktopAuth(trimmed, login)
+		authState = advanceDesktopAuthStateStrict(authState, ev, allowDefaultTrust)
+		switch ev {
+		case desktopAuthBoundary:
+			clear(res.defaultTrusted)
+			clear(res.confirmedSelf)
+			res.sawBoundary = true
+		case desktopAuthForeign:
+			clear(res.defaultTrusted)
+			clear(res.confirmedSelf)
+			res.sawForeign = true
+		case desktopAuthSame:
+		case desktopAuthNone:
+			if bytes.Contains(trimmed, []byte(" ResponseID: ")) {
+				response := direct.FindSubmatch(trimmed)
+				stamp := desktopTime.FindSubmatch(trimmed)
+				if response != nil && stamp != nil {
+					if event, ok := parseDesktopTime(stamp[1], now); ok {
+						id := string(response[1])
+						switch authState {
+						case desktopAuthConfirmedSelf:
+							recordLogEventTime(res.confirmedSelf, id, event, minEvent, maxEvent)
+						case desktopAuthDefaultTrusted:
+							recordLogEventTime(res.defaultTrusted, id, event, minEvent, maxEvent)
+						case desktopAuthForeignBlocked:
+							if !event.Before(minEvent) && !event.After(maxEvent) && len(res.rejected) < maxDesktopLogEntries {
+								res.rejected[id] = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return res
+}
+
+func (dirs paths) vscodeStateDBPaths() []string {
+	if strings.TrimSpace(dirs.roaming) == "" {
+		return nil
+	}
+	return []string{
+		filepath.Join(dirs.roaming, "Code", "User", "globalStorage", "state.vscdb"),
+		filepath.Join(dirs.roaming, "Code - Insiders", "User", "globalStorage", "state.vscdb"),
+	}
+}
+
+func queryVSCodeExtensionEmail(dbCtx context.Context, dsn string) (string, bool, error) {
+	if err := dbCtx.Err(); err != nil {
+		return "", false, err
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return "", false, err
+	}
+	defer db.Close()
+
+	tx, err := db.BeginTx(dbCtx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", false, err
+	}
+	defer tx.Rollback()
+
+	var raw []byte
+	err = tx.QueryRowContext(
+		dbCtx,
+		"SELECT value FROM ItemTable WHERE key = ? AND length(value) <= ? LIMIT 1",
+		vscodeExtensionStateKey,
+		maxVSCodeStateValueBytes,
+	).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if int64(len(raw)) > maxVSCodeStateValueBytes {
+		return "", false, invalidStorage
+	}
+	var payload struct {
+		Storage struct {
+			Email string `json:"agy.onboarding.lastLoginUsername"`
+		} `json:"antigravity-storage"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return "", false, invalidStorage
+	}
+	email := normalize(payload.Storage.Email)
+	if email == "" {
+		return "", false, nil
+	}
+	if proof("validate", email) == "" {
+		return "", false, invalidStorage
+	}
+	return email, true, nil
+}
+
+func readVSCodeExtensionEmail(ctx context.Context, dbPath string) (string, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	dbCtx := ctx
+	var cancel context.CancelFunc = func() {}
+	if maxVSCodeStateDBTimeout > 0 {
+		dbCtx, cancel = context.WithTimeout(ctx, maxVSCodeStateDBTimeout)
+	}
+	defer cancel()
+
+	beforeFP, _, err := statStepDBFn(dbPath)
+	if err != nil {
+		return "", false, err
+	}
+	if beforeFP.db.size > maxVSCodeStateDBBytes {
+		return "", false, errStepDBTooLarge
+	}
+
+	now := time.Now()
+	canDirect, directCheckErr := canDirectReadStaticStepDB(dbPath, beforeFP, now)
+	if directCheckErr != nil {
+		return "", false, directCheckErr
+	}
+	if canDirect {
+		directDSN := url.URL{
+			Scheme:   "file",
+			Path:     "/" + strings.TrimPrefix(filepath.ToSlash(dbPath), "/"),
+			RawQuery: "mode=ro&immutable=1&_pragma=trusted_schema(0)&_pragma=query_only(1)",
+		}
+		email, found, directErr := queryVSCodeExtensionEmail(dbCtx, directDSN.String())
+		if dbCtx.Err() != nil {
+			return "", false, dbCtx.Err()
+		}
+		if directErr == nil {
+			afterFP, _, afterErr := statStepDBFn(dbPath)
+			_, shmErr := os.Lstat(dbPath + "-shm")
+			if afterErr == nil && afterFP == beforeFP && errors.Is(shmErr, os.ErrNotExist) {
+				return email, found, nil
+			}
+		}
+		beforeFP, _, err = statStepDBFn(dbPath)
+		if err != nil {
+			return "", false, err
+		}
+		if beforeFP.db.size > maxVSCodeStateDBBytes {
+			return "", false, errStepDBTooLarge
+		}
+	}
+
+	maybeCleanupStaleStepTempDirs(now)
+	tmpDir, err := os.MkdirTemp("", stepTempDirPrefix)
+	if err != nil {
+		return "", false, err
+	}
+	defer func() {
+		_ = removeStepTempDir(tmpDir)
+	}()
+
+	remaining := maxVSCodeStateDBBytes
+	snapDB := filepath.Join(tmpDir, "state.vscdb")
+	if _, err := copyStepFile(dbCtx, dbPath, snapDB, &remaining, false); err != nil {
+		return "", false, err
+	}
+	if _, err := copyStepFile(dbCtx, dbPath+"-wal", snapDB+"-wal", &remaining, true); err != nil {
+		return "", false, err
+	}
+	snapDSN := url.URL{
+		Scheme:   "file",
+		Path:     "/" + strings.TrimPrefix(filepath.ToSlash(snapDB), "/"),
+		RawQuery: "mode=rw&_pragma=busy_timeout(2000)&_pragma=trusted_schema(0)&_pragma=query_only(1)",
+	}
+	return queryVSCodeExtensionEmail(dbCtx, snapDSN.String())
+}
+
+// vscodeProfileEmail reads the Antigravity extension's active account email
+// from VS Code's state.vscdb (Code / Code - Insiders). Fails closed on any
+// unreadable/corrupt/symlink state DB or disagreement across VS Code editions.
+func (dirs paths) vscodeProfileEmail(ctx context.Context) string {
+	var matched string
+	for _, dbPath := range dirs.vscodeStateDBPaths() {
+		email, found, err := readVSCodeExtensionEmail(ctx, dbPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return ""
+		}
+		if !found || email == "" {
+			continue
+		}
+		if matched == "" {
+			matched = email
+		} else if matched != email {
+			return ""
+		}
+	}
+	return matched
+}
+
+type vscodeHubLogEntry struct {
+	path    string
+	name    string
+	size    int64
+	modTime time.Time
+}
+
+// statLiveRegularFile validates via lstatFile that path is a regular
+// non-symlink file, then stats the opened handle so Windows NTFS hardlinks
+// (such as cli.log <-> log/cli-*.log held open by `agy --hub`) return the
+// live MFT byte length and modification time rather than stale directory-entry
+// metadata.
+func statLiveRegularFile(path string) (os.FileInfo, error) {
+	info, err := lstatFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, invalidStorage
+	}
+	file, err := openFile(path)
+	if err != nil {
+		return nil, err
+	}
+	liveInfo, statErr := file.Stat()
+	_ = file.Close()
+	if statErr != nil || !liveInfo.Mode().IsRegular() {
+		return nil, invalidStorage
+	}
+	return liveInfo, nil
+}
+
+func listVSCodeHubLogs(appDir string, since time.Time) []vscodeHubLogEntry {
+	logDir := filepath.Join(appDir, "log")
+	if !isRegularDir(logDir) {
+		return nil
+	}
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		return nil
+	}
+	var livePIDs map[int]bool
+	livePIDsLoaded := false
+	var found []vscodeHubLogEntry
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !processName.MatchString(entry.Name()) {
+			continue
+		}
+		fullPath := filepath.Join(logDir, entry.Name())
+		info, statErr := statLiveRegularFile(fullPath)
+		if statErr != nil || info.Size() <= 0 {
+			continue
+		}
+		if !since.IsZero() && info.ModTime().Before(since) {
+			if !livePIDsLoaded {
+				livePIDs = liveHubPIDs(appDir)
+				livePIDsLoaded = true
+			}
+			if !livePIDs[extractHubLogPID(fullPath)] {
+				continue
+			}
+		}
+		found = append(found, vscodeHubLogEntry{
+			path:    fullPath,
+			name:    entry.Name(),
+			size:    info.Size(),
+			modTime: info.ModTime(),
+		})
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	slices.SortFunc(found, func(a, b vscodeHubLogEntry) int {
+		if !a.modTime.Equal(b.modTime) {
+			if a.modTime.Before(b.modTime) {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(normalizedPathKey(a.path), normalizedPathKey(b.path))
+	})
+	if maxVSCodeHubLogFiles > 0 && len(found) > maxVSCodeHubLogFiles {
+		found = found[len(found)-maxVSCodeHubLogFiles:]
+	}
+	return found
+}
+
+func latestVSCodeHubLogPath(appDir string) string {
+	logs := listVSCodeHubLogs(appDir, time.Time{})
+	if len(logs) == 0 {
+		return ""
+	}
+	return logs[len(logs)-1].path
+}
+
+func vscodeHubLogDirStamp(appDir, login string, since time.Time) (desktopLogStamp, bool) {
+	logs := listVSCodeHubLogs(appDir, since)
+	if len(logs) == 0 {
+		return desktopLogStamp{}, false
+	}
+	h := sha256.New()
+	var totalSize int64
+	var latestMod int64
+	for _, item := range logs {
+		totalSize += item.size
+		if mod := item.modTime.UnixNano(); mod > latestMod {
+			latestMod = mod
+		}
+		_, _ = h.Write([]byte(item.name))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(strconv.FormatInt(item.size, 10)))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(strconv.FormatInt(item.modTime.UnixNano(), 10)))
+		_, _ = h.Write([]byte{'\n'})
+	}
+	return desktopLogStamp{
+		login:   login,
+		size:    totalSize,
+		modTime: latestMod,
+		sig:     hex.EncodeToString(h.Sum(nil)),
+	}, true
+}
+
+func liveHubPIDs(appDir string) map[int]bool {
+	daemonDir := filepath.Join(appDir, "daemon")
+	if !isRegularDir(daemonDir) {
+		return nil
+	}
+	entries, err := os.ReadDir(daemonDir)
+	if err != nil {
+		return nil
+	}
+	var live map[int]bool
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !hubDiscoveryName.MatchString(entry.Name()) {
+			continue
+		}
+		var info struct {
+			PID int `json:"pid"`
+		}
+		if !readJSON(filepath.Join(daemonDir, entry.Name()), maxHubDiscoveryFileBytes, &info) {
+			continue
+		}
+		if info.PID > 0 && processAlive(info.PID) {
+			if live == nil {
+				live = map[int]bool{}
+			}
+			live[info.PID] = true
+		}
+	}
+	return live
+}
+
+func extractHubLogPID(logPath string) int {
+	file, err := openRegularLogFile(logPath)
+	if err != nil {
+		return 0
+	}
+	defer file.Close()
+	buf := make([]byte, 8<<10)
+	n, _ := io.ReadFull(file, buf)
+	if n <= 0 {
+		return 0
+	}
+	match := vscodeHubPIDPattern.FindSubmatch(buf[:n])
+	if match == nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(string(match[1]))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
+// vscodeHubLogOwnership verifies direct ResponseIDs written by VS Code's
+// Antigravity extension (`agy --hub --app_data_dir=antigravity`) under
+// `<appDir>/log/cli-*.log`.
+//
+// Security invariants:
+//   - Older session logs without explicit `applyAuthResult:` are never
+//     default-trusted; only explicit `applyAuthResult: email=<login>,
+//     authMethod=consumer, quotaProject=` segments are accepted from them.
+//   - Default-trust (for hub sessions started with an existing keyring token)
+//     is limited to the latest session log and currently live hub PIDs, gated
+//     by pre- and post-scan checks that both dirs.login() and VS Code's
+//     state.vscdb (`google.google-antigravity`) match login.
+//   - Any auth boundary, foreign applyAuthResult, or oversized/unreadable newer
+//     log clears earlier default-trusted entries.
+func (dirs paths) vscodeHubLogOwnership(ctx context.Context, appDir, login string, since, now time.Time) (desktopLogResult, map[string]bool) {
+	login = normalize(login)
+	if login == "" {
+		return desktopLogResult{}, nil
+	}
+	logs := listVSCodeHubLogs(appDir, since)
+	if len(logs) == 0 {
+		return desktopLogResult{}, nil
+	}
+	profileOK := dirs.login() == login && dirs.vscodeProfileEmail(ctx) == login
+	var livePIDs map[int]bool
+	if profileOK && len(logs) > 1 {
+		livePIDs = liveHubPIDs(appDir)
+	}
+
+	allDefault := map[string]time.Time{}
+	allConfirmed := map[string]time.Time{}
+	allRejected := map[string]bool{}
+
+	for i, item := range logs {
+		if ctx != nil && ctx.Err() != nil {
+			return desktopLogResult{}, nil
+		}
+		isLatest := i == len(logs)-1
+		isLive := false
+		if profileOK && !isLatest && len(livePIDs) > 0 {
+			isLive = livePIDs[extractHubLogPID(item.path)]
+		}
+		allowDefault := profileOK && (isLatest || isLive)
+		scan := scanDesktopLogFile(item.path, login, since, now, allowDefault)
+		if scan.sawBoundary || scan.sawForeign || scan.aborted {
+			clear(allDefault)
+		}
+		mergeLogEventTimes(allDefault, scan.defaultTrusted)
+		mergeLogEventTimes(allConfirmed, scan.confirmedSelf)
+		for id := range scan.rejected {
+			allRejected[id] = true
+		}
+	}
+
+	if len(allDefault) > 0 {
+		if dirs.login() != login || dirs.vscodeProfileEmail(ctx) != login {
+			clear(allDefault)
+		}
+	}
+
+	verified := map[string]time.Time{}
+	confirmedIDs := map[string]bool{}
+	vscodeIDs := map[string]bool{}
+	mergeLogEventTimes(verified, allConfirmed)
+	for id, ev := range allConfirmed {
+		if !ev.IsZero() && !allRejected[id] {
+			confirmedIDs[id] = true
+			vscodeIDs[id] = true
+		}
+	}
+	usedDefault := false
+	if len(allDefault) > 0 {
+		mergeLogEventTimes(verified, allDefault)
+		for id, ev := range allDefault {
+			if !ev.IsZero() && !allRejected[id] {
+				vscodeIDs[id] = true
+				if !confirmedIDs[id] {
+					usedDefault = true
+				}
+			}
+		}
+	}
+	for id := range allRejected {
+		delete(verified, id)
+		delete(confirmedIDs, id)
+		delete(vscodeIDs, id)
+	}
+	return desktopLogResult{
+		verified:         verified,
+		vscodeIDs:        vscodeIDs,
+		confirmedSelfIDs: confirmedIDs,
+		usedDefaultTrust: usedDefault,
+	}, allRejected
 }
 
 func checkDesktopOverlongChunk(data []byte, overlongForeign, overlongBoundary, isAuthModule, hasSignOut *bool) {
@@ -2378,90 +3049,16 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 		return desktopLogResult{}
 	}
 	logPath := filepath.Join(root, "logs", "language_server.log")
-	info, err := lstatFile(logPath)
-	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+	scan := scanDesktopLogFile(logPath, login, since, now, true)
+	if scan.aborted {
 		return desktopLogResult{}
 	}
-	file, err := openFile(logPath)
-	if err != nil {
-		return desktopLogResult{}
-	}
-	defer file.Close()
-
-	reader := bufio.NewReaderSize(file, desktopLogBufBytes)
-	seen := map[string]time.Time{}
-	authState := desktopAuthDefaultTrusted
-	minEvent := since.Add(-desktopLogSkew)
-	maxEvent := now.Add(desktopLogSkew)
-	var scanned int64
-
-	for {
-		line, readErr := reader.ReadSlice('\n')
-		scanned += int64(len(line))
-		if scanned > maxDesktopLogBytes {
-			return desktopLogResult{}
-		}
-		if errors.Is(readErr, bufio.ErrBufferFull) {
-			overlongForeign, overlongBoundary, overErr := scanOverlongDesktopLine(reader, line, &scanned, maxDesktopLogBytes, nil)
-			if overlongForeign {
-				authState = advanceDesktopAuthState(authState, desktopAuthForeign)
-				clear(seen)
-			} else if overlongBoundary {
-				// advanceDesktopAuthState keeps desktopAuthForeignBlocked sticky across
-				// overlong boundary lines so we stay fail-closed.
-				authState = advanceDesktopAuthState(authState, desktopAuthBoundary)
-				clear(seen)
-			}
-			if errors.Is(overErr, io.EOF) {
-				break
-			}
-			if overErr != nil {
-				return desktopLogResult{}
-			}
-			continue
-		}
-		if errors.Is(readErr, io.EOF) {
-			// Safely ignore any trailing partial line not terminated by '\n'.
-			break
-		}
-		if readErr != nil {
-			return desktopLogResult{}
-		}
-		trimmed := trimDesktopLogLine(line)
-		if len(trimmed) == 0 {
-			continue
-		}
-		ev := classifyDesktopAuth(trimmed, login)
-		authState = advanceDesktopAuthState(authState, ev)
-		switch ev {
-		case desktopAuthBoundary:
-			clear(seen)
-		case desktopAuthForeign:
-			clear(seen)
-		case desktopAuthSame:
-		case desktopAuthNone:
-			if authState != desktopAuthForeignBlocked && bytes.Contains(trimmed, []byte(" ResponseID: ")) {
-				response := direct.FindSubmatch(trimmed)
-				stamp := desktopTime.FindSubmatch(trimmed)
-				if response != nil && stamp != nil {
-					if event, ok := parseDesktopTime(stamp[1], now); ok {
-						id := string(response[1])
-						if prev, exists := seen[id]; exists {
-							if !prev.Equal(event) {
-								seen[id] = time.Time{}
-							}
-						} else if !event.Before(minEvent) && !event.After(maxEvent) && len(seen) < maxDesktopLogEntries {
-							seen[id] = event
-						}
-					}
-				}
-			}
-		}
-	}
-
 	if desktopProfileEmail(root) != login {
 		return desktopLogResult{}
 	}
+	seen := map[string]time.Time{}
+	mergeLogEventTimes(seen, scan.defaultTrusted)
+	mergeLogEventTimes(seen, scan.confirmedSelf)
 	return desktopLogResult{
 		verified: seen,
 	}
@@ -2646,9 +3243,37 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 			sources = append(sources, src.dir)
 			desktopRoots[src.dir] = src.root
 			if dirs.login() == login {
+				combined := desktopLogResult{
+					verified:         map[string]time.Time{},
+					vscodeIDs:        map[string]bool{},
+					confirmedSelfIDs: map[string]bool{},
+				}
 				res := desktopLogOwnership(src.root, login, since, now)
+				mergeLogEventTimes(combined.verified, res.verified)
+				if src.vscodeHub {
+					hubRes, hubRejected := dirs.vscodeHubLogOwnership(ctx, src.dir, login, since, now)
+					for id := range hubRejected {
+						rejectedIDs[id] = true
+					}
+					mergeLogEventTimes(combined.verified, hubRes.verified)
+					for id := range hubRes.vscodeIDs {
+						if !combined.verified[id].IsZero() && !rejectedIDs[id] {
+							combined.vscodeIDs[id] = true
+						}
+					}
+					for id := range hubRes.confirmedSelfIDs {
+						if !combined.verified[id].IsZero() && !rejectedIDs[id] {
+							combined.confirmedSelfIDs[id] = true
+						}
+					}
+				}
+				for id := range rejectedIDs {
+					delete(combined.verified, id)
+					delete(combined.vscodeIDs, id)
+					delete(combined.confirmedSelfIDs, id)
+				}
 				if dirs.login() == login {
-					desktopLogs[src.dir] = res
+					desktopLogs[src.dir] = combined
 				}
 			}
 		}
@@ -2740,6 +3365,7 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 		path        string
 		isDesktop   bool
 		desktopRoot string
+		desktopLog  desktopLogResult
 		rows        []call
 		diag        stepReadDiag
 		err         error
@@ -2770,6 +3396,10 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 					localSkips := map[string]int{}
 					localRejected := map[string]bool{}
 					accept := func(row call) bool {
+						if rejectedIDs[row.ID] {
+							localSkips["foreign-owner"]++
+							return false
+						}
 						if owner, exists := owners[row.ID]; exists {
 							if owner == cand.dir {
 								return true
@@ -2797,6 +3427,7 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 						path:        cand.path,
 						isDesktop:   cand.isDesktop,
 						desktopRoot: cand.desktopRoot,
+						desktopLog:  cand.desktopLog,
 						rows:        rows,
 						diag:        diag,
 						err:         err,
@@ -2850,6 +3481,12 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 		for _, row := range res.rows {
 			if res.isDesktop {
 				row.DesktopRoot = res.desktopRoot
+				if res.desktopLog.vscodeIDs[row.ID] {
+					row.VSCodeHub = true
+				}
+				if res.desktopLog.confirmedSelfIDs[row.ID] {
+					row.ConfirmedSelf = true
+				}
 			}
 			if prior, ok := found[row.ID]; ok && (prior.Model != row.Model || prior.tokens != row.tokens || !prior.At.Equal(row.At)) {
 				row.Model = ""

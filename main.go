@@ -168,14 +168,14 @@ func (dirs paths) handleHookPayload(raw []byte, now time.Time) {
 	_ = json.Unmarshal(raw, &payload)
 	if payload.Invocation != nil && payload.Steps != nil && (payload.Event == "PreInvocation" || payload.Event == "PostInvocation") {
 		appDir := appDataDir(payload.TranscriptPath, dirs.home)
-		var desktopRoot string
+		var matched desktopSource
 		for _, src := range dirs.desktopSources() {
 			if pathEqual(appDir, src.dir) {
-				desktopRoot = src.root
+				matched = src
 				break
 			}
 		}
-		if desktopRoot != "" {
+		if matched.root != "" {
 			login := dirs.login()
 			if store, _, err := dirs.loadMemberships(); err == nil {
 				if slotKey, slot, ok := store.slotForLogin(login); ok {
@@ -183,11 +183,14 @@ func (dirs paths) handleHookPayload(raw []byte, now time.Time) {
 					if (member.Scope.Desktop || member.Scope == (scope{})) &&
 						member.Permit.matches(login, now.UnixMilli()) {
 						// View-only members (scope == {}) still record strictly local desktop
-						// anchors so personal breakdown covers Antigravity Desktop calls;
-						// view-only mode never uploads to /v1/usage.
+						// anchors so personal breakdown covers Antigravity Desktop and VS Code
+						// extension calls; view-only mode never uploads to /v1/usage.
 						if member.Scope == (scope{}) || dirs.slotStatus(slotKey, slot).State != readOnly.Error() {
 							guard := func(d paths) error { return d.guard(member, login, now) }
-							_ = dirs.recordDesktopAtGuarded(context.Background(), desktopRoot, guard, login, payload.ConversationID, *payload.Invocation, *payload.Steps, payload.Event, now)
+							_ = dirs.recordDesktopAtGuarded(context.Background(), matched.root, guard, login, payload.ConversationID, *payload.Invocation, *payload.Steps, payload.Event, now)
+							if matched.vscodeHub {
+								_ = dirs.recordVSCodeHubAtGuarded(context.Background(), matched.dir, guard, login, payload.ConversationID, *payload.Invocation, *payload.Steps, payload.Event, now)
+							}
 						}
 					}
 				}
