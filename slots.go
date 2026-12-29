@@ -403,6 +403,20 @@ func (dirs paths) saveQuotaStore(store quotaStore) error {
 	return dirs.save(quotaCacheFile, store)
 }
 
+func legacyQuotaSlotKey(binding string) string {
+	if binding == "" {
+		return ""
+	}
+	return digest("legacy-quota\x00" + binding)
+}
+
+func legacyPersonalSlotKey(binding string) string {
+	if binding == "" {
+		return ""
+	}
+	return digest("legacy-personal\x00" + binding)
+}
+
 func (dirs paths) deleteSlotQuota(slotKey string, localBindings ...string) {
 	store, legacy, _, err := dirs.loadQuotaStore()
 	if err != nil {
@@ -414,10 +428,10 @@ func (dirs paths) deleteSlotQuota(slotKey string, localBindings ...string) {
 		changed = true
 	}
 	for _, localBinding := range localBindings {
-		if localBinding == "" {
+		legacyKey := legacyQuotaSlotKey(localBinding)
+		if legacyKey == "" {
 			continue
 		}
-		legacyKey := digest("legacy-quota\x00" + localBinding)
 		if _, ok := store.Slots[legacyKey]; ok {
 			delete(store.Slots, legacyKey)
 			changed = true
@@ -488,6 +502,11 @@ func (dirs paths) loadPersonalStoreMigrating(file string) (personalStore, *perso
 func selectPersonalSlot(store personalStore, legacy *personalCache, slotKey, expectedBinding string) (personalCache, bool, error) {
 	if cached, ok := store.Slots[slotKey]; ok {
 		return cached, false, nil
+	}
+	if legacyKey := legacyPersonalSlotKey(expectedBinding); legacyKey != "" {
+		if cached, ok := store.Slots[legacyKey]; ok && cached.Binding == expectedBinding {
+			return cached, true, nil
+		}
 	}
 	if legacy != nil && expectedBinding != "" && legacy.Binding == expectedBinding {
 		return *legacy, true, nil
@@ -573,12 +592,16 @@ func (dirs paths) savePersonalSlot(file, slotKey string, cache personalCache) er
 	}
 	// Preserve a foreign legacy entry under its own binding key if we don't know its slotKey yet.
 	if legacy != nil && legacy.Binding != "" && legacy.Binding != cache.Binding {
-		legacyKey := digest("legacy-personal\x00" + legacy.Binding)
-		if _, exists := store.Slots[legacyKey]; !exists {
-			store.Slots[legacyKey] = *legacy
+		if legacyKey := legacyPersonalSlotKey(legacy.Binding); legacyKey != "" {
+			if _, exists := store.Slots[legacyKey]; !exists {
+				store.Slots[legacyKey] = *legacy
+			}
 		}
 	}
 	store.Slots[slotKey] = cache
+	if legacyKey := legacyPersonalSlotKey(cache.Binding); legacyKey != "" && legacyKey != slotKey {
+		delete(store.Slots, legacyKey)
+	}
 	store.Schema = multiSlotVersion
 	return dirs.save(file, store)
 }
@@ -597,10 +620,10 @@ func (dirs paths) deletePersonalSlot(file, slotKey string, localBindings ...stri
 		changed = true
 	}
 	for _, localBinding := range localBindings {
-		if localBinding == "" {
+		legacyKey := legacyPersonalSlotKey(localBinding)
+		if legacyKey == "" {
 			continue
 		}
-		legacyKey := digest("legacy-personal\x00" + localBinding)
 		if _, ok := store.Slots[legacyKey]; ok {
 			delete(store.Slots, legacyKey)
 			changed = true
