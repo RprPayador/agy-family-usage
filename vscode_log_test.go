@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -51,6 +53,35 @@ func writeVSCodeAntigravityProfile(t *testing.T, dirs paths, edition, email stri
 	return writeVSCodeStateDB(t, dirs, edition, map[string]string{
 		vscodeExtensionStateKey: string(raw),
 	})
+}
+
+func writeVSCodeHubPID(t *testing.T, dirs paths, name string, pid int) string {
+	t.Helper()
+	daemonDir := filepath.Join(dirs.home, ".gemini", "antigravity", "daemon")
+	if err := os.MkdirAll(daemonDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fullPath := filepath.Join(daemonDir, name)
+	if err := os.WriteFile(fullPath, []byte(fmt.Sprintf(`{"pid":%d}`, pid)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return fullPath
+}
+
+func secondLivePID(t *testing.T) int {
+	t.Helper()
+	if ppid := os.Getppid(); ppid > 0 && ppid != os.Getpid() && processAlive(ppid) {
+		return ppid
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestProcessAliveCurrentAndInvalidPID$", "-test.v")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to start helper process for second live PID: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	return cmd.Process.Pid
 }
 
 func writeVSCodeHubLog(t *testing.T, dirs paths, name, content string, modTime time.Time) string {
@@ -99,7 +130,8 @@ func TestVSCodeHubEndToEndWithoutStandaloneAntigravity(t *testing.T) {
 	writeVSCodeAntigravityProfile(t, dirs, "Code", account)
 
 	callAt := now.Add(-5 * time.Minute)
-	logContent := vscodeHubStartupLines(now.Add(-10*time.Minute), 12345) +
+	writeVSCodeHubPID(t, dirs, "hub_49917.json", os.Getpid())
+	logContent := vscodeHubStartupLines(now.Add(-10*time.Minute), os.Getpid()) +
 		vscodeHubResponseLine(callAt.Add(200*time.Millisecond), "resp-vscode-e2e-0001")
 	logPath := writeVSCodeHubLog(t, dirs, "cli-20261229_123945.log", logContent, callAt.Add(time.Second))
 
@@ -164,8 +196,9 @@ func TestVSCodeHubInsidersAndCoexistenceWithStandaloneDesktop(t *testing.T) {
 		desktopResponseLine(tDesktop.Add(100*time.Millisecond), "resp-desktop-only-01")+
 			desktopResponseLine(tConflict.Add(100*time.Millisecond), "resp-conflict-both01"),
 	)
+	writeVSCodeHubPID(t, dirs, "hub_49917.json", os.Getpid())
 	writeVSCodeHubLog(t, dirs, "cli-20261229_124000.log",
-		vscodeHubStartupLines(now.Add(-15*time.Minute), 22222)+
+		vscodeHubStartupLines(now.Add(-15*time.Minute), os.Getpid())+
 			vscodeHubResponseLine(tVSCode.Add(100*time.Millisecond), "resp-vscode-only-001")+
 			vscodeHubResponseLine(tConflict.Add(10*time.Second), "resp-conflict-both01"),
 		tVSCode.Add(time.Second),
@@ -230,7 +263,7 @@ func TestVSCodeHubRotatedSessionLogsAndLiveMultiWindow(t *testing.T) {
 		tOldLive.Add(time.Second),
 	)
 
-	// 4. Newest session log (default-trusted).
+	// 4. Newest session log whose PID is NOT live (exited): MUST NOT be default-trusted.
 	writeVSCodeHubLog(t, dirs, "cli-20261229_122500.log",
 		vscodeHubStartupLines(tLatest.Add(-time.Minute), 77777)+
 			vscodeHubResponseLine(tLatest.Add(100*time.Millisecond), "resp-latest-window001"),
@@ -247,7 +280,10 @@ func TestVSCodeHubRotatedSessionLogsAndLiveMultiWindow(t *testing.T) {
 	if _, leaked := calls["resp-old-unconfirmed1"]; leaked {
 		t.Fatalf("old unconfirmed session call must not be default-trusted: %+v", calls)
 	}
-	for _, want := range []string{"resp-old-confirmed001", "resp-live-window-0001", "resp-latest-window001"} {
+	if _, leaked := calls["resp-latest-window001"]; leaked {
+		t.Fatalf("exited latest session call without applyAuthResult must not be default-trusted: %+v", calls)
+	}
+	for _, want := range []string{"resp-old-confirmed001", "resp-live-window-0001"} {
 		if _, ok := calls[want]; !ok {
 			t.Fatalf("expected call %s to be verified, got calls=%+v skips=%v", want, calls, skips)
 		}
@@ -292,8 +328,9 @@ func TestVSCodeHubPersistDesktopLogProofsAndHooks(t *testing.T) {
 
 	// 1. Watcher persistDesktopLogProofs anchors VS Code hub logs.
 	tWatch := now.Add(-10 * time.Second)
+	writeVSCodeHubPID(t, dirs, "hub_49917.json", os.Getpid())
 	logPath := writeVSCodeHubLog(t, dirs, "cli-20261229_124500.log",
-		vscodeHubStartupLines(now.Add(-2*time.Minute), 44444)+
+		vscodeHubStartupLines(now.Add(-2*time.Minute), os.Getpid())+
 			vscodeHubResponseLine(tWatch, "resp-watch-anchor0001"),
 		tWatch.Add(time.Second),
 	)
@@ -471,8 +508,10 @@ func TestVSCodeHubFailClosedNegativeCases(t *testing.T) {
 		tBefore := now.Add(-20 * time.Minute)
 		tSwitch := now.Add(-15 * time.Minute)
 		tAfter := now.Add(-5 * time.Minute)
+		writeVSCodeHubPID(t, dirs, "hub_49917.json", os.Getpid())
 		writeVSCodeHubLog(t, dirs, "cli-20261229_124000.log",
-			vscodeHubResponseLine(tBefore.Add(100*time.Millisecond), "resp-vscode-before001")+
+			vscodeHubStartupLines(tBefore.Add(-time.Minute), os.Getpid())+
+				vscodeHubResponseLine(tBefore.Add(100*time.Millisecond), "resp-vscode-before001")+
 				fmt.Sprintf("I%s     432 auth.go:99] user initiated logout\n", desktopStamp(tSwitch))+
 				vscodeHubResponseLine(tAfter.Add(100*time.Millisecond), "resp-vscode-after0001"),
 			tAfter.Add(time.Second),
@@ -634,5 +673,241 @@ func TestVSCodeHubLivePIDRetainedWhenNTFSModTimeLagsBehindSince(t *testing.T) {
 	calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, since, now)
 	if len(calls) != 1 || calls["resp-ntfs-lag-live01"].ID != "resp-ntfs-lag-live01" {
 		t.Fatalf("live hub log with lagging NTFS ModTime must not be pruned, got calls=%+v skips=%v", calls, skips)
+	}
+}
+
+func TestVSCodeHubAccountSwitchRejectsExitedLatestAndPreSwitchHub(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	accountB := "account-b@example.invalid"
+
+	t.Run("account B exited latest log is never default-trusted or anchored for account A", func(t *testing.T) {
+		family := newFakeFamily(now)
+		server := httptest.NewServer(family)
+		defer server.Close()
+
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeVSCodeAntigravityProfile(t, dirs, "Code", account)
+
+		invite := server.URL + "#" + family.secret + family.permit.Code
+		if st, err := dirs.join(invite, scope{CLI: true, Desktop: true}); err != nil || st.State != "waiting" {
+			t.Fatalf("join failed: %v %+v", err, st)
+		}
+
+		// Account B ran VS Code and exited before switching to account A; no new hub log exists yet.
+		tCallB := now.Add(-5 * time.Minute)
+		writeVSCodeHubLog(t, dirs, "cli-20261229_125000.log",
+			vscodeHubStartupLines(now.Add(-10*time.Minute), 99999999)+
+				vscodeHubResponseLine(tCallB.Add(100*time.Millisecond), "resp-acct-b-exited01"),
+			tCallB.Add(time.Second),
+		)
+		desktopDir := filepath.Join(dirs.home, ".gemini", "antigravity")
+		writeStep(t, desktopDir, "conv-b-exit", "resp-acct-b-exited01", "gemini-4-neon-d", tCallB, tokens{Input: 15000, Output: 2000})
+
+		calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+		if len(calls) != 0 {
+			t.Fatalf("exited account B latest log must not be attributed to account A, got calls=%+v skips=%v", calls, skips)
+		}
+
+		if err := dirs.persistDesktopLogProofs(now, map[string]desktopLogStamp{}); err != nil {
+			t.Fatalf("persistDesktopLogProofs failed: %v", err)
+		}
+		if _, leaked := dirs.loadAnchors().proofsFor(account)[digest("resp-acct-b-exited01")]; leaked {
+			t.Fatalf("exited account B latest log must not be written to account A anchors.json")
+		}
+
+		// Hook incremental anchoring must also refuse an exited hub log.
+		if err := dirs.recordVSCodeHubAtGuarded(t.Context(), desktopDir, nil, account, "conv-b-exit", 1, 0, "PreInvocation", now); !errors.Is(err, noEvidence) {
+			t.Fatalf("recordVSCodeHubAtGuarded on exited hub log: got err=%v, want %v", err, noEvidence)
+		}
+	})
+
+	t.Run("switch watermark blocks pre-switch live hub and allows post-switch single live hub", func(t *testing.T) {
+		dirs := testPaths(t)
+		desktopDir := filepath.Join(dirs.home, ".gemini", "antigravity")
+
+		// Phase 1: Observe account B active at T0.
+		t0 := now.Add(-15 * time.Minute)
+		stubIdentity(t, accountB)
+		dbPath := writeVSCodeAntigravityProfile(t, dirs, "Code", accountB)
+		if err := os.Chtimes(dbPath, t0, t0); err != nil {
+			t.Fatal(err)
+		}
+		writeVSCodeHubPID(t, dirs, "hub_49917.json", os.Getpid())
+		tCallB := t0.Add(-2 * time.Minute)
+		writeVSCodeHubLog(t, dirs, "cli-20261229_124000.log",
+			vscodeHubStartupLines(t0.Add(-5*time.Minute), os.Getpid())+
+				vscodeHubResponseLine(tCallB.Add(100*time.Millisecond), "resp-acct-b-live0001"),
+			tCallB.Add(time.Second),
+		)
+		writeStep(t, desktopDir, "conv-switch", "resp-acct-b-live0001", "gemini-4-neon-d", tCallB, tokens{Input: 10000, Output: 1000})
+
+		callsB, _ := dirs.evidence(t.Context(), scope{Desktop: true}, accountB, anchorBook{}, now.Add(-time.Hour), t0)
+		if _, ok := callsB["resp-acct-b-live0001"]; !ok {
+			t.Fatalf("expected account B single live hub call verified before switch, got %+v", callsB)
+		}
+
+		// Phase 2: Switch to account A at switchAt while old hub (started before switchAt) is still running.
+		switchAt := now.Add(-5 * time.Minute)
+		stubIdentity(t, account)
+		dbPath = writeVSCodeAntigravityProfile(t, dirs, "Code", account)
+		if err := os.Chtimes(dbPath, switchAt, switchAt); err != nil {
+			t.Fatal(err)
+		}
+
+		callsPreSwitch, _ := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+		if _, leaked := callsPreSwitch["resp-acct-b-live0001"]; leaked {
+			t.Fatalf("pre-switch hub log must be blocked by account switch watermark, got %+v", callsPreSwitch)
+		}
+
+		// Phase 3: New single live hub for account A starts after switchAt.
+		tNewHubStart := switchAt.Add(time.Minute)
+		tCallA := switchAt.Add(2 * time.Minute)
+		writeVSCodeHubLog(t, dirs, "cli-20261229_125500.log",
+			vscodeHubStartupLines(tNewHubStart, os.Getpid())+
+				vscodeHubResponseLine(tCallA.Add(100*time.Millisecond), "resp-acct-a-after001"),
+			tCallA.Add(time.Second),
+		)
+		writeStep(t, desktopDir, "conv-switch", "resp-acct-a-after001", "gemini-4-neon-d", tCallA, tokens{Input: 20000, Output: 3000})
+
+		// Even if VS Code updates state.vscdb again while staying on account A, watermark must not advance.
+		if err := os.Chtimes(dbPath, now, now); err != nil {
+			t.Fatal(err)
+		}
+		callsPostSwitch, skipsPostSwitch := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+		if _, leaked := callsPostSwitch["resp-acct-b-live0001"]; leaked {
+			t.Fatalf("pre-switch call must remain excluded, got %+v", callsPostSwitch)
+		}
+		if _, ok := callsPostSwitch["resp-acct-a-after001"]; !ok {
+			t.Fatalf("post-switch single live hub call must be accepted, got calls=%+v skips=%v", callsPostSwitch, skipsPostSwitch)
+		}
+	})
+}
+
+func TestVSCodeHubMultiWindowFailClosedAndExplicitAuthAccepted(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	defer server.Close()
+
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	writeVSCodeAntigravityProfile(t, dirs, "Code", account)
+
+	invite := server.URL + "#" + family.secret + family.permit.Code
+	if st, err := dirs.join(invite, scope{CLI: true, Desktop: true}); err != nil || st.State != "waiting" {
+		t.Fatalf("join failed: %v %+v", err, st)
+	}
+
+	pid1 := os.Getpid()
+	pid2 := secondLivePID(t)
+	writeVSCodeHubPID(t, dirs, "hub_49917.json", pid1)
+	writeVSCodeHubPID(t, dirs, "hub_49918.json", pid2)
+
+	tOldWindow := now.Add(-15 * time.Minute)
+	tNewWindow := now.Add(-5 * time.Minute)
+	tExplicit := now.Add(-3 * time.Minute)
+
+	// Window 1 (old account B window, still alive, no applyAuthResult): MUST NOT be default-trusted.
+	writeVSCodeHubLog(t, dirs, "cli-20261229_124000.log",
+		vscodeHubStartupLines(tOldWindow.Add(-time.Minute), pid1)+
+			vscodeHubResponseLine(tOldWindow.Add(100*time.Millisecond), "resp-multi-old-unconf"),
+		tOldWindow.Add(time.Second),
+	)
+	// Window 2 (new account A window, still alive, has unconfirmed call before explicit applyAuthResult and confirmed call after).
+	writeVSCodeHubLog(t, dirs, "cli-20261229_125000.log",
+		vscodeHubStartupLines(tNewWindow.Add(-time.Minute), pid2)+
+			vscodeHubResponseLine(tNewWindow.Add(100*time.Millisecond), "resp-multi-new-unconf")+
+			fmt.Sprintf("I%s       1 server_oauth.go:390] applyAuthResult: email=%s, authMethod=consumer, quotaProject=\n", desktopStamp(tExplicit.Add(-30*time.Second)), account)+
+			vscodeHubResponseLine(tExplicit.Add(100*time.Millisecond), "resp-multi-explicit01"),
+		tExplicit.Add(time.Second),
+	)
+
+	desktopDir := filepath.Join(dirs.home, ".gemini", "antigravity")
+	writeStep(t, desktopDir, "conv-multi", "resp-multi-old-unconf", "gemini-4-neon-d", tOldWindow, tokens{Input: 10000, Output: 1000})
+	writeStep(t, desktopDir, "conv-multi", "resp-multi-new-unconf", "gemini-4-neon-d", tNewWindow, tokens{Input: 10000, Output: 1000})
+	writeStep(t, desktopDir, "conv-multi", "resp-multi-explicit01", "gemini-4-neon-d", tExplicit, tokens{Input: 10000, Output: 1000})
+
+	calls, skips := dirs.evidence(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	if _, leaked := calls["resp-multi-old-unconf"]; leaked {
+		t.Fatalf("multi-window old unconfirmed call must be rejected, got calls=%+v", calls)
+	}
+	if _, leaked := calls["resp-multi-new-unconf"]; leaked {
+		t.Fatalf("multi-window unconfirmed call must be rejected, got calls=%+v", calls)
+	}
+	if got, ok := calls["resp-multi-explicit01"]; !ok || !got.ConfirmedSelf {
+		t.Fatalf("explicit applyAuthResult call must remain verified in multi-window mode, got calls=%+v skips=%v", calls, skips)
+	}
+
+	// Watcher persistence must only anchor explicit applyAuthResult calls, never unconfirmed multi-window calls.
+	if err := dirs.persistDesktopLogProofs(now, map[string]desktopLogStamp{}); err != nil {
+		t.Fatalf("persistDesktopLogProofs failed: %v", err)
+	}
+	proofs := dirs.loadAnchors().proofsFor(account)
+	if _, leaked := proofs[digest("resp-multi-old-unconf")]; leaked {
+		t.Fatalf("persistDesktopLogProofs must not anchor unconfirmed multi-window call")
+	}
+	if _, ok := proofs[digest("resp-multi-explicit01")]; !ok {
+		t.Fatalf("persistDesktopLogProofs should anchor explicit applyAuthResult call")
+	}
+
+	// Hook incremental anchoring must fail closed when multiple live hub PIDs exist.
+	if err := dirs.recordVSCodeHubAtGuarded(t.Context(), desktopDir, nil, account, "conv-multi", 1, 0, "PreInvocation", now); !errors.Is(err, noEvidence) {
+		t.Fatalf("recordVSCodeHubAtGuarded with multiple live hub PIDs: got err=%v, want %v", err, noEvidence)
+	}
+}
+
+func TestVSCodeHubEnvSignInOverrideBlockedAcrossAllEntryPoints(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	defer server.Close()
+
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	writeVSCodeAntigravityProfile(t, dirs, "Code", account)
+
+	invite := server.URL + "#" + family.secret + family.permit.Code
+	if st, err := dirs.join(invite, scope{CLI: true, Desktop: true}); err != nil || st.State != "waiting" {
+		t.Fatalf("join failed: %v %+v", err, st)
+	}
+
+	writeVSCodeHubPID(t, dirs, "hub_49917.json", os.Getpid())
+	callAt := now.Add(-2 * time.Minute)
+	writeVSCodeHubLog(t, dirs, "cli-20261229_125500.log",
+		vscodeHubStartupLines(now.Add(-5*time.Minute), os.Getpid())+
+			fmt.Sprintf("I%s       1 server_oauth.go:390] applyAuthResult: email=%s, authMethod=consumer, quotaProject=\n", desktopStamp(callAt.Add(-time.Minute)), account)+
+			vscodeHubResponseLine(callAt.Add(100*time.Millisecond), "resp-env-override-01"),
+		callAt.Add(time.Second),
+	)
+	desktopDir := filepath.Join(dirs.home, ".gemini", "antigravity")
+	writeStep(t, desktopDir, "conv-env", "resp-env-override-01", "gemini-4-neon-d", callAt, tokens{Input: 25000, Output: 5000})
+
+	t.Setenv("GEMINI_API_KEY", "test-override-key")
+
+	// 1. evidenceWithConflicts must skip VS Code Hub and record env-signin-override.
+	calls, skips, _ := dirs.evidenceWithConflicts(t.Context(), scope{Desktop: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+	if len(calls) != 0 {
+		t.Fatalf("evidenceWithConflicts must reject VS Code Hub calls under env sign-in override, got calls=%+v skips=%v", calls, skips)
+	}
+	if skips["env-signin-override"] != 1 {
+		t.Fatalf("expected skips[env-signin-override]=1, got %v", skips)
+	}
+
+	// 2. persistDesktopLogProofs must skip VS Code Hub, return envSignInOverride, and not update seenLogs or anchors.json.
+	seen := map[string]desktopLogStamp{}
+	if err := dirs.persistDesktopLogProofs(now, seen); !errors.Is(err, envSignInOverride) {
+		t.Fatalf("persistDesktopLogProofs: got err=%v, want %v", err, envSignInOverride)
+	}
+	if len(seen) != 0 {
+		t.Fatalf("persistDesktopLogProofs must not record seenLogs while env-signin-override is active, got %+v", seen)
+	}
+	if len(dirs.loadAnchors().proofsFor(account)) != 0 {
+		t.Fatalf("persistDesktopLogProofs must not persist VS Code Hub proofs under env-signin-override")
+	}
+
+	// 3. recordVSCodeHubAtGuarded must reject and return envSignInOverride.
+	if err := dirs.recordVSCodeHubAtGuarded(t.Context(), desktopDir, nil, account, "conv-env", 1, 0, "PreInvocation", now); !errors.Is(err, envSignInOverride) {
+		t.Fatalf("recordVSCodeHubAtGuarded: got err=%v, want %v", err, envSignInOverride)
 	}
 }
