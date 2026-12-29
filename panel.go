@@ -83,7 +83,10 @@ func (dirs paths) detectInstalledUpgrade() string {
 			consider(readRegularVersionFile(filepath.Join(root, "plugin.json"), maxDiskVersionFileBytes))
 		}
 	}
-	if trusted := dirs.trustedDataDir(); trusted != "" {
+	if dataDir := strings.TrimSpace(dirs.data); dataDir != "" {
+		consider(readRegularVersionFile(filepath.Join(dataDir, "plugin-updates", clientKind+".json"), 4096))
+	}
+	if trusted := strings.TrimSpace(dirs.trustedDataDir()); trusted != "" && trusted != strings.TrimSpace(dirs.data) {
 		consider(readRegularVersionFile(filepath.Join(trusted, "plugin-updates", clientKind+".json"), 4096))
 	}
 	return best

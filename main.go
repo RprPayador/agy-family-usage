@@ -185,7 +185,7 @@ func (dirs paths) handleHookPayload(raw []byte, now time.Time) {
 						// View-only members (scope == {}) still record strictly local desktop
 						// anchors so personal breakdown covers Antigravity Desktop and VS Code
 						// extension calls; view-only mode never uploads to /v1/usage.
-						if member.Scope == (scope{}) || dirs.slotStatus(slotKey, slot).State != readOnly.Error() {
+						if member.Scope == (scope{}) || dirs.slotStatus(slotKey, slot, slot.Legacy || len(store.Slots) == 1).State != readOnly.Error() {
 							guard := func(d paths) error { return d.guard(member, login, now) }
 							_ = dirs.recordDesktopAtGuarded(context.Background(), matched.root, guard, login, payload.ConversationID, *payload.Invocation, *payload.Steps, payload.Event, now)
 							if matched.vscodeHub {

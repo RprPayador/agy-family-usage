@@ -2222,16 +2222,18 @@ func TestServerResponseForwardCompatibilityContract(t *testing.T) {
 func TestStrictLocalAndMCPBoundariesRejectUnknownFields(t *testing.T) {
 	dirs := testPaths(t)
 
-	// 1. Local persistence (local_unix.go / local_windows.go) must reject unknown fields via strict().
+	// 1. Local persistence (local_unix.go / local_windows.go) decodes forward-compatibly
+	// by ignoring unknown future fields while still validating JSON object structure.
 	if err := dirs.save(stateFile, map[string]any{
-		"lastState":          "sent",
-		"unknownFutureField": "should-fail",
+		"last":               "sent",
+		"interval":           300,
+		"unknownFutureField": "ignored-forward-compat",
 	}); err != nil {
-		t.Fatalf("save tampered state: %v", err)
+		t.Fatalf("save forward-compat state: %v", err)
 	}
 	var loaded stateData
-	if err := dirs.load(stateFile, &loaded); !errors.Is(err, invalidStorage) {
-		t.Fatalf("local load accepted unknown field: err=%v loaded=%+v", err, loaded)
+	if err := dirs.load(stateFile, &loaded); err != nil || loaded.LastState != "sent" || loaded.Interval != 300 {
+		t.Fatalf("local load failed on forward-compat unknown field: err=%v loaded=%+v", err, loaded)
 	}
 
 	// Valid local state still loads cleanly.

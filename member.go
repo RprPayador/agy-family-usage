@@ -92,7 +92,7 @@ func (dirs paths) currentStatus() reportStatus {
 	return status
 }
 
-func (dirs paths) slotStatus(slotKey string, slot membershipSlot) reportStatus {
+func (dirs paths) slotStatus(slotKey string, slot membershipSlot, allowLegacy bool) reportStatus {
 	member := slot.Member
 	st := reportStatus{
 		Server:            member.Server,
@@ -103,7 +103,7 @@ func (dirs paths) slotStatus(slotKey string, slot membershipSlot) reportStatus {
 		AutoUpgrade:       boolPtr(dirs.localAutoUpgradeEnabled()),
 		ServerAutoUpgrade: boolPtr(true),
 	}
-	if saved, _, err := dirs.loadSlotState(slotKey, slot.Legacy); err == nil {
+	if saved, _, err := dirs.loadSlotState(slotKey, allowLegacy); err == nil {
 		st.Sent, st.Next, st.Retry, st.Pending = saved.Sent, saved.Next, saved.Retry, saved.Pending != nil
 		st.Interval, st.Update = saved.Interval, saved.Update
 		st.ServerAutoUpgrade = boolPtr(saved.serverAutoUpgradeAllowed())
@@ -117,6 +117,15 @@ func (dirs paths) slotStatus(slotKey string, slot membershipSlot) reportStatus {
 		}
 		if len(saved.Audit) > 0 {
 			st.Audit = saved.Audit
+		}
+	}
+	if stagedVer := dirs.engine().ActiveVersion(); familyupdate.Newer(stagedVer, version) {
+		if st.Update == "" || familyupdate.Newer(stagedVer, st.Update) {
+			st.Update = stagedVer
+		}
+		if st.AvailableUpdate != "" && !familyupdate.Newer(st.AvailableUpdate, stagedVer) {
+			st.AvailableUpdate = ""
+			st.ManualTarget = false
 		}
 	}
 	if st.Interval < 60 || st.Interval > 3600 {
@@ -153,7 +162,7 @@ func (dirs paths) loadStatus() (membership, reportStatus) {
 		st.Version = version
 		return membership{}, st
 	}
-	return slot.Member, dirs.slotStatus(slotKey, slot)
+	return slot.Member, dirs.slotStatus(slotKey, slot, slot.Legacy || len(store.Slots) == 1)
 }
 
 func (dirs paths) join(inviteText string, selected scope) (reportStatus, error) {
@@ -549,7 +558,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	needsMembershipMigration := wasLegacy || migratedMembership || slotKey != canonicalKey || slot.AnchorBinding == "" || slot.VerifiedBinding == "" || slot.LocalBinding != currentLocalBinding
 	st.Server, st.Until, st.Scope = member.Server, member.Permit.Until, member.Scope
 	st.HistoryFrom = member.Permit.HistoryFrom
-	allowLegacyState := wasLegacy
+	allowLegacyState := wasLegacy || len(store.Slots) == 1
 	saved, migratedState, err := dirs.loadSlotState(canonicalKey, allowLegacyState)
 	if err != nil {
 		if errors.Is(err, errLockTimeout) {
@@ -560,7 +569,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		return st
 	}
 	if migratedState {
-		if err := dirs.saveSlotState(canonicalKey, saved, allowLegacyState); err != nil {
+		if err := dirs.saveSlotState(canonicalKey, saved, allowLegacyState); err != nil && !isReadOnlyStorageGuardErr(err) {
 			st.State = "storage"
 			return st
 		}
@@ -610,7 +619,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		freshStore.Slots[canonicalKey] = freshSlot
 		saveErr := mDirs.saveMemberships(freshStore)
 		unlockMembership()
-		if saveErr != nil {
+		if saveErr != nil && !isReadOnlyStorageGuardErr(saveErr) {
 			st.State = "storage"
 			return st
 		}
@@ -627,6 +636,15 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	if familyupdate.Newer(saved.AvailableUpdate, version) {
 		st.AvailableUpdate = saved.AvailableUpdate
 		st.ManualTarget = saved.ManualTarget
+	}
+	if stagedVer := dirs.engine().ActiveVersion(); familyupdate.Newer(stagedVer, version) {
+		if st.Update == "" || familyupdate.Newer(stagedVer, st.Update) {
+			st.Update = stagedVer
+		}
+		if st.AvailableUpdate != "" && !familyupdate.Newer(st.AvailableUpdate, stagedVer) {
+			st.AvailableUpdate = ""
+			st.ManualTarget = false
+		}
 	}
 	if now.UnixMilli() >= member.Permit.Until {
 		return dirs.stopSlot(slotKey, login, "expired")
@@ -810,13 +828,13 @@ func (dirs paths) syncRun(force bool) reportStatus {
 			if now.UnixMilli()-pendingAt >= int64(interval)*1000 {
 				saved.Sent = time.Now().UnixMilli()
 				st.Sent = saved.Sent
-				if dirs.saveSlotState(slotKey, saved, false) != nil {
+				if err := dirs.saveSlotState(slotKey, saved, false); err != nil && !isReadOnlyStorageGuardErr(err) {
 					st.State = invalidStorage.Error()
 					return st
 				}
 			} else {
 				out := dirs.sentSlot(slotKey, &saved, st, time.Now())
-				if bookErr != nil && out.State == "sent" {
+				if bookErr != nil && !isReadOnlyStorageGuardErr(bookErr) && out.State == "sent" {
 					out.State = invalidStorage.Error()
 				}
 				return out
@@ -920,7 +938,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	} else {
 		out = dirs.sentSlot(slotKey, &saved, st, time.Now())
 	}
-	if bookErr != nil && out.State != invalidStorage.Error() {
+	if bookErr != nil && !isReadOnlyStorageGuardErr(bookErr) && out.State != invalidStorage.Error() {
 		out.State = invalidStorage.Error()
 	}
 	return out
@@ -957,7 +975,7 @@ func (dirs paths) completeSlot(slotKey string, saved *stateData, st reportStatus
 		st.AvailableUpdate = ""
 		st.ManualTarget = false
 	}
-	if dirs.saveSlotState(slotKey, *saved, false) != nil {
+	if err := dirs.saveSlotState(slotKey, *saved, false); err != nil && !isReadOnlyStorageGuardErr(err) {
 		st.State = invalidStorage.Error()
 	}
 	return st
@@ -1006,7 +1024,7 @@ func (dirs paths) manualUpgrade() reportStatus {
 	if slot.Legacy {
 		canonicalKey = slotKey
 	}
-	st = dirs.slotStatus(slotKey, slot)
+	st = dirs.slotStatus(slotKey, slot, slot.Legacy || len(store.Slots) == 1)
 	if now.UnixMilli() >= member.Permit.Until {
 		out := dirs.stopSlot(slotKey, login, "expired")
 		out.UpgradeResult = "expired"
@@ -1023,7 +1041,7 @@ func (dirs paths) manualUpgrade() reportStatus {
 		st.UpgradeResult = proxyEnvBlocked.Error()
 		return st
 	}
-	allowLegacyState := slot.Legacy
+	allowLegacyState := slot.Legacy || len(store.Slots) == 1
 	saved, _, loadErr := dirs.loadSlotState(canonicalKey, allowLegacyState)
 	if loadErr != nil {
 		if errors.Is(loadErr, errLockTimeout) {
@@ -1102,7 +1120,7 @@ func (dirs paths) manualUpgrade() reportStatus {
 			st.UpgradeResult = "failed"
 		}
 	}
-	if dirs.saveSlotState(canonicalKey, saved, false) != nil {
+	if err := dirs.saveSlotState(canonicalKey, saved, false); err != nil && !isReadOnlyStorageGuardErr(err) {
 		st.State = invalidStorage.Error()
 		if st.UpgradeResult != "installed" {
 			st.UpgradeResult = invalidStorage.Error()
@@ -1171,7 +1189,7 @@ func (dirs paths) failSlot(slotKey, login string, saved *stateData, st reportSta
 		st.AvailableUpdate = ""
 		st.ManualTarget = false
 	}
-	if dirs.saveSlotState(slotKey, *saved, false) != nil {
+	if saveErr := dirs.saveSlotState(slotKey, *saved, false); saveErr != nil && !isReadOnlyStorageGuardErr(saveErr) {
 		if !errors.Is(err, offline) {
 			st.State = invalidStorage.Error()
 		}
@@ -1190,7 +1208,7 @@ func (dirs paths) due(now time.Time) bool {
 	if !ok {
 		return false
 	}
-	saved, _, err := dirs.loadSlotState(slotKey, slot.Legacy)
+	saved, _, err := dirs.loadSlotState(slotKey, slot.Legacy || len(store.Slots) == 1)
 	if err != nil {
 		return false
 	}
