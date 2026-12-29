@@ -2241,3 +2241,249 @@ func TestLinuxKeyStoreMachineMissingSaltFailClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxKeyStoreSecretServiceMissingKeyFailClosed(t *testing.T) {
+	defer setUnixKeyStore(newPlatformKeyStore())()
+	setupMockMachineID(t, "0123456789abcdef0123456789abcdef")
+
+	fixtures := []struct {
+		name      string
+		setupDisk func(t *testing.T, dirs paths) (targetFile string, origBytes []byte)
+	}{
+		{
+			name: "protected_file_ciphertext",
+			setupDisk: func(t *testing.T, dirs paths) (string, []byte) {
+				t.Helper()
+				_ = os.Remove(filepath.Join(dirs.data, storageSealFile))
+				p := filepath.Join(dirs.data, authorizationFile)
+				raw, err := os.ReadFile(p)
+				if err != nil || !hasEnvelopeMagic(raw) {
+					t.Fatalf("expected encrypted %s: err=%v", authorizationFile, err)
+				}
+				return p, raw
+			},
+		},
+		{
+			name: "storage_seal_only",
+			setupDisk: func(t *testing.T, dirs paths) (string, []byte) {
+				t.Helper()
+				if err := dirs.writeStorageSeal(); err != nil {
+					t.Fatalf("writeStorageSeal: %v", err)
+				}
+				for _, name := range protectedStorageFiles {
+					_ = os.Remove(filepath.Join(dirs.data, name))
+				}
+				p := filepath.Join(dirs.data, storageSealFile)
+				raw, err := os.ReadFile(p)
+				if err != nil || !hasEnvelopeMagic(raw) {
+					t.Fatalf("expected encrypted %s: err=%v", storageSealFile, err)
+				}
+				return p, raw
+			},
+		},
+	}
+
+	modes := []struct {
+		name          string
+		env           string
+		removeBackend bool
+	}{
+		{name: "explicit_secret_service_bound", env: linuxKeystoreSecretSvc, removeBackend: false},
+		{name: "explicit_secret_service_unbound", env: linuxKeystoreSecretSvc, removeBackend: true},
+		{name: "auto_bound_secret_service", env: "", removeBackend: false},
+		{name: "auto_unbound", env: "", removeBackend: true},
+	}
+
+	for _, fx := range fixtures {
+		for _, mode := range modes {
+			fx := fx
+			mode := mode
+			t.Run(fx.name+"/"+mode.name, func(t *testing.T) {
+				stored, storeCalls, _, _ := setupMockSecretTool(t)
+				t.Setenv(linuxKeystoreEnv, linuxKeystoreSecretSvc)
+				t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+				resetMasterKeyCache()
+
+				dirs := paths{data: t.TempDir()}
+				want := sampleMembership("tok-ss-missing-" + fx.name + "-" + mode.name)
+				if err := dirs.save(authorizationFile, want); err != nil {
+					t.Fatalf("initial secret-service save failed: %v", err)
+				}
+				assertKeystoreBackendFile(t, dirs.data, linuxKeystoreSecretSvc)
+
+				targetPath, origBytes := fx.setupDisk(t, dirs)
+				if mode.removeBackend {
+					if err := os.Remove(filepath.Join(dirs.data, linuxKeystoreBackendFile)); err != nil {
+						t.Fatalf("remove %s: %v", linuxKeystoreBackendFile, err)
+					}
+				}
+
+				// Simulate lost Secret Service master key (keyring wiped/reset).
+				clear(stored)
+				storesBefore := storeCalls.Load()
+				t.Setenv(linuxKeystoreEnv, mode.env)
+				resetMasterKeyCache()
+
+				assertMissingSecretServiceErr := func(op string, err error) {
+					t.Helper()
+					if !errors.Is(err, invalidStorage) {
+						t.Fatalf("%s expected invalidStorage, got %v", op, err)
+					}
+					for _, substr := range []string{"Secret Service", "agy-usage stop --consent"} {
+						if !strings.Contains(err.Error(), substr) {
+							t.Fatalf("%s error %q missing %q", op, err.Error(), substr)
+						}
+					}
+				}
+
+				_, loadKeyErr := (linuxKeyStore{}).loadKey(dirs.data)
+				assertMissingSecretServiceErr("loadKey", loadKeyErr)
+
+				_, createKeyErr := (linuxKeyStore{}).createKey(dirs.data)
+				assertMissingSecretServiceErr("createKey", createKeyErr)
+
+				saveErr := dirs.save(stateFile, stateData{LastState: "sent"})
+				assertMissingSecretServiceErr("dirs.save", saveErr)
+
+				if storeCalls.Load() != storesBefore {
+					t.Fatalf("must not call secret-tool store when key is missing with existing ciphertext: got %d new calls", storeCalls.Load()-storesBefore)
+				}
+				if _, statErr := os.Stat(filepath.Join(dirs.data, stateFile)); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("must not write %s when failing closed, statErr=%v", stateFile, statErr)
+				}
+				if _, statErr := os.Stat(filepath.Join(dirs.data, linuxMachineSaltFile)); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("must not create %s when failing closed, statErr=%v", linuxMachineSaltFile, statErr)
+				}
+				if mode.removeBackend {
+					if _, statErr := os.Stat(filepath.Join(dirs.data, linuxKeystoreBackendFile)); !errors.Is(statErr, os.ErrNotExist) {
+						t.Fatalf("must not write %s when unbound dir fails closed, statErr=%v", linuxKeystoreBackendFile, statErr)
+					}
+				}
+				afterBytes, err := os.ReadFile(targetPath)
+				if err != nil || !bytes.Equal(afterBytes, origBytes) {
+					t.Fatalf("existing ciphertext %s was modified: err=%v", targetPath, err)
+				}
+			})
+		}
+	}
+
+	t.Run("machine_mode_storage_seal_only_missing_salt_fails_closed", func(t *testing.T) {
+		t.Setenv(linuxKeystoreEnv, linuxKeystoreMachine)
+		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+		resetMasterKeyCache()
+
+		dirs := paths{data: t.TempDir()}
+		if err := dirs.save(authorizationFile, sampleMembership("tok-machine-seal-only")); err != nil {
+			t.Fatalf("initial machine save failed: %v", err)
+		}
+		if err := dirs.writeStorageSeal(); err != nil {
+			t.Fatalf("writeStorageSeal: %v", err)
+		}
+		for _, name := range protectedStorageFiles {
+			_ = os.Remove(filepath.Join(dirs.data, name))
+		}
+		saltPath := filepath.Join(dirs.data, linuxMachineSaltFile)
+		if err := os.Remove(saltPath); err != nil {
+			t.Fatalf("remove %s: %v", linuxMachineSaltFile, err)
+		}
+		resetMasterKeyCache()
+
+		if _, err := (linuxKeyStore{}).loadKey(dirs.data); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), linuxMachineSaltFile) {
+			t.Fatalf("loadKey expected missing salt invalidStorage, got %v", err)
+		}
+		if _, err := (linuxKeyStore{}).createKey(dirs.data); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), linuxMachineSaltFile) {
+			t.Fatalf("createKey expected missing salt invalidStorage, got %v", err)
+		}
+		if err := dirs.save(stateFile, stateData{LastState: "sent"}); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), linuxMachineSaltFile) {
+			t.Fatalf("dirs.save expected missing salt invalidStorage, got %v", err)
+		}
+		if _, statErr := os.Stat(saltPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("must not recreate %s when %s exists, statErr=%v", linuxMachineSaltFile, storageSealFile, statErr)
+		}
+	})
+
+	t.Run("symlink_storage_seal_rejected_fail_closed", func(t *testing.T) {
+		_, storeCalls, _, _ := setupMockSecretTool(t)
+		t.Setenv(linuxKeystoreEnv, linuxKeystoreSecretSvc)
+		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+		resetMasterKeyCache()
+
+		dirs := paths{data: t.TempDir()}
+		decoy := filepath.Join(t.TempDir(), "decoy-seal.dat")
+		if err := os.WriteFile(decoy, []byte(`{"v":1,"sealed":true}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(decoy, filepath.Join(dirs.data, storageSealFile)); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := (linuxKeyStore{}).loadKey(dirs.data); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("loadKey expected symlink invalidStorage, got %v", err)
+		}
+		if _, err := (linuxKeyStore{}).createKey(dirs.data); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("createKey expected symlink invalidStorage, got %v", err)
+		}
+		if err := dirs.save(authorizationFile, sampleMembership("tok-sym-seal")); !errors.Is(err, invalidStorage) || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("dirs.save expected symlink invalidStorage, got %v", err)
+		}
+		if storeCalls.Load() != 0 {
+			t.Fatalf("must not call secret-tool store when %s is a symlink, got %d", storageSealFile, storeCalls.Load())
+		}
+	})
+
+	t.Run("empty_and_legacy_plaintext_dirs_init_and_migrate_cleanly", func(t *testing.T) {
+		modeCases := []struct {
+			name        string
+			env         string
+			dbus        string
+			wantBackend string
+		}{
+			{name: "explicit_secret_service", env: linuxKeystoreSecretSvc, dbus: "unix:path=/run/user/1000/bus", wantBackend: linuxKeystoreSecretSvc},
+			{name: "explicit_machine", env: linuxKeystoreMachine, dbus: "", wantBackend: linuxKeystoreMachine},
+			{name: "auto_desktop", env: "", dbus: "unix:path=/run/user/1000/bus", wantBackend: linuxKeystoreSecretSvc},
+		}
+		for _, mc := range modeCases {
+			mc := mc
+			t.Run(mc.name, func(t *testing.T) {
+				setupMockSecretTool(t)
+				t.Setenv(linuxKeystoreEnv, mc.env)
+				t.Setenv("DBUS_SESSION_BUS_ADDRESS", mc.dbus)
+
+				// 1. Fresh empty directory initializes and writes .keystore-backend.
+				resetMasterKeyCache()
+				emptyDirs := paths{data: t.TempDir()}
+				wantEmpty := sampleMembership("tok-empty-" + mc.name)
+				if err := emptyDirs.save(authorizationFile, wantEmpty); err != nil {
+					t.Fatalf("empty dir save failed: %v", err)
+				}
+				assertKeystoreBackendFile(t, emptyDirs.data, mc.wantBackend)
+				resetMasterKeyCache()
+				var gotEmpty membership
+				if err := emptyDirs.load(authorizationFile, &gotEmpty); err != nil || gotEmpty != wantEmpty {
+					t.Fatalf("empty dir reload failed: %+v, err=%v", gotEmpty, err)
+				}
+
+				// 2. Legacy plaintext directory migrates and writes .keystore-backend.
+				resetMasterKeyCache()
+				plainDirs := paths{data: t.TempDir()}
+				wantPlain := sampleMembership("tok-plain-" + mc.name)
+				plainJSON, err := json.Marshal(wantPlain)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(plainDirs.data, authorizationFile), plainJSON, 0600); err != nil {
+					t.Fatal(err)
+				}
+				var gotPlain membership
+				if err := plainDirs.load(authorizationFile, &gotPlain); err != nil || gotPlain != wantPlain {
+					t.Fatalf("legacy plaintext load failed: %+v, err=%v", gotPlain, err)
+				}
+				assertKeystoreBackendFile(t, plainDirs.data, mc.wantBackend)
+				onDisk, err := os.ReadFile(filepath.Join(plainDirs.data, authorizationFile))
+				if err != nil || !hasEnvelopeMagic(onDisk) {
+					t.Fatalf("expected legacy plaintext migrated to AEAD envelope: err=%v", err)
+				}
+			})
+		}
+	})
+}
