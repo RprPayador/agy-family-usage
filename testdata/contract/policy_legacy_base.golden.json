@@ -1,0 +1,11 @@
+{
+  "intervalSeconds": 300,
+  "uploadAllowed": true,
+  "update": {
+    "client": "agy",
+    "version": "0.4.22",
+    "sha256": "21acaaa6e445f2112cc4e38d2354e552176bf2fb7184a5d63985c11650bbb373",
+    "size": 23,
+    "signature": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  }
+}

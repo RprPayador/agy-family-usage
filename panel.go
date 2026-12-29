@@ -116,12 +116,7 @@ type panelResult struct {
 }
 
 func (member membership) panelReportOnce(ctx context.Context) (familyReport, error) {
-	headers := map[string]string{
-		"Accept":                  reportMediaType,
-		"X-Magpie-Family-Metrics": "1",
-		"X-Magpie-Family-Limits":  "1",
-		hdrEstimateMeta:           "1",
-	}
+	headers := reportRequestHeaders()
 	response, err := member.raw(ctx, http.MethodPost, "/v1/check", member.Upload, nil, headers)
 	if err != nil {
 		return familyReport{}, err
