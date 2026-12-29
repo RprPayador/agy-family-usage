@@ -118,6 +118,7 @@ func (member membership) panelReportOnce(ctx context.Context) (familyReport, err
 		"X-Magpie-Family-Metrics": "1",
 		"X-Magpie-Family-Limits":  "1",
 		hdrEstimateMeta:           "1",
+		hdrEarlyReset:             "1",
 	}
 	response, err := member.raw(ctx, http.MethodPost, "/v1/check", member.Upload, nil, headers)
 	if err != nil {

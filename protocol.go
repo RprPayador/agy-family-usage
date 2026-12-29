@@ -65,6 +65,7 @@ var (
 
 const reportMediaType = "application/vnd.magpie.family-report+json"
 const hdrEstimateMeta = "X-Magpie-Family-Estimate-Meta"
+const hdrEarlyReset = "X-Magpie-Family-Early-Reset"
 
 type permit struct {
 	Salt        string `json:"salt"`
@@ -344,29 +345,35 @@ type memberLimit struct {
 }
 
 type memberPool struct {
-	Name             string             `json:"name"`
-	Start            int64              `json:"start,omitempty"`
-	Used             *float64           `json:"used,omitempty"`
-	SessionUsed      *float64           `json:"sessionUsed,omitempty"`
-	SessionReset     int64              `json:"sessionReset,omitempty"`
-	Read             int64              `json:"read"`
-	Reset            int64              `json:"reset"`
-	CapacityX        float64            `json:"capacityX,omitempty"`
-	Estimate         float64            `json:"estimate,omitempty"`
-	EstimateBasis    string             `json:"estimateBasis,omitempty"`
-	EstimateBias     string             `json:"estimateBias,omitempty"`
-	EstimateNote     string             `json:"estimateNote,omitempty"`
-	AtRead           float64            `json:"atRead,omitempty"`
-	Reason           string             `json:"reason,omitempty"`
-	Recovered        bool               `json:"recovered,omitempty"`
-	QuotaSource      string             `json:"quotaSource,omitempty"`
-	QuotaReadAt      int64              `json:"quotaReadAt,omitempty"`
-	LastUsageAt      int64              `json:"lastUsageAt,omitempty"`
-	QuotaBehindUsage bool               `json:"quotaBehindUsage,omitempty"`
-	QuotaLagSeconds  int64              `json:"quotaLagSeconds,omitempty"`
-	Observations     []quotaObservation `json:"observations,omitempty"`
-	UsageTimeline    []memberPoint      `json:"usageTimeline,omitempty"`
-	Audit            *quotaAudit        `json:"audit,omitempty"`
+	Name               string             `json:"name"`
+	Start              int64              `json:"start,omitempty"`
+	CycleStart         int64              `json:"cycleStart,omitempty"`
+	Used               *float64           `json:"used,omitempty"`
+	SessionUsed        *float64           `json:"sessionUsed,omitempty"`
+	SessionReset       int64              `json:"sessionReset,omitempty"`
+	Read               int64              `json:"read"`
+	Reset              int64              `json:"reset"`
+	CapacityX          float64            `json:"capacityX,omitempty"`
+	Estimate           float64            `json:"estimate,omitempty"`
+	EstimateBasis      string             `json:"estimateBasis,omitempty"`
+	EstimateBias       string             `json:"estimateBias,omitempty"`
+	EstimateNote       string             `json:"estimateNote,omitempty"`
+	EarlyResetCount    int                `json:"earlyResetCount,omitempty"`
+	EarlyResetAt       int64              `json:"earlyResetAt,omitempty"`
+	EarlyResets        []int64            `json:"earlyResets,omitempty"`
+	AtRead             float64            `json:"atRead,omitempty"`
+	Reason             string             `json:"reason,omitempty"`
+	Recovered          bool               `json:"recovered,omitempty"`
+	QuotaSource        string             `json:"quotaSource,omitempty"`
+	QuotaReadAt        int64              `json:"quotaReadAt,omitempty"`
+	LastUsageAt        int64              `json:"lastUsageAt,omitempty"`
+	QuotaBehindUsage   bool               `json:"quotaBehindUsage,omitempty"`
+	QuotaLagSeconds    int64              `json:"quotaLagSeconds,omitempty"`
+	Observations       []quotaObservation `json:"observations,omitempty"`
+	CycleObservations  []quotaObservation `json:"cycleObservations,omitempty"`
+	UsageTimeline      []memberPoint      `json:"usageTimeline,omitempty"`
+	CycleUsageTimeline []memberPoint      `json:"cycleUsageTimeline,omitempty"`
+	Audit              *quotaAudit        `json:"audit,omitempty"`
 }
 
 type quotaAudit struct {
@@ -411,20 +418,24 @@ type quotaSignal struct {
 }
 
 type memberUse struct {
-	Pool              string        `json:"pool"`
-	At                int64         `json:"at"`
-	TotalTokens       int64         `json:"totalTokens,omitempty"`
-	EstimatedTokens   bool          `json:"estimatedTokens,omitempty"`
-	WindowPct         *float64      `json:"windowPct,omitempty"`
-	WindowPctBasis    string        `json:"windowPctBasis,omitempty"`
-	SharePct          *float64      `json:"sharePct,omitempty"`
-	TimelineSource    string        `json:"timelineSource,omitempty"`
-	Timeline          []memberPoint `json:"timeline,omitempty"`
-	QuotaLimitX       float64       `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct     float64       `json:"quotaLimitPct,omitempty"`
-	QuotaLimitUsedPct *float64      `json:"quotaLimitUsedPct,omitempty"`
-	OverQuotaLimit    bool          `json:"overQuotaLimit,omitempty"`
-	DeviceCount       int           `json:"deviceCount,omitempty"`
+	Pool                    string        `json:"pool"`
+	At                      int64         `json:"at"`
+	TotalTokens             int64         `json:"totalTokens,omitempty"`
+	EstimatedTokens         bool          `json:"estimatedTokens,omitempty"`
+	WindowPct               *float64      `json:"windowPct,omitempty"`
+	WindowPctBasis          string        `json:"windowPctBasis,omitempty"`
+	SharePct                *float64      `json:"sharePct,omitempty"`
+	TimelineSource          string        `json:"timelineSource,omitempty"`
+	Timeline                []memberPoint `json:"timeline,omitempty"`
+	QuotaLimitX             float64       `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct           float64       `json:"quotaLimitPct,omitempty"`
+	QuotaLimitUsedPct       *float64      `json:"quotaLimitUsedPct,omitempty"`
+	OverQuotaLimit          bool          `json:"overQuotaLimit,omitempty"`
+	DeviceCount             int           `json:"deviceCount,omitempty"`
+	PreReset                *amount       `json:"preReset,omitempty"`
+	PreResetTokens          int64         `json:"preResetTokens,omitempty"`
+	PreResetEstimatedTokens bool          `json:"preResetEstimatedTokens,omitempty"`
+	CycleTimeline           []memberPoint `json:"cycleTimeline,omitempty"`
 	amount
 }
 
@@ -761,6 +772,7 @@ func (member membership) request(ctx context.Context, path, token string, report
 	headers := map[string]string{}
 	if path == "/v1/usage" || path == "/v1/check" {
 		headers[hdrEstimateMeta] = "1"
+		headers[hdrEarlyReset] = "1"
 	}
 	if history {
 		headers["X-Magpie-Family-History"] = "allow"
@@ -768,6 +780,7 @@ func (member membership) request(ctx context.Context, path, token string, report
 	if view {
 		headers["Accept"] = reportMediaType
 		headers["X-Magpie-Family-Metrics"] = "1"
+		headers[hdrEarlyReset] = "1"
 	}
 	if report != nil {
 		headers["Content-Type"] = "application/json"

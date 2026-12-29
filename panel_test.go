@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -367,5 +368,76 @@ func TestServePanelSessionRoundtrip(t *testing.T) {
 	}
 	if second.Error != nil {
 		t.Fatalf("expected status to succeed without token, got %+v", second.Error)
+	}
+}
+
+func TestPanelReportOnceSendsEarlyResetHeaderAndDecodesFields(t *testing.T) {
+	now := time.Now().UnixMilli()
+	cycleStart := now - int64(48*time.Hour/time.Millisecond)
+	earlyAt := now - int64(8*time.Hour/time.Millisecond)
+	resetAt := cycleStart + int64(168*time.Hour/time.Millisecond)
+
+	var gotEarlyReset, gotEstimateMeta, gotMetrics, gotLimits string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/check" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		gotEarlyReset = r.Header.Get(hdrEarlyReset)
+		gotEstimateMeta = r.Header.Get(hdrEstimateMeta)
+		gotMetrics = r.Header.Get("X-Magpie-Family-Metrics")
+		gotLimits = r.Header.Get("X-Magpie-Family-Limits")
+		w.Header().Set("Content-Type", reportMediaType)
+		_ = json.NewEncoder(w).Encode(familyReport{
+			Group:         "PanelEarlyReset",
+			Now:           now,
+			UploadAllowed: true,
+			Pools: []memberPool{{
+				Name:            "Gemini",
+				Start:           earlyAt,
+				CycleStart:      cycleStart,
+				Read:            now - 1000,
+				Reset:           resetAt,
+				EarlyResetCount: 1,
+				EarlyResetAt:    earlyAt,
+				EarlyResets:     []int64{earlyAt},
+			}},
+			Members: []memberRow{{
+				Name: "小林",
+				You:  true,
+				Usage: []memberUse{{
+					Pool:                    "Gemini",
+					At:                      now - 1000,
+					PreReset:                &amount{Input: 5, Output: 7, Cache: 1},
+					PreResetTokens:          2_500_000,
+					PreResetEstimatedTokens: true,
+					CycleTimeline:           []memberPoint{{At: cycleStart + 60_000, USD: 13}},
+					amount:                  amount{Input: 1, Output: 2, Cache: 0.5},
+				}},
+			}},
+		})
+	}))
+	defer server.Close()
+
+	member := membership{
+		Server: server.URL,
+		redemption: redemption{
+			Upload: strings.Repeat("c", 64),
+		},
+	}
+	report, err := member.panelReportOnce(t.Context())
+	if err != nil {
+		t.Fatalf("panelReportOnce failed: %v", err)
+	}
+	if gotEarlyReset != "1" || gotEstimateMeta != "1" || gotMetrics != "1" || gotLimits != "1" {
+		t.Fatalf("unexpected headers: earlyReset=%q estimateMeta=%q metrics=%q limits=%q",
+			gotEarlyReset, gotEstimateMeta, gotMetrics, gotLimits)
+	}
+	if report.Pools[0].CycleStart != cycleStart || report.Pools[0].EarlyResetCount != 1 || report.Pools[0].EarlyResetAt != earlyAt {
+		t.Fatalf("unexpected pool early-reset fields: %+v", report.Pools[0])
+	}
+	u := report.Members[0].Usage[0]
+	if u.PreReset == nil || u.PreResetTokens != 2_500_000 || !u.PreResetEstimatedTokens || len(u.CycleTimeline) != 1 {
+		t.Fatalf("unexpected memberUse early-reset fields: %+v", u)
 	}
 }
