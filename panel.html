@@ -386,6 +386,17 @@ label { display: block; margin-top: 14px; font-weight: 500 }
   font-weight: 600;
   color: var(--text);
 }
+.trend-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.empty-note {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: var(--mute);
+}
 .trend-legend {
   display: flex;
   flex-wrap: wrap;
@@ -425,6 +436,28 @@ label { display: block; margin-top: 14px; font-weight: 500 }
 .chart-grid { stroke: var(--line); stroke-width: 1; stroke-dasharray: 2 3 }
 .chart-axis-txt { fill: var(--faint); font-size: 9.5px; font-family: var(--font) }
 .chart-crosshair { stroke: var(--mute); stroke-width: 1; stroke-dasharray: 2 2; opacity: .6 }
+.early-reset-line {
+  stroke: var(--warn);
+  stroke-width: 1.4;
+  stroke-dasharray: 4 3;
+  opacity: .9;
+  vector-effect: non-scaling-stroke;
+}
+.early-reset-badge {
+  position: absolute;
+  top: 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 12%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+  padding: 0 5px;
+  border-radius: 4px;
+  line-height: 1.35;
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 2;
+}
 .chart-x-axis {
   display: flex;
   justify-content: space-between;
@@ -550,6 +583,24 @@ ol#members > li.is-you {
   min-width: 0;
 }
 .mem-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none }
+.mem-presence {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--mute);
+  white-space: nowrap;
+}
+.mem-presence-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+  flex: none;
+  background: var(--tone-5);
+}
+.mem-presence-dot.online { background: var(--good) }
+.mem-presence-dot.offline { background: var(--tone-5) }
 .mem-ident strong { font-size: 13px; font-weight: 600; color: var(--text) }
 .mem-nums {
   display: inline-flex;
@@ -1034,6 +1085,33 @@ function watchChartBox(el, draw, fallbackW, fallbackH, minW = 160, minH = 14) {
   ro.observe(el);
   activeChartObservers.add(item);
 }
+function layoutEarlyResetBadges(stageW, items) {
+  if (!items.length || !(stageW > 0)) return;
+  const sorted = [...items].sort((a, b) => a.x - b.x);
+  const pad = 4;
+  const rowEnds = [];
+  for (const item of sorted) {
+    const el = item.el;
+    el.style.right = "auto";
+    const bw = Math.min(stageW - pad * 2, el.offsetWidth || 96);
+    const bh = el.offsetHeight || 16;
+    let left = item.x + 4;
+    if (left + bw > stageW - pad) left = item.x - bw - 4;
+    left = Math.max(pad, Math.min(Math.max(pad, stageW - bw - pad), left));
+    let row = 0;
+    while (row < rowEnds.length && left < rowEnds[row] + 4) {
+      const shifted = rowEnds[row] + 4;
+      if (shifted + bw <= stageW - pad) {
+        left = shifted;
+        break;
+      }
+      row++;
+    }
+    rowEnds[row] = left + bw;
+    el.style.left = left.toFixed(1) + "px";
+    el.style.top = (2 + row * (bh + 3)).toFixed(1) + "px";
+  }
+}
 const axisPad = (labels, minPad = 32, maxPad = 56) => {
   const maxChars = Math.max(0, ...labels.map(s => String(s).length));
   return Math.max(minPad, Math.min(maxPad, Math.ceil(maxChars * 6.2) + 10));
@@ -1048,6 +1126,15 @@ function showDate(time, clockOnly = false) {
   const date = new Date(time);
   const day = `${two(date.getMonth() + 1)}/${two(date.getDate())}`;
   return (clockOnly ? "" : day + " ") + `${two(date.getHours())}:${two(date.getMinutes())}`;
+}
+function formatRelativeTime(ts, now) {
+  if (!validTime(ts)) return "";
+  const refNow = validTime(now) ? now : Date.now();
+  const diff = Math.max(0, refNow - ts);
+  if (diff < minute) return "刚刚";
+  if (diff < hour) return `${Math.floor(diff / minute)} 分钟前`;
+  if (diff < 24 * hour) return `${Math.floor(diff / hour)} 小时前`;
+  return `${Math.floor(diff / (24 * hour))} 天前`;
 }
 function formatCountdown(reset, now) {
   if (!validTime(reset)) return "未触发重置";
@@ -1296,7 +1383,28 @@ function usageTokens(part) {
   if (sum > 0) return { total: sum, estimated: !!part.estimatedTokens };
   return { total: 0, estimated: false };
 }
-function reportedPoolAmount(family, targetPool) {
+const cycleScopeByPool = new Map();
+function poolEarlyResetMarkers(pool) {
+  const out = [];
+  if (Array.isArray(pool?.earlyResets)) {
+    for (const ts of pool.earlyResets) {
+      if (validTime(ts) && ts > 86400000) out.push(ts);
+    }
+  }
+  if (!out.length && validTime(pool?.earlyResetAt) && pool.earlyResetAt > 86400000) {
+    out.push(pool.earlyResetAt);
+  }
+  return [...new Set(out)].sort((a, b) => a - b);
+}
+function hasPoolEarlyReset(pool) {
+  return (numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0) || poolEarlyResetMarkers(pool).length > 0;
+}
+function resolvePoolCycleScope(pool) {
+  if (!hasPoolEarlyReset(pool)) return "post";
+  return cycleScopeByPool.get(pool?.name || "") || "full";
+}
+function reportedPoolAmount(family, targetPool, options = {}) {
+  const includePreReset = !!options?.includePreReset;
   const members = list(family?.members);
   let amount = 0;
   let found = false;
@@ -1322,7 +1430,25 @@ function reportedPoolAmount(family, targetPool) {
         totalTok += tk.total;
         if (tk.estimated) estTok = true;
       }
-      partial = partial || evidence.partial;
+      let partPartial = evidence.partial;
+      if (includePreReset && part?.preReset) {
+        const preEvidence = pricedAmount(part.preReset);
+        if (Number.isFinite(preEvidence.amount) && preEvidence.amount > 0) {
+          amount += preEvidence.amount;
+          found = memberFound = true;
+          partPartial = (Number.isFinite(evidence.amount) ? evidence.partial : amountFlags(part)) || preEvidence.partial;
+        } else {
+          partPartial = partPartial || amountFlags(part.preReset);
+        }
+        const preTk = numeric(part.preResetTokens) && part.preResetTokens > 0
+          ? { total: part.preResetTokens, estimated: !!part.preResetEstimatedTokens }
+          : usageTokens(part.preReset);
+        if (preTk.total > 0) {
+          totalTok += preTk.total;
+          if (preTk.estimated || part.preResetEstimatedTokens) estTok = true;
+        }
+      }
+      partial = partial || Boolean(partPartial);
     }
     if (!memberFound) { partial = true; missingMembers++; }
   }
@@ -1502,6 +1628,10 @@ function drawPool(pool, now, limit, family, personal) {
     ? (numeric(pool.capacityX) && pool.capacityX > 0 ? pool.capacityX : (numeric(activeLimit?.capacityX) && activeLimit.capacityX > 0 ? activeLimit.capacityX : 0))
     : 0;
   const memberAmount = reportedPoolAmount(family, pool.name);
+  const poolHasEarly = hasPoolEarlyReset(pool);
+  const poolTotalAmount = poolHasEarly
+    ? reportedPoolAmount(family, pool.name, { includePreReset: true })
+    : memberAmount;
 
   const top = make("div", "", "pool-top");
   const titleWrap = make("div", "", "pool-title");
@@ -1611,16 +1741,18 @@ function drawPool(pool, now, limit, family, personal) {
 
   const meta = make("div", "", "pool-meta-bar");
   const leftMeta = make("span");
-  if (Number.isFinite(memberAmount?.amount) && memberAmount.amount > 0) {
-    const tokStr = memberAmount.tokens > 0 ? ` · ${formatTokens(memberAmount.tokens, memberAmount.estimatedTokens)} tokens` : "";
-    leftMeta.append("本期成员合计 ", make("strong", money(memberAmount.amount)), tokStr + (memberAmount.partial ? " · 部分证据" : ""));
+  if (Number.isFinite(poolTotalAmount?.amount) && poolTotalAmount.amount > 0) {
+    const tokStr = poolTotalAmount.tokens > 0 ? ` · ${formatTokens(poolTotalAmount.tokens, poolTotalAmount.estimatedTokens)} tokens` : "";
+    leftMeta.append("本期成员合计 ", make("strong", money(poolTotalAmount.amount)), tokStr + (poolTotalAmount.partial ? " · 部分证据" : ""));
   } else if (untriggered) {
     leftMeta.textContent = "本期暂无消耗";
   } else {
     leftMeta.textContent = "本期成员合计：缺少证据";
   }
   meta.append(leftMeta);
-  const begin = validTime(pool.start) ? pool.start : (validTime(pool.reset) ? pool.reset - week : 0);
+  const begin = (poolHasEarly && validTime(pool.cycleStart))
+    ? pool.cycleStart
+    : (validTime(pool.start) ? pool.start : (validTime(pool.reset) ? pool.reset - week : 0));
   const rightMeta = make("span", validTime(pool.reset) ? `${showDate(begin)} → ${showDate(pool.reset)}` : "未触发周期");
   meta.append(rightMeta);
   item.append(meta);
@@ -1685,18 +1817,22 @@ function buildContinuousLineAndArea(pts, xOf, yOf, baseY) {
   return { area, solid, gap };
 }
 
-function buildFamilyStackedData(family, pool, colorMap) {
+function buildFamilyStackedData(family, pool, colorMap, scope = "full") {
   const members = list(family?.members).filter(m => !m.viewOnly);
-  const poolStart = validTime(pool?.start) ? pool.start : 0;
+  const hasEarly = hasPoolEarlyReset(pool);
+  const earlyResetMarkersAll = poolEarlyResetMarkers(pool);
+  const useFull = hasEarly && scope !== "post";
+  const postMinAt = validTime(pool?.start) ? pool.start : (hasEarly && earlyResetMarkersAll.length ? earlyResetMarkersAll.at(-1) : 0);
+  const minAt = useFull ? (validTime(pool?.cycleStart) ? pool.cycleStart : 0) : postMinAt;
   const memberSpecs = [];
   for (const m of members) {
     const use = list(m.usage).find(u => u.pool === pool.name);
     if (!use) continue;
-    const ev = pricedAmount(use);
-    const totalUsd = Number.isFinite(ev.amount) && ev.amount > 0 ? ev.amount : 0;
-    if (totalUsd <= 0) continue;
-    const rawPts = list(use.timeline)
-      .filter(p => validTime(p.at) && (!poolStart || p.at >= poolStart))
+    const rawSrc = useFull && Array.isArray(use.cycleTimeline) && use.cycleTimeline.length > 0
+      ? use.cycleTimeline
+      : list(use.timeline);
+    const rawPts = rawSrc
+      .filter(p => validTime(p.at) && (!minAt || p.at >= minAt))
       .sort((a, b) => a.at - b.at)
       .map(p => ({ at: p.at, usd: Math.max(0, numeric(p.usd) ? p.usd : 0), deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0 }));
     let run = 0;
@@ -1704,22 +1840,37 @@ function buildFamilyStackedData(family, pool, colorMap) {
       if (p.usd < run) p.usd = run;
       else run = p.usd;
     }
+    const ev = pricedAmount(use);
+    const baseUsd = Number.isFinite(ev.amount) && ev.amount > 0 ? ev.amount : 0;
+    const preEv = useFull && use.preReset ? pricedAmount(use.preReset) : null;
+    const preUsd = preEv && Number.isFinite(preEv.amount) && preEv.amount > 0 ? preEv.amount : 0;
+    const hasCycleTl = useFull && Array.isArray(use.cycleTimeline) && use.cycleTimeline.length > 0;
+    const totalUsd = useFull
+      ? Math.max(baseUsd + preUsd, hasCycleTl && rawPts.length ? rawPts.at(-1).usd : 0)
+      : baseUsd;
+    if (totalUsd <= 0) continue;
     memberSpecs.push({
       member: m,
       name: m.name + (m.you ? " (我)" : ""),
       color: colorMap.get(m) || memberPalette[memberSpecs.length % memberPalette.length],
       totalUsd,
-      isBuckets: use.timelineSource === "buckets",
-      hasNativeTl: rawPts.length >= 2,
+      isBuckets: hasCycleTl ? true : use.timelineSource === "buckets",
+      hasNativeTl: rawPts.length >= 1,
       pts: rawPts,
       at: use.at || 0
     });
   }
   memberSpecs.sort((a, b) => b.totalUsd - a.totalUsd);
-  const obs = list(pool.observations).filter(r => validTime(r.at) && (!poolStart || r.at >= poolStart)).sort((a, b) => a.at - b.at);
-  const poolTl = list(pool.usageTimeline).filter(p => validTime(p.at) && (!poolStart || p.at >= poolStart));
+  const srcObs = useFull && Array.isArray(pool.cycleObservations) && pool.cycleObservations.length > 0
+    ? pool.cycleObservations
+    : list(pool.observations);
+  const obs = srcObs.filter(r => validTime(r.at) && (!minAt || r.at >= minAt)).sort((a, b) => a.at - b.at);
+  const srcPoolTl = useFull && Array.isArray(pool.cycleUsageTimeline) && pool.cycleUsageTimeline.length > 0
+    ? pool.cycleUsageTimeline
+    : list(pool.usageTimeline);
+  const poolTl = srcPoolTl.filter(p => validTime(p.at) && (!minAt || p.at >= minAt));
   const anyNative = memberSpecs.some(s => s.hasNativeTl);
-  if (!anyNative && obs.length < 2 && poolTl.length < 2) return null;
+  if (!anyNative && obs.length < 1 && poolTl.length < 1) return null;
 
   const timeSet = new Set();
   for (const r of obs) timeSet.add(r.at);
@@ -1729,7 +1880,7 @@ function buildFamilyStackedData(family, pool, colorMap) {
     for (const p of poolTl) timeSet.add(p.at);
   }
   const times = [...timeSet].sort((a, b) => a - b);
-  if (times.length < 2) return null;
+  if (times.length < 1) return null;
 
   const usedByAt = new Map();
   const obsUsdByAt = new Map();
@@ -1738,8 +1889,14 @@ function buildFamilyStackedData(family, pool, colorMap) {
     if (numeric(r.usd)) obsUsdByAt.set(r.at, r.usd);
   }
   const totalMemberSum = memberSpecs.reduce((s, m) => s + m.totalUsd, 0);
-  let lastUsed = null, lastObsUsd = 0;
+  let lastUsed = null, lastObsUsd = 0, earlyIdx = 0;
   const grid = times.map(at => {
+    if (useFull) {
+      while (earlyIdx < earlyResetMarkersAll.length && at >= earlyResetMarkersAll[earlyIdx]) {
+        lastUsed = null;
+        earlyIdx++;
+      }
+    }
     if (usedByAt.has(at)) lastUsed = usedByAt.get(at);
     if (obsUsdByAt.has(at)) lastObsUsd = Math.max(lastObsUsd, obsUsdByAt.get(at));
     const vals = memberSpecs.map(spec => {
@@ -1764,7 +1921,10 @@ function buildFamilyStackedData(family, pool, colorMap) {
       isSleepGap[i] = true;
     }
   }
-  return { members: memberSpecs, grid, isSleepGap, obs };
+  const usedPts = obs.filter(r => numeric(r.used)).map(r => ({ at: r.at, val: r.used }));
+  const hasUsed = usedPts.length >= 1;
+  const hasUsd = memberSpecs.length > 0 && grid.some(p => p.total > 0);
+  return { useFull, members: memberSpecs, grid, isSleepGap, obs, usedPts, hasUsed, hasUsd };
 }
 
 function computeHeartbeatLayout(memberCount) {
@@ -1835,565 +1995,691 @@ function computeHeartbeatLayout(memberCount) {
   };
 }
 
-function renderFamilyTrendChart(host, family, pool, colorMap) {
+function renderFamilyTrendChart(host, family, pool, colorMap, onScopeChange) {
   host.replaceChildren();
-  const data = buildFamilyStackedData(family, pool, colorMap);
-  if (!data) return;
+  if (!pool) return;
+  const hasEarly = hasPoolEarlyReset(pool);
+  const poolKey = pool.name || "";
+  const earlyResetMarkersAll = poolEarlyResetMarkers(pool);
+  let cycleScope = resolvePoolCycleScope(pool);
 
-  const { members, grid, isSleepGap, obs } = data;
-  const usedPts = obs.filter(r => numeric(r.used)).map(r => ({ at: r.at, val: r.used }));
-  const hasUsed = usedPts.length >= 2;
-  const hasUsd = members.length > 0 && grid.some(p => p.total > 0);
-  if (!hasUsed && !hasUsd) return;
+  const initFull = hasEarly ? buildFamilyStackedData(family, pool, colorMap, "full") : null;
+  const initPost = buildFamilyStackedData(family, pool, colorMap, "post");
+  const hasAnyDrawable = (initFull && (initFull.hasUsed || initFull.hasUsd)) ||
+    (initPost && (initPost.hasUsed || initPost.hasUsd));
+  if (!hasAnyDrawable) return;
 
   const card = make("div", "", "trend-card");
   const head = make("div", "", "trend-head");
   const title = make("span", "", "trend-title");
-  title.append(make("span", "周期消耗趋势"));
-  if (members.length > 1 && hasUsd) title.append(make("span", `${members.length} 人堆叠`, "tag"));
-  else if (members.some(m => m.isBuckets)) title.append(make("span", "30m 分桶", "tag"));
-  head.append(title);
-
-  const modes = [];
-  if (hasUsed && hasUsd) modes.push(["双轴", "dual"]);
-  if (hasUsed) modes.push(["额度", "used"]);
-  if (hasUsd) modes.push(["金额", "usd"]);
-  const seg = make("div", "", "seg mini");
-  head.append(seg);
+  const controls = make("div", "", "trend-controls");
+  head.append(title, controls);
   card.append(head);
 
   const body = make("div");
   card.append(body);
+  host.append(card);
 
-  const renderMode = mode => {
+  const renderScope = sc => {
+    cycleScope = sc;
+    title.replaceChildren(make("span", "周期消耗趋势"));
+    controls.replaceChildren();
     body.replaceChildren();
     queueMicrotask(sweepChartObservers);
-    const isDual = mode === "dual";
-    const isUsed = mode === "used" || isDual;
-    const isUsd = mode === "usd" || isDual;
 
-    if (isUsd && members.length > 0) {
-      const leg = make("div", "", "trend-legend");
-      if (isDual) {
-        const ov = make("span", "", "trend-legend-item");
-        ov.append(make("i", "", "tl-line"), "官方已用 %");
-        leg.append(ov);
-      }
-      for (const m of members) {
-        const it = make("span", "", "trend-legend-item");
-        const dot = make("i", "", "tl-dot");
-        dot.style.background = m.color;
-        it.append(dot, m.name);
-        leg.append(it);
-      }
-      body.append(leg);
+    const data = buildFamilyStackedData(family, pool, colorMap, sc);
+    const hasData = !!(data && (data.hasUsed || data.hasUsd));
+    if (hasData) {
+      if (data.members.length > 1 && data.hasUsd) title.append(make("span", `${data.members.length} 人堆叠`, "tag"));
+      else if (data.members.some(m => m.isBuckets)) title.append(make("span", "30m 分桶", "tag"));
     }
 
-    const readout = make("div", "", "trend-readout");
-    const rLeft = make("span");
-    const rRight = make("span");
-    readout.append(rLeft, rRight);
-    body.append(readout);
-
-    const first = grid[0].at, last = grid.at(-1).at;
-    const maxUsed = Math.max(10, Math.ceil(Math.max(0, ...usedPts.map(r => r.val)) / 10) * 10);
-    const maxUsdRaw = Math.max(0, ...grid.map(p => p.total));
-    const maxUsd = maxUsdRaw > 0 ? maxUsdRaw * 1.12 : 1;
-    const leftLabels = [0, 0.5, 1].map(frac => isUsed ? shortPct(maxUsed * frac) : moneyAxis(maxUsd * frac));
-    const rightLabels = isDual ? [0, 0.5, 1].map(frac => moneyAxis(maxUsd * frac)) : [];
-    const usedStroke = isDual && hasUsd ? "var(--text)" : "var(--member-0)";
-
-    const stage = make("div", "", "svg-stage");
-    const tip = make("div", "", "chart-tip");
-    tip.hidden = true;
-    stage.append(tip);
-    body.append(stage);
-
-    let activeIdx = grid.length - 1;
-    let tipVisible = false;
-    let cur = null;
-    let curPadL = axisPad(leftLabels, 34, 56);
-    let curPadR = isDual ? axisPad(rightLabels, 36, 58) : 8;
-    let onPadChange = null;
-
-    const show = (idx, showTip) => {
-      activeIdx = idx;
-      tipVisible = showTip;
-      const pt = grid[idx];
-      rLeft.replaceChildren(showDate(pt.at) + " · ", make("b", isUsed && numeric(pt.used) ? `已用 ${shortPct(pt.used)}` : money(pt.total)));
-      rRight.textContent = isDual ? `全组 ${money(pt.total)}` : (isUsed && numeric(pt.used) ? `剩余 ${shortPct(100 - pt.used)}` : "");
-      if (!cur) return;
-      const { W, xOf, yUsed, yUsd, cross, dotUsed, dotUsd } = cur;
-      const x = xOf(pt.at);
-      cross.setAttribute("x1", x.toFixed(1));
-      cross.setAttribute("x2", x.toFixed(1));
-      cross.setAttribute("opacity", showTip ? "0.65" : "0.22");
-      if (isUsed && numeric(pt.used)) {
-        dotUsed.setAttribute("cx", x.toFixed(1));
-        dotUsed.setAttribute("cy", yUsed(pt.used).toFixed(1));
-        dotUsed.setAttribute("opacity", "1");
-      } else dotUsed.setAttribute("opacity", "0");
-      if (isUsd) {
-        dotUsd.setAttribute("cx", x.toFixed(1));
-        dotUsd.setAttribute("cy", yUsd(pt.total).toFixed(1));
-        dotUsd.setAttribute("opacity", "1");
-      } else dotUsd.setAttribute("opacity", "0");
-
-      if (showTip) {
-        tip.replaceChildren(make("b", showDate(pt.at)));
-        if (numeric(pt.used)) {
-          const r1 = make("div", "", "chart-tip-row");
-          const s1 = make("span"); const d1 = make("i"); d1.style.background = usedStroke; s1.append(d1, "周已用 / 剩余");
-          r1.append(s1, make("em", `${shortPct(pt.used)} / ${shortPct(100 - pt.used)}`));
-          tip.append(r1);
-        }
-        if (isUsd) {
-          const r2 = make("div", "", "chart-tip-row");
-          r2.append(make("span", "全组累计"), make("em", money(pt.total)));
-          tip.append(r2);
-          if (members.length > 0) {
-            tip.append(make("div", "", "chart-tip-sep"));
-            for (let mIdx = 0; mIdx < members.length; mIdx++) {
-              const mv = pt.vals[mIdx] || 0;
-              const sh = pt.total > 0 ? shortPct((mv / pt.total) * 100) : "0%";
-              const mr = make("div", "", "chart-tip-row");
-              const ms = make("span"); const md = make("i"); md.style.background = members[mIdx].color; ms.append(md, members[mIdx].name);
-              mr.append(ms, make("em", `${money(mv)} · ${sh}`));
-              tip.append(mr);
-            }
-          }
-        }
-        tip.hidden = false;
-        tip.style.right = "auto";
-        const stageW = stage.clientWidth || W;
-        const tipW = tip.offsetWidth || 160;
-        const anchorPx = (x / W) * stageW;
-        const preferLeft = anchorPx + 10 + tipW <= stageW - 4 ? anchorPx + 10 : anchorPx - tipW - 10;
-        tip.style.left = Math.max(4, Math.min(Math.max(4, stageW - tipW - 4), preferLeft)).toFixed(1) + "px";
-      } else tip.hidden = true;
-    };
-
-    const drawSvg = (W, H) => {
-      stage.querySelector("svg")?.remove();
-      const padL = axisPad(leftLabels, 34, 56);
-      const padR = isDual ? axisPad(rightLabels, 36, 58) : 8;
-      const padChanged = padL !== curPadL || padR !== curPadR;
-      curPadL = padL;
-      curPadR = padR;
-      const padT = 8, padB = 6;
-      const plotW = Math.max(40, W - padL - padR), plotH = Math.max(40, H - padT - padB), baseY = padT + plotH;
-      const xOf = at => padL + (last > first ? ((at - first) / (last - first)) * plotW : plotW / 2);
-      const yUsed = v => padT + plotH - (Math.max(0, Math.min(maxUsed, v)) / maxUsed) * plotH;
-      const yUsd = v => padT + plotH - (Math.max(0, Math.min(maxUsd, v)) / maxUsd) * plotH;
-      const svg = svgEl(null, "svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H });
-      stage.prepend(svg);
-
-      const fracs = [0, 0.5, 1];
-      for (let fi = 0; fi < fracs.length; fi++) {
-        const frac = fracs[fi];
-        const y = padT + plotH * (1 - frac);
-        svgEl(svg, "line", { x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1), class: "chart-grid" });
-        const tl = svgEl(svg, "text", { x: padL - 6, y: (y + 3).toFixed(1), "text-anchor": "end", class: "chart-axis-txt" });
-        tl.textContent = leftLabels[fi];
-        if (isDual) {
-          const tr = svgEl(svg, "text", { x: W - padR + 6, y: (y + 3).toFixed(1), "text-anchor": "start", class: "chart-axis-txt" });
-          tr.textContent = rightLabels[fi];
-        }
+    if (hasEarly) {
+      const scopeSeg = make("div", "", "seg mini");
+      for (const [sKey, sLbl] of [["full", "全周期"], ["post", "仅重置后"]]) {
+        const sb = make("button", sLbl);
+        sb.type = "button";
+        sb.setAttribute("aria-pressed", String(sKey === sc));
+        sb.onclick = () => {
+          if (cycleScope === sKey) return;
+          cycleScopeByPool.set(poolKey, sKey);
+          renderScope(sKey);
+          onScopeChange?.(sKey);
+        };
+        scopeSeg.append(sb);
       }
+      controls.append(scopeSeg);
+    }
+
+    if (!hasData) {
+      body.append(make("p", sc === "post" ? "重置后暂无新采样点，可切换「全周期」查看重置前记录。" : "暂无可绘制的采样点。", "empty-note"));
+      return;
+    }
+
+    const { useFull, members, grid, isSleepGap, obs, usedPts, hasUsed, hasUsd } = data;
+    const modes = [];
+    if (hasUsed && hasUsd) modes.push(["双轴", "dual"]);
+    if (hasUsed) modes.push(["额度", "used"]);
+    if (hasUsd) modes.push(["金额", "usd"]);
+    const seg = make("div", "", "seg mini");
+    controls.append(seg);
+
+    const renderMode = mode => {
+      body.replaceChildren();
+      queueMicrotask(sweepChartObservers);
+      const isDual = mode === "dual";
+      const isUsed = mode === "used" || isDual;
+      const isUsd = mode === "usd" || isDual;
 
       if (isUsd && members.length > 0) {
-        const n = grid.length;
-        const cumBot = grid.map(() => 0);
-        const fillOpacity = isDual ? "0.24" : "0.28";
-        for (let mIdx = 0; mIdx < members.length; mIdx++) {
-          const m = members[mIdx];
-          const cumTop = grid.map((pt, i) => cumBot[i] + pt.vals[mIdx]);
-          let poly = "";
-          for (let i = 0; i < n; i++) {
-            const px = xOf(grid[i].at).toFixed(1), py = yUsd(cumTop[i]).toFixed(1);
-            if (i === 0) poly = `M${px},${py}`;
-            else if (isSleepGap[i]) poly += `L${px},${yUsd(cumTop[i - 1]).toFixed(1)}L${px},${py}`;
-            else poly += `L${px},${py}`;
-          }
-          for (let i = n - 1; i >= 0; i--) {
-            const px = xOf(grid[i].at).toFixed(1), py = yUsd(cumBot[i]).toFixed(1);
-            if (i < n - 1 && isSleepGap[i + 1]) poly += `L${xOf(grid[i + 1].at).toFixed(1)},${py}`;
-            poly += `L${px},${py}`;
-          }
-          poly += "Z";
-          svgEl(svg, "path", { d: poly, fill: m.color, "fill-opacity": fillOpacity, stroke: "none" });
+        const leg = make("div", "", "trend-legend");
+        if (isDual) {
+          const ov = make("span", "", "trend-legend-item");
+          ov.append(make("i", "", "tl-line"), "官方已用 %");
+          leg.append(ov);
+        }
+        for (const m of members) {
+          const it = make("span", "", "trend-legend-item");
+          const dot = make("i", "", "tl-dot");
+          dot.style.background = m.color;
+          it.append(dot, m.name);
+          leg.append(it);
+        }
+        body.append(leg);
+      }
 
-          let solidEdge = "", gapEdge = "";
-          let run = `M${xOf(grid[0].at).toFixed(1)},${yUsd(cumTop[0]).toFixed(1)}`, hasSeg = false;
-          for (let i = 1; i < n; i++) {
-            const px = xOf(grid[i - 1].at).toFixed(1), py = yUsd(cumTop[i - 1]).toFixed(1);
-            const cx = xOf(grid[i].at).toFixed(1), cy = yUsd(cumTop[i]).toFixed(1);
-            if (isSleepGap[i]) {
-              if (hasSeg) { solidEdge += run; hasSeg = false; }
-              gapEdge += `M${px},${py}L${cx},${py}`;
-              if (Math.abs(cumTop[i] - cumTop[i - 1]) > 1e-6) gapEdge += `L${cx},${cy}`;
-              run = `M${cx},${cy}`;
-            } else {
-              run += `L${cx},${cy}`;
-              hasSeg = true;
+      const readout = make("div", "", "trend-readout");
+      const rLeft = make("span");
+      const rRight = make("span");
+      readout.append(rLeft, rRight);
+      body.append(readout);
+
+      const first = grid[0].at, last = grid.at(-1).at;
+      const maxUsed = Math.min(100, Math.max(10, Math.ceil(Math.max(0, ...usedPts.map(r => r.val)) / 10) * 10));
+      const maxUsdRaw = Math.max(0, ...grid.map(p => p.total));
+      const maxUsd = maxUsdRaw > 0 ? maxUsdRaw * 1.12 : 1;
+      const leftLabels = [0, 0.5, 1].map(frac => isUsed ? shortPct(maxUsed * frac) : moneyAxis(maxUsd * frac));
+      const rightLabels = isDual ? [0, 0.5, 1].map(frac => moneyAxis(maxUsd * frac)) : [];
+      const usedStroke = isDual && hasUsd ? "var(--text)" : "var(--member-0)";
+
+      const stage = make("div", "", "svg-stage");
+      const earlyMarkers = useFull ? earlyResetMarkersAll.filter(ts => ts > first && ts < last) : [];
+      const earlyBadgeEls = earlyMarkers.map(ts => {
+        const b = make("span", `官方提前重置 ${showDate(ts)}`, "early-reset-badge");
+        b.title = `官方于 ${showDate(ts)} 提前重置额度（自然重置时间未变）`;
+        stage.append(b);
+        return { ts, el: b };
+      });
+      const tip = make("div", "", "chart-tip");
+      tip.hidden = true;
+      stage.append(tip);
+      body.append(stage);
+
+      let activeIdx = grid.length - 1;
+      let tipVisible = false;
+      let cur = null;
+      let curPadL = axisPad(leftLabels, 34, 56);
+      let curPadR = isDual ? axisPad(rightLabels, 36, 58) : 8;
+      let onPadChange = null;
+
+      const show = (idx, showTip) => {
+        activeIdx = idx;
+        tipVisible = showTip;
+        const pt = grid[idx];
+        rLeft.replaceChildren(showDate(pt.at) + " · ", make("b", isUsed && numeric(pt.used) ? `已用 ${shortPct(pt.used)}` : money(pt.total)));
+        rRight.textContent = isDual ? `全组 ${money(pt.total)}` : (isUsed && numeric(pt.used) ? `剩余 ${shortPct(100 - pt.used)}` : "");
+        if (!cur) return;
+        const { W, xOf, yUsed, yUsd, cross, dotUsed, dotUsd } = cur;
+        const x = xOf(pt.at);
+        cross.setAttribute("x1", x.toFixed(1));
+        cross.setAttribute("x2", x.toFixed(1));
+        cross.setAttribute("opacity", showTip ? "0.65" : "0.22");
+        if (isUsed && numeric(pt.used)) {
+          dotUsed.setAttribute("cx", x.toFixed(1));
+          dotUsed.setAttribute("cy", yUsed(pt.used).toFixed(1));
+          dotUsed.setAttribute("opacity", "1");
+        } else dotUsed.setAttribute("opacity", "0");
+        if (isUsd) {
+          dotUsd.setAttribute("cx", x.toFixed(1));
+          dotUsd.setAttribute("cy", yUsd(pt.total).toFixed(1));
+          dotUsd.setAttribute("opacity", "1");
+        } else dotUsd.setAttribute("opacity", "0");
+
+        if (showTip) {
+          tip.replaceChildren(make("b", showDate(pt.at)));
+          if (numeric(pt.used)) {
+            const r1 = make("div", "", "chart-tip-row");
+            const s1 = make("span"); const d1 = make("i"); d1.style.background = usedStroke; s1.append(d1, "周已用 / 剩余");
+            r1.append(s1, make("em", `${shortPct(pt.used)} / ${shortPct(100 - pt.used)}`));
+            tip.append(r1);
+          }
+          if (isUsd) {
+            const r2 = make("div", "", "chart-tip-row");
+            r2.append(make("span", "全组累计"), make("em", money(pt.total)));
+            tip.append(r2);
+            if (members.length > 0) {
+              tip.append(make("div", "", "chart-tip-sep"));
+              for (let mIdx = 0; mIdx < members.length; mIdx++) {
+                const mv = pt.vals[mIdx] || 0;
+                const sh = pt.total > 0 ? shortPct((mv / pt.total) * 100) : "0%";
+                const mr = make("div", "", "chart-tip-row");
+                const ms = make("span"); const md = make("i"); md.style.background = members[mIdx].color; ms.append(md, members[mIdx].name);
+                mr.append(ms, make("em", `${money(mv)} · ${sh}`));
+                tip.append(mr);
+              }
             }
           }
-          if (hasSeg) solidEdge += run;
-          if (gapEdge) svgEl(svg, "path", { d: gapEdge, fill: "none", stroke: m.color, "stroke-width": 1.15, "stroke-dasharray": "3 3", "stroke-opacity": ".48" });
-          if (solidEdge) svgEl(svg, "path", { d: solidEdge, fill: "none", stroke: m.color, "stroke-width": 1.5, "stroke-linecap": "round", "stroke-linejoin": "round" });
-          for (let i = 0; i < n; i++) cumBot[i] = cumTop[i];
-        }
-      }
+          tip.hidden = false;
+          tip.style.right = "auto";
+          const stageW = stage.clientWidth || W;
+          const tipW = tip.offsetWidth || 160;
+          const anchorPx = (x / W) * stageW;
+          const preferLeft = anchorPx + 10 + tipW <= stageW - 4 ? anchorPx + 10 : anchorPx - tipW - 10;
+          tip.style.left = Math.max(4, Math.min(Math.max(4, stageW - tipW - 4), preferLeft)).toFixed(1) + "px";
+        } else tip.hidden = true;
+      };
 
-      if (isUsed && usedPts.length) {
-        const p = buildContinuousLineAndArea(usedPts, xOf, yUsed, baseY);
-        if (!isDual && p.area) svgEl(svg, "path", { d: p.area, fill: "var(--member-0)", "fill-opacity": ".12", stroke: "none" });
-        if (isDual && hasUsd && p.solid) {
-          svgEl(svg, "path", { d: p.solid, fill: "none", stroke: "var(--card-2)", "stroke-width": 3.2, "stroke-opacity": ".85", "stroke-linecap": "round", "stroke-linejoin": "round" });
-        }
-        if (p.gap) svgEl(svg, "path", { d: p.gap, fill: "none", stroke: usedStroke, "stroke-width": 1.2, "stroke-dasharray": "3 3", "stroke-opacity": ".45" });
-        if (p.solid) svgEl(svg, "path", { d: p.solid, fill: "none", stroke: usedStroke, "stroke-width": isDual ? 1.85 : 1.7, "stroke-linecap": "round", "stroke-linejoin": "round" });
-      }
+      const drawSvg = (W, H) => {
+        stage.querySelector("svg")?.remove();
+        const padL = axisPad(leftLabels, 34, 56);
+        const padR = isDual ? axisPad(rightLabels, 36, 58) : 8;
+        const padChanged = padL !== curPadL || padR !== curPadR;
+        curPadL = padL;
+        curPadR = padR;
+        const padT = 8, padB = 6;
+        const plotW = Math.max(40, W - padL - padR), plotH = Math.max(40, H - padT - padB), baseY = padT + plotH;
+        const xOf = at => padL + (last > first ? ((at - first) / (last - first)) * plotW : plotW / 2);
+        const yUsed = v => padT + plotH - (Math.max(0, Math.min(maxUsed, v)) / maxUsed) * plotH;
+        const yUsd = v => padT + plotH - (Math.max(0, Math.min(maxUsd, v)) / maxUsd) * plotH;
+        const svg = svgEl(null, "svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H });
+        stage.prepend(svg);
 
-      const cross = svgEl(svg, "line", { x1: padL, y1: padT, x2: padL, y2: baseY, class: "chart-crosshair", opacity: "0" });
-      const dotUsed = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.4, fill: usedStroke, stroke: "var(--card)", "stroke-width": 1.6 });
-      const dotUsd = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.1, fill: members.length ? members.at(-1).color : "var(--member-0)", stroke: "var(--card)", "stroke-width": 1.6 });
-      cur = { W, H, padL, padR, plotW, xOf, yUsed, yUsd, cross, dotUsed, dotUsd };
-      show(activeIdx, tipVisible);
-      if (padChanged && onPadChange) onPadChange();
-    };
-
-    watchChartBox(stage, drawSvg, 520, 142, 180, 100);
-
-    stage.tabIndex = 0;
-    stage.setAttribute("role", "slider");
-    stage.setAttribute("aria-label", "周期消耗趋势读数");
-    stage.setAttribute("aria-valuemin", 1);
-    stage.setAttribute("aria-valuemax", grid.length);
-    stage.onpointermove = stage.onpointerdown = ev => {
-      if (!cur) return;
-      const rect = stage.getBoundingClientRect();
-      const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left - (cur.padL / cur.W) * rect.width) / Math.max(1, (cur.plotW / cur.W) * rect.width)));
-      const at = first + (last - first) * frac;
-      let idx = grid.findIndex(r => r.at >= at);
-      if (idx < 0) idx = grid.length - 1;
-      else if (idx > 0 && at - grid[idx - 1].at < grid[idx].at - at) idx--;
-      show(idx, true);
-    };
-    stage.onpointerleave = () => show(grid.length - 1, false);
-
-    const xAxis = make("div", "", "chart-x-axis");
-    const sameDay = showDate(first).slice(0, 5) === showDate(last).slice(0, 5);
-    for (const at of [first, Math.round((first + last) / 2), last]) {
-      xAxis.append(make("span", showDate(at, sameDay)));
-    }
-    body.append(xAxis);
-
-    // Colored Member Heartbeat Strip (adaptive multi-lane, aligned 1:1 with chart padL/padR; sleep gaps stay blank)
-    const span = Math.max(1, last - first);
-    const cycleStart = validTime(pool.start) ? pool.start : (validTime(pool.reset) ? pool.reset - week : 0);
-    const events = [];
-    for (let memberIdx = 0; memberIdx < members.length; memberIdx++) {
-      const m = members[memberIdx];
-      if (m.pts.length) {
-        for (let i = 0; i < m.pts.length; i++) {
-          const p = m.pts[i];
-          const delta = numeric(p.deltaUsd) ? p.deltaUsd : (i > 0 ? Math.max(0, p.usd - m.pts[i - 1].usd) : 0);
-          if (m.isBuckets) {
-            if (!(delta > 1e-4)) continue;
-          } else if (i === 0 && m.pts.length > 1 && p.usd === 0 && cycleStart > 0 && Math.abs(p.at - cycleStart) < minute) {
-            continue;
+        const fracs = [0, 0.5, 1];
+        for (let fi = 0; fi < fracs.length; fi++) {
+          const frac = fracs[fi];
+          const y = padT + plotH * (1 - frac);
+          svgEl(svg, "line", { x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1), class: "chart-grid" });
+          const tl = svgEl(svg, "text", { x: padL - 6, y: (y + 3).toFixed(1), "text-anchor": "end", class: "chart-axis-txt" });
+          tl.textContent = leftLabels[fi];
+          if (isDual) {
+            const tr = svgEl(svg, "text", { x: W - padR + 6, y: (y + 3).toFixed(1), "text-anchor": "start", class: "chart-axis-txt" });
+            tr.textContent = rightLabels[fi];
           }
-          events.push({ memberIdx, name: m.name, at: p.at, color: m.color, deltaUsd: Math.max(0, delta), strong: delta > 0.5 });
         }
-      } else if (validTime(m.at)) {
-        events.push({ memberIdx, name: m.name, at: m.at, color: m.color, deltaUsd: Math.max(0, m.totalUsd || 0), strong: m.totalUsd > 0.5 });
-      }
-    }
-    if (events.length || obs.length) {
-      const hbLayout = computeHeartbeatLayout(members.length);
-      const hb = make("div", "", "heartbeat-strip");
-      const hbH = make("div", "", "heartbeat-head");
-      hbH.append(make("span", members.length > 1 ? "成员采样心跳（留白 = 休眠无新采样）" : "采样心跳（留白 = 休眠无新采样）"), make("span", `${showDate(first)} → ${showDate(last)}`));
-      hb.append(hbH);
-      const hbStage = make("div", "", "heartbeat-stage");
-      hbStage.style.height = hbLayout.stageH + "px";
-      hbStage.tabIndex = 0;
-      hbStage.setAttribute("role", "slider");
-      hbStage.setAttribute("aria-label", members.length > 1 ? "查看成员采样心跳" : "查看采样心跳");
-      hbStage.setAttribute("aria-valuemin", "1");
-      const hbTip = make("div", "", "heartbeat-tip");
-      hbTip.hidden = true;
-      hbStage.append(hbTip);
-      hb.append(hbStage);
-      body.append(hb);
 
-      let hbState = null;
-      let activeBin = -1;
-      let hbTipVisible = false;
+        if (isUsd && members.length > 0) {
+          const n = grid.length;
+          const cumBot = grid.map(() => 0);
+          const fillOpacity = isDual ? "0.24" : "0.28";
+          for (let mIdx = 0; mIdx < members.length; mIdx++) {
+            const m = members[mIdx];
+            const cumTop = grid.map((pt, i) => cumBot[i] + pt.vals[mIdx]);
+            if (n >= 2) {
+              let poly = "";
+              for (let i = 0; i < n; i++) {
+                const px = xOf(grid[i].at).toFixed(1), py = yUsd(cumTop[i]).toFixed(1);
+                if (i === 0) poly = `M${px},${py}`;
+                else if (isSleepGap[i]) poly += `L${px},${yUsd(cumTop[i - 1]).toFixed(1)}L${px},${py}`;
+                else poly += `L${px},${py}`;
+              }
+              for (let i = n - 1; i >= 0; i--) {
+                const px = xOf(grid[i].at).toFixed(1), py = yUsd(cumBot[i]).toFixed(1);
+                if (i < n - 1 && isSleepGap[i + 1]) poly += `L${xOf(grid[i + 1].at).toFixed(1)},${py}`;
+                poly += `L${px},${py}`;
+              }
+              poly += "Z";
+              svgEl(svg, "path", { d: poly, fill: m.color, "fill-opacity": fillOpacity, stroke: "none" });
 
-      const formatHbRange = (sMs, eMs) => {
-        const s = showDate(sMs, false);
-        const sameRangeDay = s.slice(0, 5) === showDate(eMs, false).slice(0, 5);
-        return `${s} – ${showDate(eMs, sameRangeDay)}`;
+              let solidEdge = "", gapEdge = "";
+              let run = `M${xOf(grid[0].at).toFixed(1)},${yUsd(cumTop[0]).toFixed(1)}`, hasSeg = false;
+              for (let i = 1; i < n; i++) {
+                const px = xOf(grid[i - 1].at).toFixed(1), py = yUsd(cumTop[i - 1]).toFixed(1);
+                const cx = xOf(grid[i].at).toFixed(1), cy = yUsd(cumTop[i]).toFixed(1);
+                if (isSleepGap[i]) {
+                  if (hasSeg) { solidEdge += run; hasSeg = false; }
+                  gapEdge += `M${px},${py}L${cx},${py}`;
+                  if (Math.abs(cumTop[i] - cumTop[i - 1]) > 1e-6) gapEdge += `L${cx},${cy}`;
+                  run = `M${cx},${cy}`;
+                } else {
+                  run += `L${cx},${cy}`;
+                  hasSeg = true;
+                }
+              }
+              if (hasSeg) solidEdge += run;
+              if (gapEdge) svgEl(svg, "path", { d: gapEdge, fill: "none", stroke: m.color, "stroke-width": 1.15, "stroke-dasharray": "3 3", "stroke-opacity": ".48" });
+              if (solidEdge) svgEl(svg, "path", { d: solidEdge, fill: "none", stroke: m.color, "stroke-width": 1.5, "stroke-linecap": "round", "stroke-linejoin": "round" });
+            } else if (n === 1) {
+              svgEl(svg, "circle", { cx: xOf(grid[0].at).toFixed(1), cy: yUsd(cumTop[0]).toFixed(1), r: 3.1, fill: m.color, stroke: "var(--card)", "stroke-width": 1.4 });
+            }
+            for (let i = 0; i < n; i++) cumBot[i] = cumTop[i];
+          }
+        }
+
+        if (isUsed && usedPts.length) {
+          const usedSegs = [];
+          if (earlyMarkers.length) {
+            let curSeg = [], mIdx = 0;
+            for (const pt of usedPts) {
+              while (mIdx < earlyMarkers.length && pt.at >= earlyMarkers[mIdx]) {
+                if (curSeg.length) { usedSegs.push(curSeg); curSeg = []; }
+                mIdx++;
+              }
+              curSeg.push(pt);
+            }
+            if (curSeg.length) usedSegs.push(curSeg);
+          } else {
+            usedSegs.push(usedPts);
+          }
+          for (const segPts of usedSegs) {
+            const p = buildContinuousLineAndArea(segPts, xOf, yUsed, baseY);
+            if (!isDual && p.area) svgEl(svg, "path", { d: p.area, fill: "var(--member-0)", "fill-opacity": ".12", stroke: "none" });
+            if (isDual && hasUsd && p.solid) {
+              svgEl(svg, "path", { d: p.solid, fill: "none", stroke: "var(--card-2)", "stroke-width": 3.2, "stroke-opacity": ".85", "stroke-linecap": "round", "stroke-linejoin": "round" });
+            }
+            if (p.gap) svgEl(svg, "path", { d: p.gap, fill: "none", stroke: usedStroke, "stroke-width": 1.2, "stroke-dasharray": "3 3", "stroke-opacity": ".45" });
+            if (p.solid) svgEl(svg, "path", { d: p.solid, fill: "none", stroke: usedStroke, "stroke-width": isDual ? 1.85 : 1.7, "stroke-linecap": "round", "stroke-linejoin": "round" });
+            if (segPts.length === 1) {
+              svgEl(svg, "circle", { cx: xOf(segPts[0].at).toFixed(1), cy: yUsed(segPts[0].val).toFixed(1), r: 2.6, fill: usedStroke, stroke: "var(--card)", "stroke-width": 1.4 });
+            }
+          }
+        }
+
+        const badgeLayoutItems = [];
+        for (const item of earlyBadgeEls) {
+          const ex = xOf(item.ts);
+          svgEl(svg, "line", { x1: ex.toFixed(1), y1: padT, x2: ex.toFixed(1), y2: baseY, class: "early-reset-line" });
+          badgeLayoutItems.push({ el: item.el, x: ex });
+        }
+        layoutEarlyResetBadges(stage.clientWidth || W, badgeLayoutItems);
+
+        const cross = svgEl(svg, "line", { x1: padL, y1: padT, x2: padL, y2: baseY, class: "chart-crosshair", opacity: "0" });
+        const dotUsed = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.4, fill: usedStroke, stroke: "var(--card)", "stroke-width": 1.6 });
+        const dotUsd = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.1, fill: members.length ? members.at(-1).color : "var(--member-0)", stroke: "var(--card)", "stroke-width": 1.6 });
+        cur = { W, H, padL, padR, plotW, xOf, yUsed, yUsd, cross, dotUsed, dotUsd };
+        show(activeIdx, tipVisible);
+        if (padChanged && onPadChange) onPadChange();
       };
-      const findNearestGridIdx = at => {
+
+      watchChartBox(stage, drawSvg, 520, 142, 180, 100);
+
+      stage.tabIndex = 0;
+      stage.setAttribute("role", "slider");
+      stage.setAttribute("aria-label", "周期消耗趋势读数");
+      stage.setAttribute("aria-valuemin", 1);
+      stage.setAttribute("aria-valuemax", grid.length);
+      stage.onpointermove = stage.onpointerdown = ev => {
+        if (!cur) return;
+        const rect = stage.getBoundingClientRect();
+        const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left - (cur.padL / cur.W) * rect.width) / Math.max(1, (cur.plotW / cur.W) * rect.width)));
+        const at = first + (last - first) * frac;
         let idx = grid.findIndex(r => r.at >= at);
-        if (idx < 0) return grid.length - 1;
-        if (idx > 0 && at - grid[idx - 1].at < grid[idx].at - at) idx--;
-        return idx;
+        if (idx < 0) idx = grid.length - 1;
+        else if (idx > 0 && at - grid[idx - 1].at < grid[idx].at - at) idx--;
+        show(idx, true);
       };
+      stage.onpointerleave = () => show(grid.length - 1, false);
 
-      const drawHb = (BW, BH) => {
-        hbStage.querySelector("svg")?.remove();
-        const plotL = curPadL;
-        const plotR = curPadR;
-        const plotW = Math.max(40, BW - plotL - plotR);
-        const BINS = Math.max(40, Math.min(260, Math.floor(plotW / 4.5)));
-        const hbSvg = svgEl(null, "svg", { viewBox: `0 0 ${BW} ${BH}`, width: BW, height: BH, class: "heartbeat-svg" });
-        hbStage.prepend(hbSvg);
+      const xAxis = make("div", "", "chart-x-axis");
+      const sameDay = showDate(first).slice(0, 5) === showDate(last).slice(0, 5);
+      if (grid.length === 1) xAxis.style.justifyContent = "center";
+      const xTicks = grid.length === 1 ? [first] : [first, Math.round((first + last) / 2), last];
+      for (const at of xTicks) {
+        xAxis.append(make("span", showDate(at, sameDay && grid.length > 1)));
+      }
+      body.append(xAxis);
 
-        // Per-member horizontal lane tracks (<line> keeps all <rect> widths strictly <= 4px)
-        for (let mIdx = 0; mIdx < members.length; mIdx++) {
-          const laneY = hbLayout.padTop + mIdx * (hbLayout.laneH + hbLayout.laneGap);
-          const trackY = laneY + hbLayout.laneH / 2;
-          svgEl(hbSvg, "line", {
-            x1: plotL.toFixed(1),
-            y1: trackY.toFixed(1),
-            x2: (plotL + plotW).toFixed(1),
-            y2: trackY.toFixed(1),
-            stroke: "var(--line-2)",
-            "stroke-width": 1,
-            class: "heartbeat-lane-track"
+      // Colored Member Heartbeat Strip (adaptive multi-lane, aligned 1:1 with chart padL/padR; sleep gaps stay blank)
+      // Decoupled from buildFamilyStackedData so non-viewOnly zero-spend / evidence members remain visible.
+      const span = Math.max(1, last - first);
+      const poolStart = useFull && validTime(pool?.cycleStart) ? pool.cycleStart : (validTime(pool?.start) ? pool.start : 0);
+      const hbMembers = list(family?.members).filter(m => !m.viewOnly);
+      const events = [];
+      for (let memberIdx = 0; memberIdx < hbMembers.length; memberIdx++) {
+        const m = hbMembers[memberIdx];
+        const mColor = colorMap.get(m) || memberPalette[memberIdx % memberPalette.length];
+        const use = list(m.usage).find(u => u.pool === pool.name);
+        const useTl = useFull && list(use?.cycleTimeline).length ? list(use.cycleTimeline) : list(use?.timeline);
+        const postEv = use ? pricedAmount(use) : null;
+        const preEv = useFull && use?.preReset ? pricedAmount(use.preReset) : null;
+        const totalUsd = (postEv && Number.isFinite(postEv.amount) && postEv.amount > 0 ? postEv.amount : 0)
+          + (preEv && Number.isFinite(preEv.amount) && preEv.amount > 0 ? preEv.amount : 0);
+        const rawPts = useTl
+          .filter(p => validTime(p.at) && (!poolStart || p.at >= poolStart))
+          .sort((a, b) => a.at - b.at)
+          .map(p => ({ at: p.at, usd: Math.max(0, numeric(p.usd) ? p.usd : 0), deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0 }));
+        let run = 0;
+        for (const p of rawPts) {
+          if (p.usd < run) p.usd = run;
+          else run = p.usd;
+        }
+        if (rawPts.length) {
+          for (let i = 0; i < rawPts.length; i++) {
+            const p = rawPts[i];
+            const delta = numeric(p.deltaUsd) && p.deltaUsd > 0
+              ? p.deltaUsd
+              : (i > 0 ? Math.max(0, p.usd - rawPts[i - 1].usd) : (totalUsd > 0 ? p.usd : 0));
+            if (!(delta > 1e-4)) continue;
+            events.push({ memberIdx, name: m.name || "", at: p.at, color: mColor, deltaUsd: Math.max(0, delta), strong: delta > 0.5, evidence: false });
+          }
+        } else if (validTime(use?.at)) {
+          events.push({ memberIdx, name: m.name || "", at: use.at, color: mColor, deltaUsd: Math.max(0, totalUsd), strong: totalUsd > 0.5, evidence: false });
+        }
+        if (validTime(m.lastSeen) && m.lastSeen >= first && m.lastSeen <= last) {
+          events.push({
+            memberIdx,
+            name: m.name || "",
+            at: m.lastSeen,
+            color: mColor,
+            deltaUsd: 0,
+            strong: false,
+            evidence: m.clientState === "evidence" || totalUsd <= 0
           });
         }
-        svgEl(hbSvg, "line", {
-          x1: plotL.toFixed(1),
-          y1: (BH - 0.5).toFixed(1),
-          x2: (plotL + plotW).toFixed(1),
-          y2: (BH - 0.5).toFixed(1),
-          stroke: "var(--line)",
-          "stroke-width": 1
-        });
+      }
+      if (events.length || obs.length) {
+        const hbLayout = computeHeartbeatLayout(hbMembers.length);
+        const hb = make("div", "", "heartbeat-strip");
+        const hbH = make("div", "", "heartbeat-head");
+        hbH.append(make("span", hbMembers.length > 1 ? "成员采样心跳（留白 = 休眠无新采样）" : "采样心跳（留白 = 休眠无新采样）"), make("span", `${showDate(first)} → ${showDate(last)}`));
+        hb.append(hbH);
+        const hbStage = make("div", "", "heartbeat-stage");
+        hbStage.style.height = hbLayout.stageH + "px";
+        hbStage.tabIndex = 0;
+        hbStage.setAttribute("role", "slider");
+        hbStage.setAttribute("aria-label", hbMembers.length > 1 ? "查看成员采样心跳" : "查看采样心跳");
+        hbStage.setAttribute("aria-valuemin", "1");
+        const hbTip = make("div", "", "heartbeat-tip");
+        hbTip.hidden = true;
+        hbStage.append(hbTip);
+        hb.append(hbStage);
+        body.append(hb);
 
-        const bins = Array.from({ length: BINS }, () => ({ members: new Map(), hasObs: false }));
-        const binOf = at => last > first
-          ? Math.max(0, Math.min(BINS - 1, Math.floor(((at - first) / span) * BINS)))
-          : Math.floor(BINS / 2);
-        for (const r of obs) if (r.at >= first && r.at <= last) bins[binOf(r.at)].hasObs = true;
-        for (const ev of events) {
-          if (ev.at < first || ev.at > last) continue;
-          const b = bins[binOf(ev.at)];
-          const prev = b.members.get(ev.memberIdx);
-          if (!prev) {
-            b.members.set(ev.memberIdx, { ...ev });
-          } else {
-            prev.deltaUsd += ev.deltaUsd;
-            if (ev.strong) prev.strong = true;
+        let hbState = null;
+        let activeBin = -1;
+        let hbTipVisible = false;
+
+        const formatHbRange = (sMs, eMs) => {
+          const s = showDate(sMs, false);
+          const sameRangeDay = s.slice(0, 5) === showDate(eMs, false).slice(0, 5);
+          return `${s} – ${showDate(eMs, sameRangeDay)}`;
+        };
+        const findNearestGridIdx = at => {
+          let idx = grid.findIndex(r => r.at >= at);
+          if (idx < 0) return grid.length - 1;
+          if (idx > 0 && at - grid[idx - 1].at < grid[idx].at - at) idx--;
+          return idx;
+        };
+
+        const drawHb = (BW, BH) => {
+          hbStage.querySelector("svg")?.remove();
+          const plotL = curPadL;
+          const plotR = curPadR;
+          const plotW = Math.max(40, BW - plotL - plotR);
+          const BINS = Math.max(40, Math.min(260, Math.floor(plotW / 4.5)));
+          const hbSvg = svgEl(null, "svg", { viewBox: `0 0 ${BW} ${BH}`, width: BW, height: BH, class: "heartbeat-svg" });
+          hbStage.prepend(hbSvg);
+
+          // Per-member horizontal lane tracks (<line> keeps all <rect> widths strictly <= 4px)
+          for (let mIdx = 0; mIdx < hbMembers.length; mIdx++) {
+            const laneY = hbLayout.padTop + mIdx * (hbLayout.laneH + hbLayout.laneGap);
+            const trackY = laneY + hbLayout.laneH / 2;
+            svgEl(hbSvg, "line", {
+              x1: plotL.toFixed(1),
+              y1: trackY.toFixed(1),
+              x2: (plotL + plotW).toFixed(1),
+              y2: trackY.toFixed(1),
+              stroke: "var(--line-2)",
+              "stroke-width": 1,
+              class: "heartbeat-lane-track"
+            });
           }
-        }
+          svgEl(hbSvg, "line", {
+            x1: plotL.toFixed(1),
+            y1: (BH - 0.5).toFixed(1),
+            x2: (plotL + plotW).toFixed(1),
+            y2: (BH - 0.5).toFixed(1),
+            stroke: "var(--line)",
+            "stroke-width": 1
+          });
 
-        const slotW = plotW / BINS;
-        const barW = Math.max(1.6, Math.min(2.6, slotW * 0.62));
-        const obsW = Math.max(1.2, Math.min(2.4, barW * 0.85));
-        const obsH = 3.5;
-        const obsY = hbLayout.obsTop + Math.max(0, hbLayout.obsBandH - obsH);
+          const bins = Array.from({ length: BINS }, () => ({ members: new Map(), hasObs: false }));
+          const binOf = at => last > first
+            ? Math.max(0, Math.min(BINS - 1, Math.floor(((at - first) / span) * BINS)))
+            : Math.floor(BINS / 2);
+          for (const r of obs) if (r.at >= first && r.at <= last) bins[binOf(r.at)].hasObs = true;
+          for (const ev of events) {
+            if (ev.at < first || ev.at > last) continue;
+            const b = bins[binOf(ev.at)];
+            const prev = b.members.get(ev.memberIdx);
+            if (!prev) {
+              b.members.set(ev.memberIdx, { ...ev });
+            } else {
+              prev.deltaUsd += ev.deltaUsd;
+              if (ev.strong) prev.strong = true;
+              if (!ev.evidence) prev.evidence = false;
+            }
+          }
 
-        for (let i = 0; i < BINS; i++) {
-          const bin = bins[i];
-          const x = plotL + i * slotW + (slotW - barW) / 2;
-          if (bin.members.size > 0 && hbLayout.laneH > 0) {
-            for (const it of bin.members.values()) {
-              const laneY = hbLayout.padTop + it.memberIdx * (hbLayout.laneH + hbLayout.laneGap);
-              const tickH = it.strong ? hbLayout.laneH : Math.max(1.5, hbLayout.laneH * 0.72);
-              const y = laneY + (hbLayout.laneH - tickH) / 2;
-              const rx = Math.min(0.8, tickH / 2, barW / 2);
+          const slotW = plotW / BINS;
+          const barW = Math.max(1.6, Math.min(2.6, slotW * 0.62));
+          const obsW = Math.max(1.2, Math.min(2.4, barW * 0.85));
+          const obsH = 3.5;
+          const obsY = hbLayout.obsTop + Math.max(0, hbLayout.obsBandH - obsH);
+
+          for (let i = 0; i < BINS; i++) {
+            const bin = bins[i];
+            const x = plotL + i * slotW + (slotW - barW) / 2;
+            if (bin.members.size > 0 && hbLayout.laneH > 0) {
+              for (const it of bin.members.values()) {
+                const laneY = hbLayout.padTop + it.memberIdx * (hbLayout.laneH + hbLayout.laneGap);
+                const tickH = it.strong ? hbLayout.laneH : Math.max(1.5, hbLayout.laneH * (it.evidence ? 0.62 : 0.72));
+                const y = laneY + (hbLayout.laneH - tickH) / 2;
+                const rx = Math.min(0.8, tickH / 2, barW / 2);
+                svgEl(hbSvg, "rect", {
+                  x: x.toFixed(1),
+                  y: y.toFixed(1),
+                  width: barW.toFixed(1),
+                  height: tickH.toFixed(2),
+                  rx: rx.toFixed(2),
+                  fill: it.color,
+                  opacity: it.strong ? "0.92" : (it.evidence ? "0.58" : "0.72"),
+                  "data-member-idx": String(it.memberIdx)
+                });
+              }
+            }
+            if (bin.hasObs) {
+              const obsX = plotL + i * slotW + (slotW - obsW) / 2;
               svgEl(hbSvg, "rect", {
-                x: x.toFixed(1),
-                y: y.toFixed(1),
-                width: barW.toFixed(1),
-                height: tickH.toFixed(2),
-                rx: rx.toFixed(2),
-                fill: it.color,
-                opacity: it.strong ? "0.92" : "0.72",
-                "data-member-idx": String(it.memberIdx)
+                x: obsX.toFixed(1),
+                y: obsY.toFixed(1),
+                width: obsW.toFixed(1),
+                height: obsH.toFixed(1),
+                rx: "0.6",
+                fill: "var(--mute)",
+                opacity: "0.78",
+                class: "heartbeat-obs-tick"
               });
             }
           }
-          if (bin.hasObs) {
-            const obsX = plotL + i * slotW + (slotW - obsW) / 2;
-            svgEl(hbSvg, "rect", {
-              x: obsX.toFixed(1),
-              y: obsY.toFixed(1),
-              width: obsW.toFixed(1),
-              height: obsH.toFixed(1),
-              rx: "0.6",
-              fill: "var(--mute)",
-              opacity: "0.78",
-              class: "heartbeat-obs-tick"
-            });
+
+          const cursorLine = svgEl(hbSvg, "line", {
+            x1: plotL.toFixed(1),
+            y1: "0",
+            x2: plotL.toFixed(1),
+            y2: Math.max(1, BH - 1).toFixed(1),
+            stroke: "var(--text)",
+            "stroke-width": 1.2,
+            "stroke-dasharray": "2 2",
+            opacity: "0",
+            class: "heartbeat-cursor"
+          });
+
+          hbState = { BW, BH, plotL, plotR, plotW, BINS, slotW, bins, cursorLine };
+          hbStage.setAttribute("aria-valuemax", String(BINS));
+          if (activeBin >= BINS) activeBin = BINS - 1;
+          if (hbTipVisible && activeBin >= 0) {
+            const cx = plotL + (activeBin + 0.5) * slotW;
+            cursorLine.setAttribute("x1", cx.toFixed(1));
+            cursorLine.setAttribute("x2", cx.toFixed(1));
+            cursorLine.setAttribute("opacity", "0.72");
           }
-        }
+        };
 
-        const cursorLine = svgEl(hbSvg, "line", {
-          x1: plotL.toFixed(1),
-          y1: "0",
-          x2: plotL.toFixed(1),
-          y2: Math.max(1, BH - 1).toFixed(1),
-          stroke: "var(--text)",
-          "stroke-width": 1.2,
-          "stroke-dasharray": "2 2",
-          opacity: "0",
-          class: "heartbeat-cursor"
-        });
+        onPadChange = () => {
+          if (hbStage.isConnected && hbState) drawHb(hbState.BW, hbState.BH);
+        };
+        watchChartBox(hbStage, drawHb, 300, hbLayout.stageH, 160, hbLayout.stageH);
 
-        hbState = { BW, BH, plotL, plotR, plotW, BINS, slotW, bins, cursorLine };
-        hbStage.setAttribute("aria-valuemax", String(BINS));
-        if (activeBin >= BINS) activeBin = BINS - 1;
-        if (hbTipVisible && activeBin >= 0) {
-          const cx = plotL + (activeBin + 0.5) * slotW;
+        const hideHbTip = () => {
+          hbTipVisible = false;
+          hbTip.hidden = true;
+          if (hbState) hbState.cursorLine.setAttribute("opacity", "0");
+          if (!tipVisible) show(grid.length - 1, false);
+        };
+
+        const binIdxFromClientX = clientX => {
+          const { BW, plotL, plotW, BINS } = hbState;
+          const rect = hbStage.getBoundingClientRect();
+          const relX = (clientX - rect.left) * (BW / Math.max(1, rect.width));
+          const frac = Math.max(0, Math.min(1, (relX - plotL) / plotW));
+          return Math.min(BINS - 1, Math.floor(frac * BINS));
+        };
+
+        const showHbBin = rawIdx => {
+          if (!hbState) return;
+          const { BW, plotL, BINS, slotW, bins, cursorLine } = hbState;
+          const binIdx = Math.max(0, Math.min(BINS - 1, rawIdx));
+          activeBin = binIdx;
+          hbTipVisible = true;
+          const bin = bins[binIdx];
+          const binStart = Math.round(first + (binIdx / BINS) * span);
+          const binEnd = Math.round(first + ((binIdx + 1) / BINS) * span);
+          const binMid = Math.round((binStart + binEnd) / 2);
+          const rangeText = formatHbRange(binStart, binEnd);
+
+          const cx = plotL + (binIdx + 0.5) * slotW;
           cursorLine.setAttribute("x1", cx.toFixed(1));
           cursorLine.setAttribute("x2", cx.toFixed(1));
           cursorLine.setAttribute("opacity", "0.72");
-        }
-      };
 
-      onPadChange = () => {
-        if (hbStage.isConnected && hbState) drawHb(hbState.BW, hbState.BH);
-      };
-      watchChartBox(hbStage, drawHb, 300, hbLayout.stageH, 160, hbLayout.stageH);
-
-      const hideHbTip = () => {
-        hbTipVisible = false;
-        hbTip.hidden = true;
-        if (hbState) hbState.cursorLine.setAttribute("opacity", "0");
-        if (!tipVisible) show(grid.length - 1, false);
-      };
-
-      const binIdxFromClientX = clientX => {
-        const { BW, plotL, plotW, BINS } = hbState;
-        const rect = hbStage.getBoundingClientRect();
-        const relX = (clientX - rect.left) * (BW / Math.max(1, rect.width));
-        const frac = Math.max(0, Math.min(1, (relX - plotL) / plotW));
-        return Math.min(BINS - 1, Math.floor(frac * BINS));
-      };
-
-      const showHbBin = rawIdx => {
-        if (!hbState) return;
-        const { BW, plotL, BINS, slotW, bins, cursorLine } = hbState;
-        const binIdx = Math.max(0, Math.min(BINS - 1, rawIdx));
-        activeBin = binIdx;
-        hbTipVisible = true;
-        const bin = bins[binIdx];
-        const binStart = Math.round(first + (binIdx / BINS) * span);
-        const binEnd = Math.round(first + ((binIdx + 1) / BINS) * span);
-        const binMid = Math.round((binStart + binEnd) / 2);
-        const rangeText = formatHbRange(binStart, binEnd);
-
-        const cx = plotL + (binIdx + 0.5) * slotW;
-        cursorLine.setAttribute("x1", cx.toFixed(1));
-        cursorLine.setAttribute("x2", cx.toFixed(1));
-        cursorLine.setAttribute("opacity", "0.72");
-
-        hbTip.replaceChildren(make("b", rangeText));
-        let summaryText = "";
-        if (bin.members.size > 0) {
-          const activeItems = [...bin.members.values()].sort((a, b) => a.memberIdx - b.memberIdx);
-          const names = [];
-          for (const it of activeItems) {
-            const row = make("div", "", "chart-tip-row");
-            const s = make("span");
-            const dot = make("i");
-            dot.style.background = it.color;
-            s.append(dot, it.name);
-            const valText = it.deltaUsd > 1e-4 ? `+${money(it.deltaUsd)}` : "活跃采样";
-            row.append(s, make("em", valText));
-            hbTip.append(row);
-            names.push(`${it.name} ${valText}`);
+          hbTip.replaceChildren(make("b", rangeText));
+          let summaryText = "";
+          if (bin.members.size > 0) {
+            const activeItems = [...bin.members.values()].sort((a, b) => a.memberIdx - b.memberIdx);
+            const names = [];
+            for (const it of activeItems) {
+              const row = make("div", "", "chart-tip-row");
+              const s = make("span");
+              const dot = make("i");
+              dot.style.background = it.color;
+              s.append(dot, it.name);
+              const valText = it.deltaUsd > 1e-4 ? `+${money(it.deltaUsd)}` : (it.evidence ? "待核验心跳" : "活跃采样");
+              row.append(s, make("em", valText));
+              hbTip.append(row);
+              names.push(`${it.name} ${valText}`);
+            }
+            if (bin.hasObs) {
+              hbTip.append(make("div", "", "chart-tip-sep"));
+              const obsRow = make("div", "", "chart-tip-row");
+              obsRow.append(make("span", "系统观测"), make("em", "已采样"));
+              hbTip.append(obsRow);
+              names.push("系统观测已采样");
+            }
+            summaryText = names.join("、");
+          } else if (bin.hasObs) {
+            summaryText = "系统观测采样（无成员新增）";
+            hbTip.append(make("div", summaryText, "heartbeat-tip-empty"));
+          } else {
+            summaryText = "休眠时段（无新采样）";
+            hbTip.append(make("div", summaryText, "heartbeat-tip-empty"));
           }
-          if (bin.hasObs) {
-            hbTip.append(make("div", "", "chart-tip-sep"));
-            const obsRow = make("div", "", "chart-tip-row");
-            obsRow.append(make("span", "系统观测"), make("em", "已采样"));
-            hbTip.append(obsRow);
-            names.push("系统观测已采样");
+
+          hbStage.setAttribute("aria-valuenow", String(binIdx + 1));
+          hbStage.setAttribute("aria-valuetext", `${rangeText}，${summaryText}`);
+
+          hbTip.hidden = false;
+          hbTip.style.right = "auto";
+          const stageW = hbStage.clientWidth || BW;
+          const tipW = hbTip.offsetWidth || 160;
+          const anchorPx = (cx / BW) * stageW;
+          const preferLeft = anchorPx + 10 + tipW <= stageW - 4 ? anchorPx + 10 : anchorPx - tipW - 10;
+          hbTip.style.left = Math.max(4, Math.min(Math.max(4, stageW - tipW - 4), preferLeft)).toFixed(1) + "px";
+
+          show(findNearestGridIdx(binMid), false);
+        };
+
+        hbStage.onpointermove = hbStage.onpointerdown = ev => {
+          if (!hbState) return;
+          showHbBin(binIdxFromClientX(ev.clientX));
+        };
+        hbStage.onpointerleave = hideHbTip;
+        hbStage.onkeydown = ev => {
+          if (!hbState) return;
+          if (ev.key === "Escape") {
+            ev.preventDefault();
+            hideHbTip();
+            return;
           }
-          summaryText = names.join("、");
-        } else if (bin.hasObs) {
-          summaryText = "系统观测采样（无成员新增）";
-          hbTip.append(make("div", summaryText, "heartbeat-tip-empty"));
-        } else {
-          summaryText = "休眠时段（无新采样）";
-          hbTip.append(make("div", summaryText, "heartbeat-tip-empty"));
-        }
-
-        hbStage.setAttribute("aria-valuenow", String(binIdx + 1));
-        hbStage.setAttribute("aria-valuetext", `${rangeText}，${summaryText}`);
-
-        hbTip.hidden = false;
-        hbTip.style.right = "auto";
-        const stageW = hbStage.clientWidth || BW;
-        const tipW = hbTip.offsetWidth || 160;
-        const anchorPx = (cx / BW) * stageW;
-        const preferLeft = anchorPx + 10 + tipW <= stageW - 4 ? anchorPx + 10 : anchorPx - tipW - 10;
-        hbTip.style.left = Math.max(4, Math.min(Math.max(4, stageW - tipW - 4), preferLeft)).toFixed(1) + "px";
-
-        show(findNearestGridIdx(binMid), false);
-      };
-
-      hbStage.onpointermove = hbStage.onpointerdown = ev => {
-        if (!hbState) return;
-        showHbBin(binIdxFromClientX(ev.clientX));
-      };
-      hbStage.onpointerleave = hideHbTip;
-      hbStage.onkeydown = ev => {
-        if (!hbState) return;
-        if (ev.key === "Escape") {
+          const maxBin = hbState.BINS - 1;
+          const curBin = activeBin >= 0 && hbTipVisible ? activeBin : -1;
+          const next = {
+            ArrowRight: curBin < 0 ? 0 : curBin + 1,
+            ArrowLeft: curBin < 0 ? maxBin : curBin - 1,
+            Home: 0,
+            End: maxBin
+          }[ev.key];
+          if (!numeric(next)) return;
           ev.preventDefault();
-          hideHbTip();
-          return;
-        }
-        const maxBin = hbState.BINS - 1;
-        const curBin = activeBin >= 0 && hbTipVisible ? activeBin : -1;
-        const next = {
-          ArrowRight: curBin < 0 ? 0 : curBin + 1,
-          ArrowLeft: curBin < 0 ? maxBin : curBin - 1,
-          Home: 0,
-          End: maxBin
-        }[ev.key];
-        if (!numeric(next)) return;
-        ev.preventDefault();
-        showHbBin(Math.max(0, Math.min(maxBin, next)));
+          showHbBin(Math.max(0, Math.min(maxBin, next)));
+        };
+        hbStage.onblur = () => {
+          if (hbTipVisible) hideHbTip();
+        };
+      }
+    };
+
+    for (const [label, key] of modes) {
+      const btn = make("button", label);
+      btn.type = "button";
+      btn.onclick = () => {
+        for (const b of seg.children) b.setAttribute("aria-pressed", String(b === btn));
+        renderMode(key);
       };
-      hbStage.onblur = () => {
-        if (hbTipVisible) hideHbTip();
-      };
+      seg.append(btn);
     }
+    seg.firstChild?.click();
   };
 
-  for (const [label, key] of modes) {
-    const btn = make("button", label);
-    btn.type = "button";
-    btn.onclick = () => {
-      for (const b of seg.children) b.setAttribute("aria-pressed", String(b === btn));
-      renderMode(key);
-    };
-    seg.append(btn);
-  }
-  host.append(card);
-  seg.firstChild?.click();
+  renderScope(cycleScope);
 }
 
 /* ---- Per-Member 30m Bucketed Mini Timeline Chart ---- */
-function renderMemberMiniTimeline(host, use, pool, memberColor, softLimit, now) {
-  const poolStart = validTime(pool?.start) ? pool.start : 0;
-  const pts = list(use?.timeline)
-    .filter(p => validTime(p.at) && (!poolStart || p.at >= poolStart))
-    .sort((a, b) => a.at - b.at);
-  if (pts.length < 2) return;
+function renderMemberMiniTimeline(host, use, pool, memberColor, softLimit, now, scope = "full") {
+  const hasEarly = hasPoolEarlyReset(pool);
+  const earlyResetMarkersAll = poolEarlyResetMarkers(pool);
+  const useFull = hasEarly && scope !== "post";
+  const postMinAt = validTime(pool?.start) ? pool.start : (hasEarly && earlyResetMarkersAll.length ? earlyResetMarkersAll.at(-1) : 0);
+  const minAt = useFull ? (validTime(pool?.cycleStart) ? pool.cycleStart : 0) : postMinAt;
+  const rawSrc = useFull && Array.isArray(use?.cycleTimeline) && use.cycleTimeline.length > 0
+    ? use.cycleTimeline
+    : list(use?.timeline);
+  const isBuckets = use?.timelineSource === "buckets" || (useFull && Array.isArray(use?.cycleTimeline) && use.cycleTimeline.length > 0);
+  const pts = rawSrc
+    .filter(p => validTime(p.at) && (!minAt || p.at >= minAt))
+    .sort((a, b) => a.at - b.at)
+    .map(p => ({ ...p, usd: Math.max(0, numeric(p.usd) ? p.usd : 0) }));
+  let run = 0;
+  for (const p of pts) {
+    if (p.usd < run) p.usd = run;
+    else run = p.usd;
+  }
+  if (!pts.length) return;
 
   const cycleReset = validTime(pool?.reset) ? pool.reset : (pts.at(-1).at + hour);
-  const cycleStart = validTime(pool?.start) ? pool.start : Math.min(pts[0].at, cycleReset - week);
+  const naturalStart = validTime(pool?.cycleStart) ? pool.cycleStart : (validTime(pool?.reset) ? pool.reset - week : 0);
+  const cycleStart = useFull
+    ? (naturalStart || Math.min(pts[0].at, cycleReset - week))
+    : (validTime(pool?.start) ? pool.start : Math.min(pts[0].at, cycleReset - week));
   const span = Math.max(1, cycleReset - cycleStart);
 
   const hasTok = pts.some(p => (p.totalTokens || 0) > 0);
@@ -2405,7 +2691,7 @@ function renderMemberMiniTimeline(host, use, pool, memberColor, softLimit, now) 
   const wrap = make("div", "", "mem-tl");
   const head = make("div", "", "mem-tl-head");
   const hLeft = make("span", "", "row");
-  hLeft.append(make("small", use.timelineSource === "buckets" ? "本周期 30m 分桶时序" : "本周期消耗时序"));
+  hLeft.append(make("small", isBuckets ? "本周期 30m 分桶时序" : "本周期消耗时序"));
   const seg = make("div", "", "seg mini");
   head.append(hLeft, seg);
   wrap.append(head);
@@ -2428,6 +2714,13 @@ function renderMemberMiniTimeline(host, use, pool, memberColor, softLimit, now) 
     const plot = make("div", "", "mem-tl-plot");
     const yAxis = make("div", "", "mem-tl-yaxis");
     const stage = make("div", "", "mem-tl-stage");
+    const memEarlyMarkers = useFull ? earlyResetMarkersAll.filter(ts => ts > cycleStart && ts < cycleReset) : [];
+    const memEarlyBadges = memEarlyMarkers.map(ts => {
+      const eb = make("span", "官方提前重置", "early-reset-badge");
+      eb.title = `官方于 ${showDate(ts)} 提前重置额度（自然重置时间未变）`;
+      stage.append(eb);
+      return { ts, el: eb };
+    });
     const dot = make("i", "", "mem-tl-dot");
     dot.style.background = col;
     stage.append(dot);
@@ -2450,7 +2743,7 @@ function renderMemberMiniTimeline(host, use, pool, memberColor, softLimit, now) 
     xWrap.append(xAxis);
     slot.append(xWrap);
 
-    const fracX = at => Math.max(0, Math.min(1, (at - cycleStart) / span));
+    const fracX = at => (cycleReset > cycleStart ? Math.max(0, Math.min(1, (at - cycleStart) / span)) : 0.5);
     let activeIdx = pts.length - 1;
     let tipVisible = false;
     let cur = null;
@@ -2523,11 +2816,23 @@ function renderMemberMiniTimeline(host, use, pool, memberColor, softLimit, now) 
         svgEl(svg, "line", { x1: nx.toFixed(1), y1: padT, x2: nx.toFixed(1), y2: padT + plotH, stroke: "var(--mute)", "stroke-width": 1, "stroke-dasharray": "2 2", opacity: ".5" });
       }
 
-      let d = "";
-      for (let i = 0; i < pts.length; i++) d += (i === 0 ? "M" : "L") + `${xOf(pts[i].at).toFixed(1)},${yOf(valOf(pts[i])).toFixed(1)}`;
-      const areaD = `${d}L${xOf(pts.at(-1).at).toFixed(1)},${(padT + plotH).toFixed(1)}L${xOf(pts[0].at).toFixed(1)},${(padT + plotH).toFixed(1)}Z`;
-      svgEl(svg, "path", { d: areaD, fill: col, "fill-opacity": ".12", stroke: "none" });
-      svgEl(svg, "path", { d, fill: "none", stroke: col, "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round" });
+      const badgeItems = [];
+      for (const item of memEarlyBadges) {
+        const ex = xOf(item.ts);
+        svgEl(svg, "line", { x1: ex.toFixed(1), y1: padT, x2: ex.toFixed(1), y2: padT + plotH, class: "early-reset-line" });
+        badgeItems.push({ el: item.el, x: ex });
+      }
+      layoutEarlyResetBadges(stage.clientWidth || W, badgeItems);
+
+      if (pts.length >= 2) {
+        let d = "";
+        for (let i = 0; i < pts.length; i++) d += (i === 0 ? "M" : "L") + `${xOf(pts[i].at).toFixed(1)},${yOf(valOf(pts[i])).toFixed(1)}`;
+        const areaD = `${d}L${xOf(pts.at(-1).at).toFixed(1)},${(padT + plotH).toFixed(1)}L${xOf(pts[0].at).toFixed(1)},${(padT + plotH).toFixed(1)}Z`;
+        svgEl(svg, "path", { d: areaD, fill: col, "fill-opacity": ".12", stroke: "none" });
+        svgEl(svg, "path", { d, fill: "none", stroke: col, "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round" });
+      } else {
+        svgEl(svg, "circle", { cx: xOf(pts[0].at).toFixed(1), cy: yOf(valOf(pts[0])).toFixed(1), r: 3, fill: col, stroke: "var(--card)", "stroke-width": 1.4 });
+      }
 
       const cross = svgEl(svg, "line", { x1: 0, y1: padT, x2: 0, y2: padT + plotH, class: "chart-crosshair", opacity: "0" });
       cur = { W, H, yOf, cross };
@@ -2573,44 +2878,110 @@ function resolveSoftLimit(member, use, pool) {
   return { limitX: limX, limitPct: limPct, over, shortTag, badgeText };
 }
 
-function drawMember(member, family, pools, colorMap, activePoolName, now) {
+function drawMember(member, family, pools, colorMap, activePoolName, now, scope = "full") {
   const row = make("li", "", member.you ? "is-you" : "");
   const mColor = colorMap.get(member) || "var(--member-0)";
   const usage = list(member.usage);
 
-  let total = 0, found = false, partial = false, totalTok = 0, estTok = false;
+  // Primary pool usage for cumulative bar & mini timeline
+  const focusPool = pools.find(p => p.name === activePoolName) || pools[0] || null;
+  const focusUse = focusPool ? usage.find(u => u.pool === focusPool.name) : usage[0];
+  const focusHasEarly = hasPoolEarlyReset(focusPool);
+  const useFull = focusHasEarly && scope !== "post";
+  const preUse = useFull ? focusUse?.preReset : null;
+  const softLimit = resolveSoftLimit(member, focusUse, focusPool);
+
+  let total = 0, found = false, partial = false, totalTok = 0, estTok = false, pending = false;
   const details = make("div", "", "mem-pools-line");
   for (const part of usage) {
+    const partPool = pools.find(p => p.name === part.pool) || null;
+    const partFull = hasPoolEarlyReset(partPool) && (partPool?.name === focusPool?.name ? scope !== "post" : resolvePoolCycleScope(partPool) !== "post");
+    const prePart = partFull ? part.preReset : null;
+
     const evidence = pricedAmount(part);
+    let partUsd = 0, partFound = false;
     if (Number.isFinite(evidence.amount) && evidence.amount > 0) {
-      total += evidence.amount;
-      found = true;
+      partUsd += evidence.amount;
+      partFound = true;
     }
     const tk = usageTokens(part);
     if (tk.total > 0) {
       totalTok += tk.total;
       if (tk.estimated) estTok = true;
     }
-    partial = partial || evidence.partial;
-    const flags = [];
-    if (evidence.partial || part.incomplete || part.overlap) flags.push("部分覆盖");
-    if (part.retained) flags.push("保留较高记录");
-    if (part.unpriced > 0) {
-      const upModels = list(part.models).filter(m => (m.unpriced || 0) > 0 && m.model).map(m => `${m.model} ×${m.unpriced}`);
-      flags.push(upModels.length ? `未定价 ${part.unpriced} 笔（${upModels.join("、")}）` : `未定价 ${part.unpriced} 笔（未上报模型名）`);
+    let partPartial = evidence.partial;
+    if (prePart) {
+      const preEv = pricedAmount(prePart);
+      if (Number.isFinite(preEv.amount) && preEv.amount > 0) {
+        partUsd += preEv.amount;
+        partFound = true;
+        partPartial = (Number.isFinite(evidence.amount) ? evidence.partial : amountFlags(part)) || preEv.partial;
+      } else {
+        partPartial = partPartial || amountFlags(prePart);
+      }
+      const preTk = numeric(part.preResetTokens) && part.preResetTokens > 0
+        ? { total: part.preResetTokens, estimated: !!part.preResetEstimatedTokens }
+        : usageTokens(prePart);
+      if (preTk.total > 0) {
+        totalTok += preTk.total;
+        if (preTk.estimated || part.preResetEstimatedTokens) estTok = true;
+      }
     }
-    const known = evidence.amount == null ? "—" : money(evidence.amount);
+    if (partFound) {
+      total += partUsd;
+      found = true;
+    }
+    partial = partial || partPartial;
+    const partUnpriced = (numeric(part.unpriced) && part.unpriced > 0 ? part.unpriced : 0) +
+      (numeric(prePart?.unpriced) && prePart.unpriced > 0 ? prePart.unpriced : 0);
+    if (partUnpriced > 0) pending = true;
+
+    const flags = [];
+    if (partPartial || part.incomplete || prePart?.incomplete || part.overlap || prePart?.overlap) flags.push("部分覆盖");
+    if (part.retained || prePart?.retained) flags.push("保留较高记录");
+    if (partUnpriced > 0) {
+      const upMap = new Map();
+      for (const src of [part, prePart]) {
+        for (const m of list(src?.models)) {
+          if (m?.model && numeric(m.unpriced) && m.unpriced > 0) {
+            upMap.set(m.model, (upMap.get(m.model) || 0) + m.unpriced);
+          }
+        }
+      }
+      const upModels = [...upMap.entries()].map(([model, count]) => `${model} ×${count}`);
+      flags.push(upModels.length ? `未定价 ${partUnpriced} 笔（${upModels.join("、")}）` : `未定价 ${partUnpriced} 笔（未上报模型名）`);
+    }
+    const known = !partFound && (partPartial || partUnpriced > 0) ? "—" : money(partFound ? partUsd : 0);
     const detail = make("small", [`${poolName(part.pool)} ${known}`, ...flags].join(" · "));
     if (validTime(part.at)) detail.title = `上报 ${showDate(part.at)}`;
     details.append(detail);
   }
-  if (member.viewOnly) details.append(make("small", "无需上报"));
-  else if (!usage.length) details.append(make("small", "本周暂无上报"));
+  const clientState = typeof member.clientState === "string" ? member.clientState.trim() : "";
+  const hasLastSeen = validTime(member.lastSeen);
+  const hasPresenceMeta = !member.viewOnly && (typeof member.online === "boolean" || hasLastSeen || clientState !== "");
+  const isOnline = member.online === true;
+  const isOffline = member.online === false || (typeof member.online !== "boolean" && clientState === "offline");
+  const isEvidence = !member.viewOnly && (clientState === "evidence" || (isOnline && !usage.length));
+  const seenRel = hasLastSeen ? formatRelativeTime(member.lastSeen, now) : "";
+  const seenExact = hasLastSeen ? showDate(member.lastSeen) : "";
 
-  // Primary pool usage for cumulative bar & mini timeline
-  const focusPool = pools.find(p => p.name === activePoolName) || pools[0] || null;
-  const focusUse = focusPool ? usage.find(u => u.pool === focusPool.name) : usage[0];
-  const softLimit = resolveSoftLimit(member, focusUse, focusPool);
+  if (member.viewOnly) details.append(make("small", "无需上报"));
+  else if (!usage.length) {
+    if (isEvidence) {
+      const msg = isOffline
+        ? (seenRel ? `离线 · 待核验 · 最后心跳 ${seenRel}` : "离线 · 待核验")
+        : (seenRel ? `在线 · 待核验 · 最近心跳 ${seenRel}` : "在线 · 待核验");
+      const evSmall = make("small", msg);
+      if (seenExact) evSmall.title = seenExact;
+      details.append(evSmall);
+    } else if (hasPresenceMeta && isOffline) {
+      const offSmall = make("small", seenRel ? `离线 · 最后心跳 ${seenRel}` : "离线 · 本周暂无上报");
+      if (seenExact) offSmall.title = seenExact;
+      details.append(offSmall);
+    } else {
+      details.append(make("small", "本周暂无上报"));
+    }
+  }
 
   const top = make("div", "", "mem-top");
   const ident = make("div", "", "mem-ident");
@@ -2622,19 +2993,62 @@ function drawMember(member, family, pools, colorMap, activePoolName, now) {
   const nameEl = make("strong", member.name);
   ident.append(nameEl);
   if (member.you) ident.append(make("span", "我", "tag"));
+  if (hasPresenceMeta) {
+    const presence = make("span", "", "mem-presence" + (isOnline ? " is-online" : (isOffline ? " is-offline" : "")));
+    const pDot = make("i", "", "mem-presence-dot" + (isOnline ? " online" : (isOffline ? " offline" : "")));
+    pDot.setAttribute("aria-hidden", "true");
+    presence.append(pDot);
+    const pLabel = isOnline
+      ? (seenRel || "在线")
+      : (isOffline ? (seenRel ? `离线 · ${seenRel}` : "离线") : seenRel);
+    if (pLabel) presence.append(make("span", pLabel));
+    if (seenExact) presence.title = seenExact;
+    ident.append(presence);
+  }
+  if (isEvidence) {
+    const evTag = make("span", isOffline ? "离线 · 待核验" : "在线 · 待核验", isOffline ? "tag" : "tag good");
+    if (seenExact) evTag.title = seenExact;
+    ident.append(evTag);
+  }
   if (softLimit) {
     ident.append(make("span", softLimit.over ? `超限 · ${softLimit.shortTag}` : softLimit.shortTag, "tag " + (softLimit.over ? "danger" : "warning")));
   }
-  if (focusUse && (focusUse.unpriced || 0) > 0) {
-    const upModels = list(focusUse.models).filter(m => (m.unpriced || 0) > 0 && m.model).map(m => `${m.model} ×${m.unpriced}`);
-    const upTip = upModels.length ? `未定价：${upModels.join("、")}` : `未定价 ${focusUse.unpriced} 笔（未上报模型名）`;
-    const ut = make("span", `未定价 ×${focusUse.unpriced}`, "tag warning");
+  const unpricedTotal = focusUse
+    ? (numeric(focusUse.unpriced) && focusUse.unpriced > 0 ? focusUse.unpriced : 0) +
+      (numeric(preUse?.unpriced) && preUse.unpriced > 0 ? preUse.unpriced : 0)
+    : 0;
+  if (unpricedTotal > 0) {
+    const upMap = new Map();
+    for (const src of [focusUse, preUse]) {
+      for (const m of list(src?.models)) {
+        if (m?.model && numeric(m.unpriced) && m.unpriced > 0) {
+          upMap.set(m.model, (upMap.get(m.model) || 0) + m.unpriced);
+        }
+      }
+    }
+    const upModels = [...upMap.entries()].map(([model, count]) => `${model} ×${count}`);
+    const upTip = upModels.length ? `未定价：${upModels.join("、")}` : `未定价 ${unpricedTotal} 笔（未上报模型名）`;
+    const ut = make("span", `未定价 ×${unpricedTotal}`, "tag warning");
     ut.title = upTip;
     ident.append(ut);
   }
+  if (focusUse && (focusUse.incomplete || preUse?.incomplete)) {
+    const inc = make("span", "部分覆盖", "tag warning");
+    inc.title = "本周期内仅覆盖部分时段或数据不完整";
+    ident.append(inc);
+  }
+  if (focusUse && (focusUse.overlap || preUse?.overlap)) {
+    const ov = make("span", "可能重叠", "tag warning");
+    ov.title = "存在多端或同周期重叠时段记录";
+    ident.append(ov);
+  }
+  if (focusUse && (focusUse.retained || preUse?.retained)) {
+    const ret = make("span", "保留较高记录", "tag");
+    ret.title = "服务端保留了同周期内较高的已核验记录";
+    ident.append(ret);
+  }
 
   const nums = make("div", "", "mem-nums");
-  const pending = usage.some(part => part.unpriced > 0);
   const totalStr = usage.length && (found || (!pending && !partial)) ? money(total) : "—";
   nums.append(make("b", totalStr));
   if (totalTok > 0) nums.append(make("small", `${formatTokens(totalTok, estTok)} tokens`));
@@ -2645,7 +3059,12 @@ function drawMember(member, family, pools, colorMap, activePoolName, now) {
 
   // 0%-100% Same-Scale Three-Color Cumulative Bar + Soft Limit Ruler (when rich metrics exist)
   if (!member.viewOnly && focusUse && (numeric(focusUse.windowPct) || softLimit)) {
-    const mUsd = knownAmount(focusUse) || 0;
+    const partSums = { input: 0, output: 0, cache: 0 };
+    for (const src of [focusUse, preUse]) {
+      if (!src || !parts.every(k => numeric(src[k]))) continue;
+      for (const k of parts) partSums[k] += src[k];
+    }
+    const mUsd = partSums.input + partSums.output + partSums.cache;
     const barPct = numeric(focusUse.windowPct) ? Math.max(0, Math.min(100, focusUse.windowPct)) : (numeric(focusUse.sharePct) ? focusUse.sharePct : 0);
     const winBar = make("div", "", "mem-win-bar");
     const wHead = make("div", "", "mem-win-head");
@@ -2667,7 +3086,7 @@ function drawMember(member, family, pools, colorMap, activePoolName, now) {
     fill.style.width = barPct.toFixed(2) + "%";
     if (mUsd > 0) {
       for (const key of parts) {
-        const pv = numeric(focusUse[key]) ? focusUse[key] : 0;
+        const pv = partSums[key];
         if (pv <= 0) continue;
         const segEl = make("i");
         segEl.style.width = ((pv / mUsd) * 100).toFixed(2) + "%";
@@ -2704,10 +3123,20 @@ function drawMember(member, family, pools, colorMap, activePoolName, now) {
 
   // Per-Member 30m Bucketed Timeline Chart
   const focusEv = focusUse ? pricedAmount(focusUse) : null;
+  const preEv = preUse ? pricedAmount(preUse) : null;
+  const preTokCount = preUse
+    ? (numeric(focusUse?.preResetTokens) && focusUse.preResetTokens > 0 ? focusUse.preResetTokens : usageTokens(preUse).total)
+    : 0;
   const focusHasSpend = !!(focusEv && Number.isFinite(focusEv.amount) && focusEv.amount > 0) ||
-    !!(focusUse && (focusUse.unpriced || 0) > 0 && usageTokens(focusUse).total > 0);
-  if (!member.viewOnly && focusUse && focusHasSpend && list(focusUse.timeline).length >= 2) {
-    renderMemberMiniTimeline(row, focusUse, focusPool, mColor, softLimit, now);
+    !!(focusUse && (focusUse.unpriced || 0) > 0 && usageTokens(focusUse).total > 0) ||
+    !!(preEv && Number.isFinite(preEv.amount) && preEv.amount > 0) ||
+    !!(preUse && (preUse.unpriced || 0) > 0 && preTokCount > 0);
+  const hasTimeline = !member.viewOnly && focusUse && focusHasSpend && (
+    list(focusUse.timeline).length >= 1 ||
+    (useFull && list(focusUse.cycleTimeline).length >= 1)
+  );
+  if (hasTimeline) {
+    renderMemberMiniTimeline(row, focusUse, focusPool, mColor, softLimit, now, scope);
   }
   return row;
 }
@@ -2737,7 +3166,9 @@ function drawFamilyDashboard(family, pools, now) {
     button.onclick = () => {
       memberPool = choice.name;
       const cmap = drawFamilyDashboard(family, pools, now);
-      node("members").replaceChildren(...members.map(m => drawMember(m, family, pools, cmap, memberPool || available[0]?.name || "", now)));
+      const nextPoolName = memberPool || available[0]?.name || "";
+      const nextPool = available.find(p => p.name === nextPoolName) || available[0] || null;
+      node("members").replaceChildren(...members.map(m => drawMember(m, family, pools, cmap, nextPoolName, now, resolvePoolCycleScope(nextPool))));
     };
     pick.append(button);
   }
@@ -2745,55 +3176,76 @@ function drawFamilyDashboard(family, pools, now) {
   const poolSet = new Set(selected.map(p => p.name));
   const colorMap = resolveMemberColors(family, poolSet);
 
-  // Stacked Area Trend + Colored Heartbeat for primary selected pool
   const trendPool = selected[0] || available[0];
-  renderFamilyTrendChart(node("familyTrend"), family, trendPool, colorMap);
-
-  const amounts = members.map(member => {
-    let amount = 0, found = false, partial = false;
-    for (const part of list(member.usage)) {
-      if (!selected.some(pool => pool.name === part.pool)) continue;
-      const evidence = pricedAmount(part);
-      if (Number.isFinite(evidence.amount) && evidence.amount > 0) {
-        amount += evidence.amount;
-        found = true;
+  const renderMemberBars = scope => {
+    const amounts = members.map(member => {
+      let amount = 0, found = false, partial = false;
+      for (const part of list(member.usage)) {
+        const partPool = selected.find(pool => pool.name === part.pool);
+        if (!partPool) continue;
+        const partFull = hasPoolEarlyReset(partPool) && (partPool.name === trendPool?.name ? scope !== "post" : resolvePoolCycleScope(partPool) !== "post");
+        const evidence = pricedAmount(part);
+        if (Number.isFinite(evidence.amount) && evidence.amount > 0) {
+          amount += evidence.amount;
+          found = true;
+        }
+        let partPartial = evidence.partial;
+        if (partFull && part.preReset) {
+          const preEv = pricedAmount(part.preReset);
+          if (Number.isFinite(preEv.amount) && preEv.amount > 0) {
+            amount += preEv.amount;
+            found = true;
+            partPartial = (Number.isFinite(evidence.amount) ? evidence.partial : amountFlags(part)) || preEv.partial;
+          } else {
+            partPartial = partPartial || amountFlags(part.preReset);
+          }
+        }
+        partial = partial || partPartial;
       }
-      partial = partial || evidence.partial;
+      return { member, amount: found ? amount : null, partial };
+    }).sort((left, right) => (right.amount ?? -1) - (left.amount ?? -1));
+    const max = Math.max(0, ...amounts.map(row => row.amount || 0));
+    const chartEl = node("memberChart");
+    chartEl.replaceChildren();
+    for (const row of amounts) {
+      const item = make("div", "", "member-bar");
+      const mCol = row.member.viewOnly ? "var(--tone-5)" : (colorMap.get(row.member) || "var(--member-0)");
+      color(item, mCol);
+      const name = make("span", "", "member-name");
+      if (!row.member.viewOnly) name.append(make("i", "", "m-dot"));
+      name.append(row.member.name);
+      if (row.member.viewOnly) name.append(make("small", " · 仅查看"));
+      const bar = make("span", "", "track");
+      const fill = make("i");
+      fill.style.width = max && row.amount != null ? (row.amount / max) * 100 + "%" : "0";
+      bar.append(fill);
+      const value = make("strong", row.amount == null ? "—" : money(row.amount));
+      if (row.partial) value.title = "部分证据，金额为可核验下界";
+      item.append(name, bar, value);
+      chartEl.append(item);
     }
-    return { member, amount: found ? amount : null, partial };
-  }).sort((left, right) => (right.amount ?? -1) - (left.amount ?? -1));
-  const max = Math.max(0, ...amounts.map(row => row.amount || 0));
-  const chartEl = node("memberChart");
-  chartEl.replaceChildren();
-  for (const row of amounts) {
-    const item = make("div", "", "member-bar");
-    const mCol = row.member.viewOnly ? "var(--tone-5)" : (colorMap.get(row.member) || "var(--member-0)");
-    color(item, mCol);
-    const name = make("span", "", "member-name");
-    if (!row.member.viewOnly) name.append(make("i", "", "m-dot"));
-    name.append(row.member.name);
-    if (row.member.viewOnly) name.append(make("small", " · 仅查看"));
-    const bar = make("span", "", "track");
-    const fill = make("i");
-    fill.style.width = max && row.amount != null ? (row.amount / max) * 100 + "%" : "0";
-    bar.append(fill);
-    const value = make("strong", row.amount == null ? "—" : money(row.amount));
-    if (row.partial) value.title = "部分证据，金额为可核验下界";
-    item.append(name, bar, value);
-    chartEl.append(item);
-  }
-  const tracked = amounts.filter(row => row.amount != null).length;
-  const expected = members.filter(member => !member.viewOnly).length;
-  const selectedUsed = selected.map(pool => pool.used).filter(Number.isFinite);
-  const usedText = selectedUsed.length ? " · 服务商已用 " + selectedUsed.map(percentage).join(" / ") : "";
-  const audit = node("memberAudit");
-  audit.className = "detail";
-  if (tracked < expected || amounts.some(row => row.partial)) {
-    audit.className = "detail warning";
-    audit.textContent = "可核验 " + tracked + "/" + expected + " 位需上报成员" + usedText + "。图表只汇总有证据的金额，缺失成员和未计价调用没有当成 0。";
-  } else {
-    audit.textContent = "已核验 " + tracked + "/" + expected + " 位需上报成员" + usedText + "。金额按当前 API 价格折算，不能直接等同供应商账单。";
-  }
+    const tracked = amounts.filter(row => row.amount != null).length;
+    const expected = members.filter(member => !member.viewOnly).length;
+    const selectedUsed = selected.map(pool => pool.used).filter(Number.isFinite);
+    const usedText = selectedUsed.length ? " · 服务商已用 " + selectedUsed.map(percentage).join(" / ") : "";
+    const audit = node("memberAudit");
+    audit.className = "detail";
+    if (tracked < expected || amounts.some(row => row.partial)) {
+      audit.className = "detail warning";
+      audit.textContent = "可核验 " + tracked + "/" + expected + " 位需上报成员" + usedText + "。图表只汇总有证据的金额，缺失成员和未计价调用没有当成 0。";
+    } else {
+      audit.textContent = "已核验 " + tracked + "/" + expected + " 位需上报成员" + usedText + "。金额按当前 API 价格折算，不能直接等同供应商账单。";
+    }
+  };
+
+  // Stacked Area Trend + Colored Heartbeat for primary selected pool
+  renderFamilyTrendChart(node("familyTrend"), family, trendPool, colorMap, nextScope => {
+    renderMemberBars(nextScope);
+    const activePoolName = memberPool || available[0]?.name || "";
+    node("members").replaceChildren(...members.map(m => drawMember(m, family, pools, colorMap, activePoolName, now, nextScope)));
+  });
+
+  renderMemberBars(resolvePoolCycleScope(trendPool));
   return colorMap;
 }
 
@@ -2908,7 +3360,9 @@ function draw(result) {
   node("pools").replaceChildren(...pools.map(pool => drawPool(pool, now, effectiveLimits[pool.name], family, list(result.personal))));
   const colorMap = drawFamilyDashboard(family, pools, now);
   if (!pools.length) node("pools").append(make("small", "暂无共享周额度读数"));
-  node("members").replaceChildren(...members.map(m => drawMember(m, family, pools, colorMap, memberPool || pools[0]?.name || "", now)));
+  const activePoolName = memberPool || pools[0]?.name || "";
+  const activePool = pools.find(p => p.name === activePoolName) || pools[0] || null;
+  node("members").replaceChildren(...members.map(m => drawMember(m, family, pools, colorMap, activePoolName, now, resolvePoolCycleScope(activePool))));
   setPersonal(node("personal").hidden ? [] : list(result.personal), pools, now, family, local);
 }
 

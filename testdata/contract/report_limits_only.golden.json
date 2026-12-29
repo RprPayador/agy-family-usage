@@ -1,0 +1,83 @@
+{
+  "group": "Contract-Family",
+  "now": 1798163519000,
+  "uploadAllowed": true,
+  "pools": [
+    {
+      "name": "Gemini",
+      "used": 10,
+      "read": 1798163519000,
+      "reset": 1798364246000,
+      "audit": {
+        "capacityX": 20,
+        "observedX": 2,
+        "explainedX": null,
+        "unknownX": null,
+        "status": "review",
+        "samples": 0,
+        "rates": [],
+        "members": [
+          {
+            "name": "主号",
+            "estimatedX": null
+          },
+          {
+            "name": "仅重置前",
+            "estimatedX": null
+          }
+        ],
+        "intervals": [],
+        "signals": [
+          {
+            "kind": "estimate_anomaly",
+            "model": "",
+            "member": "",
+            "detail": "整窗估值 $1000 较本周期稳态中位数 $1500 异常偏低 -33%，疑似额度虚涨、成员漏报或存在未定价调用。"
+          }
+        ]
+      }
+    }
+  ],
+  "members": [
+    {
+      "name": "主号",
+      "you": true,
+      "usage": [
+        {
+          "pool": "Gemini",
+          "at": 1798163519000,
+          "input": 60,
+          "output": 40,
+          "cache": 0,
+          "unpriced": 0
+        }
+      ]
+    },
+    {
+      "name": "仅重置前",
+      "usage": [
+        {
+          "pool": "Gemini",
+          "at": 1798154687000,
+          "input": 0,
+          "output": 0,
+          "cache": 0,
+          "unpriced": 0,
+          "incomplete": true
+        }
+      ]
+    },
+    {
+      "name": "仅查看",
+      "viewOnly": true,
+      "usage": []
+    }
+  ],
+  "limits": {
+    "Gemini": {
+      "reset": 1798364246000,
+      "capacityX": 20,
+      "estimate": 1000
+    }
+  }
+}

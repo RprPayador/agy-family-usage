@@ -54,7 +54,7 @@ func (dirs paths) loadLocalPrefs() (localPrefs, error) {
 		return localPrefs{}, err
 	}
 	var prefs localPrefs
-	if !strict(raw, &prefs) {
+	if !decodeLocalJSON(raw, &prefs) {
 		return localPrefs{}, invalidStorage
 	}
 	return prefs, nil
@@ -97,6 +97,8 @@ func (dirs paths) setLocalAutoUpgrade(enabled bool) error {
 var (
 	stateLockTimeout = 10 * time.Second
 	errLockTimeout   = errors.New("busy")
+	errStaleProcess  = errors.New("stale-process")
+	errNewerSchema   = errors.New("newer-schema")
 
 	renameFile = os.Rename
 	lstatFile  = os.Lstat
@@ -105,6 +107,10 @@ var (
 	sleepRetry = time.Sleep
 	ioNow      = time.Now
 )
+
+func isReadOnlyStorageGuardErr(err error) bool {
+	return errors.Is(err, errStaleProcess) || errors.Is(err, errNewerSchema)
+}
 
 func retryIOConflict(fn func() error) error {
 	err := fn()
@@ -354,19 +360,19 @@ func decodeLegacyProtectedFile(name string, raw []byte) (any, bool) {
 	switch name {
 	case authorizationFile:
 		var v membership
-		if !strict(raw, &v) {
+		if !decodeLocalJSON(raw, &v) || v == (membership{}) {
 			return nil, false
 		}
 		return v, true
 	case stateFile:
 		var v stateData
-		if !strict(raw, &v) {
+		if !decodeLocalJSON(raw, &v) {
 			return nil, false
 		}
 		return v, true
 	case personalFile, personalViewFile:
 		var v personalCache
-		if !strict(raw, &v) {
+		if !decodeLocalJSON(raw, &v) || v.Binding == "" {
 			return nil, false
 		}
 		return v, true
@@ -399,12 +405,19 @@ func decodeLegacyProtectedFile(name string, raw []byte) (any, bool) {
 	}
 }
 
-func decodeLegacyJSON(data []byte, target any) bool {
+// decodeLocalJSON decodes local persisted JSON objects forward-compatibly by
+// ignoring unknown future fields while still requiring a single JSON object
+// and rejecting trailing data.
+func decodeLocalJSON(data []byte, target any) bool {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 		return false
 	}
 	return decodeResponse(trimmed, target)
+}
+
+func decodeLegacyJSON(data []byte, target any) bool {
+	return decodeLocalJSON(data, target)
 }
 
 func readFile(path string, limit int64) ([]byte, error) {

@@ -546,8 +546,11 @@ func (dirs paths) load(name string, value any) error {
 		return invalidStorage
 	}
 	plain, err := storageSealer(sealed, false)
-	if err != nil || !dirs.decodeProtected(name, plain, value) {
+	if err != nil {
 		return invalidStorage
+	}
+	if err := dirs.decodeProtectedWithErr(name, plain, value); err != nil {
+		return err
 	}
 	return nil
 }
@@ -566,7 +569,7 @@ func (dirs paths) hasValidStorageSeal() bool {
 		return false
 	}
 	var marker storageSealMarker
-	return strict(plain, &marker) && marker.Version == storageSealVersion && marker.Sealed
+	return decodeLocalJSON(plain, &marker) && marker.Version == storageSealVersion && marker.Sealed
 }
 
 // isStorageEncrypted reports whether dataDir has already entered encrypted mode.
@@ -720,21 +723,24 @@ func (dirs paths) loadMigrating(name string, value any) (migrated bool, err erro
 		return false, invalidStorage
 	}
 	if plain, unsealErr := storageSealer(sealed, false); unsealErr == nil {
-		if !dirs.decodeProtected(name, plain, value) {
-			return false, invalidStorage
+		if err := dirs.decodeProtectedWithErr(name, plain, value); err != nil {
+			return false, err
 		}
 		return false, nil
 	}
 	if dirs.isStorageEncrypted() {
 		if refreshed, refreshErr := dirs.waitForPendingMigration(name); refreshErr == nil {
 			if plain, unsealErr := storageSealer(refreshed, false); unsealErr == nil {
-				if !dirs.decodeProtected(name, plain, value) {
-					return false, invalidStorage
+				if err := dirs.decodeProtectedWithErr(name, plain, value); err != nil {
+					return false, err
 				}
 				return false, nil
 			}
 		}
 		return false, invalidStorage
+	}
+	if _, envErr := inspectProtectedEnvelope(name, sealed); errors.Is(envErr, errNewerSchema) {
+		return false, errNewerSchema
 	}
 	if !decodeLegacyJSON(sealed, value) {
 		return false, invalidStorage

@@ -1261,6 +1261,153 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.match(await find("#state").innerText(), /0\.4\.23.*0\.4\.22.*重启 Antigravity/);
   });
 
+  test(`${engine} renders online evidence members, zero-spend heartbeat ticks, and offline presence across narrow and wide viewports`, async context => {
+    const t0 = now - 6 * hour;
+    const tReset = t0 + 168 * hour;
+    const hbReport = {
+      group: "心跳观测家庭",
+      now,
+      uploadAllowed: true,
+      pools: [
+        {
+          name: "Gemini",
+          start: t0,
+          reset: tReset,
+          read: now - 2 * minute,
+          used: 12.4,
+          capacityX: 20,
+          estimate: 1200.0,
+          quotaSource: "agy-cli",
+          observations: [
+            { at: t0 + 30 * minute, used: 2.1, usd: 15.0 },
+            { at: t0 + 3 * hour, used: 7.5, usd: 42.0 },
+            { at: now - 2 * minute, used: 12.4, usd: 68.0 }
+          ]
+        }
+      ],
+      members: [
+        {
+          name: "林岚",
+          you: true,
+          online: true,
+          lastSeen: now - 2 * minute,
+          clientState: "sent",
+          usage: [
+            {
+              pool: "Gemini",
+              at: now - 2 * minute,
+              input: 20.0,
+              output: 24.0,
+              cache: 4.0,
+              totalTokens: 52_000_000,
+              windowPct: 4.0,
+              sharePct: 70.6,
+              timelineSource: "buckets",
+              timeline: [
+                { at: t0 + 30 * minute, usd: 12.0, deltaUsd: 12.0 },
+                { at: t0 + 3 * hour, usd: 30.0, deltaUsd: 18.0 },
+                { at: now - 2 * minute, usd: 48.0, deltaUsd: 18.0 }
+              ]
+            }
+          ]
+        },
+        {
+          name: "阿澄",
+          online: true,
+          lastSeen: now - 5 * minute,
+          clientState: "sent",
+          usage: [
+            {
+              pool: "Gemini",
+              at: now - 5 * minute,
+              input: 8.0,
+              output: 10.0,
+              cache: 2.0,
+              totalTokens: 21_000_000,
+              windowPct: 1.67,
+              sharePct: 29.4,
+              timelineSource: "buckets",
+              timeline: [
+                { at: t0 + 30 * minute, usd: 3.0, deltaUsd: 3.0 },
+                { at: t0 + 3 * hour, usd: 12.0, deltaUsd: 9.0 },
+                { at: now - 5 * minute, usd: 20.0, deltaUsd: 8.0 }
+              ]
+            }
+          ]
+        },
+        {
+          name: "新成员小雪",
+          online: true,
+          lastSeen: now - 2 * hour,
+          clientState: "evidence",
+          usage: []
+        },
+        {
+          name: "零消费待命",
+          online: true,
+          lastSeen: now - 90 * minute,
+          clientState: "sent",
+          usage: [{ pool: "Gemini", at: now - 90 * minute, input: 0, output: 0, cache: 0 }]
+        },
+        {
+          name: "离线老周",
+          online: false,
+          lastSeen: now - 4 * hour,
+          clientState: "offline",
+          usage: []
+        },
+        { name: "仅查看管理员", viewOnly: true, usage: [] }
+      ]
+    };
+
+    const { find, capture } = await openPanel(context, engine, {
+      local: { ...local, state: "sent", version: "0.4.22" },
+      report: hbReport,
+      personal: []
+    });
+
+    // Stacked area chart still counts only the 2 spending members.
+    const trendText = await find("#familyTrend").innerText();
+    assert.match(trendText, /2 人堆叠/);
+    assert.doesNotMatch(trendText, /新成员小雪|零消费待命|离线老周|仅查看管理员/);
+
+    // Heartbeat SVG includes ticks for zero-spend / evidence members and keeps every rect crisp (<= 4px).
+    const hbCheck = await find("#familyTrend .heartbeat-svg").evaluate(svg => {
+      const rects = [...svg.querySelectorAll("rect")];
+      return {
+        widths: rects.map(r => r.getBoundingClientRect().width),
+        fills: [...new Set(rects.map(r => r.getAttribute("fill")))]
+      };
+    });
+    assert.ok(hbCheck.widths.length > 0, "expected heartbeat rects");
+    for (const w of hbCheck.widths) {
+      assert.ok(w > 0 && w <= 4, `heartbeat rect width ${w} must stay <= 4`);
+    }
+    assert.ok(hbCheck.fills.includes("var(--member-2)"), "evidence member must render heartbeat tick in its palette color");
+    assert.ok(hbCheck.fills.includes("var(--member-3)"), "zero-spend online member must render heartbeat tick in its palette color");
+
+    // Member rows: evidence member shows online dot, relative time, and 在线 · 待核验 (not 本周暂无上报).
+    const evRow = find("#members > li").nth(2);
+    const evText = await evRow.innerText();
+    assert.match(evText, /新成员小雪/);
+    assert.match(evText, /2 小时前/);
+    assert.match(evText, /在线 · 待核验/);
+    assert.doesNotMatch(evText, /本周暂无上报/);
+    assert.equal(await evRow.locator(".mem-presence-dot.online").count(), 1);
+    assert.match(await evRow.locator(".mem-presence").getAttribute("title"), /\d{2}\/\d{2} \d{2}:\d{2}/);
+
+    // Offline member shows gray offline dot and relative lastSeen time.
+    const offRow = find("#members > li").nth(4);
+    const offText = await offRow.innerText();
+    assert.match(offText, /离线老周/);
+    assert.match(offText, /4 小时前/);
+    assert.equal(await offRow.locator(".mem-presence-dot.offline").count(), 1);
+    assert.match(await offRow.locator(".mem-presence").getAttribute("title"), /\d{2}\/\d{2} \d{2}:\d{2}/);
+
+    await capture("heartbeat-presence-sidebar-380", 380, "light");
+    await capture("heartbeat-presence-wide-1080", 1080, "light");
+  });
+
   test(`${engine} renders adaptive 8-member heartbeat lanes aligned with trend chart and supports hover/keyboard tooltip`, async context => {
     const t0 = start;
     const activeSlotAt = t0 + 6 * hour;
@@ -1411,5 +1558,204 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.equal(await hbStage.getAttribute("aria-valuenow"), "2");
     await hbStage.press("Escape");
     assert.equal(await hbTip.isHidden(), true, "Escape should hide heartbeat tooltip");
+  });
+
+  test(`${engine} renders full/post early-reset toggle, markers, preReset merge, and single-point charts`, async context => {
+    const cycleStart = now - 96 * hour;
+    const earlyAt = now - 24 * hour;
+    const earlyReset = cycleStart + 168 * hour;
+    const postObsAt = now - 15 * minute;
+
+    const fullEarlyReport = {
+      group: "Ultra-FullEarlyReset",
+      now,
+      uploadAllowed: true,
+      pools: [{
+        name: "Gemini",
+        start: earlyAt,
+        cycleStart,
+        reset: earlyReset,
+        read: now - 2 * minute,
+        used: 6.4,
+        capacityX: 20,
+        estimate: 1200.0,
+        quotaSource: "agy-cli",
+        earlyResetCount: 1,
+        earlyResetAt: earlyAt,
+        earlyResets: [earlyAt],
+        // Post-reset has ONLY 1 observation to verify single-point centered rendering!
+        observations: [
+          { at: postObsAt, used: 6.4, usd: 15.0 }
+        ],
+        cycleObservations: [
+          { at: cycleStart + 12 * hour, used: 22.0, usd: 60.0 },
+          { at: earlyAt - 2 * hour, used: 58.0, usd: 140.0 },
+          { at: postObsAt, used: 6.4, usd: 155.0 }
+        ],
+        usageTimeline: [
+          { at: postObsAt, usd: 15.0, deltaUsd: 15.0, totalTokens: 1_500_000 }
+        ],
+        cycleUsageTimeline: [
+          { at: cycleStart + 12 * hour, usd: 60.0, deltaUsd: 60.0, totalTokens: 6_000_000 },
+          { at: earlyAt - 2 * hour, usd: 140.0, deltaUsd: 80.0, totalTokens: 14_000_000 },
+          { at: postObsAt, usd: 155.0, deltaUsd: 15.0, totalTokens: 15_500_000 }
+        ]
+      }],
+      members: [
+        {
+          name: "林尘",
+          you: true,
+          usage: [{
+            pool: "Gemini",
+            at: now - 2 * minute,
+            input: 6.0,
+            output: 7.0,
+            cache: 2.0,
+            totalTokens: 1_500_000,
+            windowPct: 1.25,
+            sharePct: 100.0,
+            unpriced: 2,
+            incomplete: false,
+            overlap: false,
+            retained: false,
+            models: [
+              { model: "gemini-4-neon", input: 6.0, output: 7.0, cache: 2.0, unpriced: 0 },
+              { model: "gemini-future-a", input: 0, output: 0, cache: 0, unpriced: 2 }
+            ],
+            // Single post-reset timeline point
+            timelineSource: "buckets",
+            timeline: [
+              { at: postObsAt, usd: 15.0, deltaUsd: 15.0, totalTokens: 1_500_000, windowPct: 1.25 }
+            ],
+            preReset: {
+              input: 60.0,
+              output: 20.0,
+              cache: 20.0,
+              unpriced: 3,
+              incomplete: true,
+              overlap: true,
+              retained: true,
+              models: [
+                { model: "gemini-future-a", input: 0, output: 0, cache: 0, unpriced: 1 },
+                { model: "gemini-future-b", input: 0, output: 0, cache: 0, unpriced: 2 }
+              ]
+            },
+            preResetTokens: 8_500_000,
+            preResetEstimatedTokens: true,
+            cycleTimeline: [
+              { at: cycleStart + 12 * hour, usd: 45.0, deltaUsd: 45.0, totalTokens: 4_000_000, windowPct: 3.75 },
+              { at: earlyAt - 2 * hour, usd: 100.0, deltaUsd: 55.0, totalTokens: 8_500_000, windowPct: 8.33 },
+              { at: postObsAt, usd: 115.0, deltaUsd: 15.0, totalTokens: 10_000_000, windowPct: 1.25 }
+            ]
+          }]
+        },
+        {
+          name: "阿澄",
+          usage: [{
+            pool: "Gemini",
+            at: now - 2 * minute,
+            input: 0,
+            output: 0,
+            cache: 0,
+            totalTokens: 0,
+            preReset: { input: 20.0, output: 15.0, cache: 5.0 },
+            preResetTokens: 4_000_000,
+            cycleTimeline: [
+              { at: cycleStart + 12 * hour, usd: 15.0, deltaUsd: 15.0, totalTokens: 1_500_000 },
+              { at: earlyAt - 2 * hour, usd: 40.0, deltaUsd: 25.0, totalTokens: 4_000_000 }
+            ]
+          }]
+        }
+      ]
+    };
+
+    const { page, find, button, capture } = await openPanel(context, engine, {
+      local: { ...local, version: "0.4.23" },
+      report: fullEarlyReport,
+      personal: []
+    });
+
+    // 1. Default view is 全周期: pool card shows merged total ($155.00, ≈ 14M tokens) and cycleStart range.
+    const poolText = await find("#pools").innerText();
+    assert.match(poolText, /\$155\.00/);
+    assert.match(poolText, /≈ 14M tokens/);
+    assert.match(poolText, /12\/15 16:38 → 12\/22 16:38/);
+    // Valuation remains official $1200.00 (not inflated by preReset).
+    assert.match(poolText, /\$1200\.00/);
+
+    // 2. Trend chart defaults to 全周期 with early-reset line + badge.
+    assert.equal(await button("全周期").getAttribute("aria-pressed"), "true");
+    assert.equal(await button("仅重置后").getAttribute("aria-pressed"), "false");
+    assert.equal(await find("#familyTrend .early-reset-line").count(), 1);
+    assert.equal(await find("#familyTrend .early-reset-badge").count(), 1);
+    assert.match(await find("#familyTrend .early-reset-badge").innerText(), /官方提前重置/);
+    assert.match(await find("#familyTrend").innerText(), /2 人堆叠/);
+
+    // 3. Member bars & member cards merge preReset USD, tokens, unpriced counts/models, anomaly badges, and .mem-win-fill segments.
+    const chartText = await find("#memberChart").innerText();
+    assert.match(chartText, /\$115\.00/);
+    assert.match(chartText, /\$40\.00/);
+    const m0 = find("#members > li").nth(0);
+    const m0Text = await m0.innerText();
+    assert.match(m0Text, /\$115\.00/);
+    assert.match(m0Text, /≈ 10M tokens/);
+    assert.match(m0Text, /未定价 ×5/);
+    assert.match(m0Text, /部分覆盖/);
+    assert.match(m0Text, /可能重叠/);
+    assert.match(m0Text, /保留较高记录/);
+    const unpricedTag = m0.locator(".mem-ident .tag.warning", { hasText: "未定价 ×5" });
+    assert.equal(await unpricedTag.getAttribute("title"), "未定价：gemini-future-a ×3、gemini-future-b ×2");
+
+    // .mem-win-fill segments reflect merged input=66, output=27, cache=22 (total=115 => input ~57.39%).
+    const fullSegWidths = await m0.locator(".mem-win-fill > i").evaluateAll(els => els.map(el => parseFloat(el.style.width)));
+    assert.equal(fullSegWidths.length, 3);
+    assert.ok(fullSegWidths[0] > 55 && fullSegWidths[0] < 60, `expected merged input % ~57.4%, got ${fullSegWidths}`);
+
+    // Member mini timeline renders early-reset line & badge in full mode.
+    assert.equal(await m0.locator(".mem-tl .early-reset-line").count(), 1);
+    assert.equal(await m0.locator(".mem-tl .early-reset-badge").count(), 1);
+
+    await capture("early-reset-full-wide", 1080, "light");
+    await capture("early-reset-full-narrow", 360, "light");
+
+    // 4. Switch to 仅重置后: trend, memberChart, member cards, .mem-win-fill, and single-point charts update synchronously.
+    await button("仅重置后").click();
+    assert.equal(await button("全周期").getAttribute("aria-pressed"), "false");
+    assert.equal(await button("仅重置后").getAttribute("aria-pressed"), "true");
+
+    // No early-reset markers in post mode.
+    assert.equal(await find("#familyTrend .early-reset-line").count(), 0);
+    assert.equal(await find("#familyTrend .early-reset-badge").count(), 0);
+    assert.equal(await find("#members .mem-tl .early-reset-line").count(), 0);
+
+    // Single-point trend chart renders centered circle and single centered X-axis tick.
+    assert.equal(await find("#familyTrend .chart-x-axis > span").count(), 1);
+    assert.ok((await find("#familyTrend .svg-stage svg circle").count()) >= 1);
+
+    // Member bars & member card drop preReset numbers/anomalies and update .mem-win-fill (input=6/15=40%).
+    const postChartText = await find("#memberChart").innerText();
+    assert.match(postChartText, /\$15\.00/);
+    assert.doesNotMatch(postChartText, /\$115\.00|\$40\.00/);
+
+    const m0Post = find("#members > li").nth(0);
+    const m0PostText = await m0Post.innerText();
+    assert.match(m0PostText, /\$15\.00/);
+    assert.match(m0PostText, /1\.5M tokens/);
+    assert.match(m0PostText, /未定价 ×2/);
+    assert.doesNotMatch(m0PostText, /可能重叠|保留较高记录/);
+    const postSegWidths = await m0Post.locator(".mem-win-fill > i").evaluateAll(els => els.map(el => parseFloat(el.style.width)));
+    assert.ok(Math.abs(postSegWidths[0] - 40) < 0.5, `expected post-reset input % 40%, got ${postSegWidths}`);
+
+    // Single-point member mini timeline still renders with circle marker.
+    assert.equal(await m0Post.locator(".mem-tl").count(), 1);
+    assert.ok((await m0Post.locator(".mem-tl svg circle").count()) >= 1);
+
+    // window.actions protocol contract remains intact (initial status only).
+    const actions = await page.evaluate(() => window.actions);
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].arguments.op, "status");
+
+    await capture("early-reset-post-wide", 1080, "light");
+    await capture("early-reset-post-narrow", 360, "light");
   });
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -227,6 +228,12 @@ func (dirs paths) loadMemberships() (membershipStore, bool, error) {
 }
 
 func (dirs paths) saveMemberships(store membershipStore) error {
+	if err := dirs.guardWrite(authorizationFile); err != nil {
+		return err
+	}
+	if err := dirs.guardWrite(membershipSlotsFile); err != nil {
+		return err
+	}
 	if len(store.Slots) == 0 {
 		errAuth := removeFileWithRetry(filepath.Join(dirs.data, authorizationFile))
 		errSlots := removeFileWithRetry(filepath.Join(dirs.data, membershipSlotsFile))
@@ -284,6 +291,8 @@ func (dirs paths) loadStateStore() (stateStore, bool, error) {
 		return v2, false, nil
 	} else if errors.Is(err, os.ErrNotExist) {
 		return stateStore{Schema: multiSlotVersion, Slots: map[string]stateData{}}, false, os.ErrNotExist
+	} else if errors.Is(err, errNewerSchema) {
+		return stateStore{}, false, errNewerSchema
 	}
 	var legacy stateData
 	if err := dirs.load(stateFile, &legacy); err != nil {
@@ -297,6 +306,9 @@ func (dirs paths) loadStateStore() (stateStore, bool, error) {
 }
 
 func (dirs paths) saveStateStore(store stateStore) error {
+	if err := dirs.guardWrite(stateFile); err != nil {
+		return err
+	}
 	if len(store.Slots) == 0 && store.Legacy == nil {
 		return removeFileWithRetry(filepath.Join(dirs.data, stateFile))
 	}
@@ -322,6 +334,9 @@ func (dirs paths) loadSlotState(slotKey string, allowLegacy bool) (stateData, bo
 }
 
 func (dirs paths) saveSlotState(slotKey string, saved stateData, consumeLegacy bool) error {
+	if err := dirs.guardWrite(stateFile); err != nil {
+		return err
+	}
 	store, _, err := dirs.loadStateStore()
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -372,6 +387,9 @@ type historyStore struct {
 func (dirs paths) loadHistoryStore() (historyStore, *bookFile, bool, error) {
 	var v2 historyStore
 	migrated, err := dirs.loadMigrating(historyFile, &v2)
+	if errors.Is(err, errNewerSchema) || (err == nil && v2.Schema > multiSlotVersion) {
+		return historyStore{}, nil, false, errNewerSchema
+	}
 	if err == nil && v2.Schema == multiSlotVersion {
 		if v2.Slots == nil {
 			v2.Slots = map[string]*bookFile{}
@@ -390,6 +408,9 @@ func (dirs paths) loadHistoryStore() (historyStore, *bookFile, bool, error) {
 }
 
 func (dirs paths) saveHistoryStore(store historyStore) error {
+	if err := dirs.guardWrite(historyFile); err != nil {
+		return err
+	}
 	if len(store.Slots) == 0 {
 		_ = removeFileWithRetry(filepath.Join(dirs.data, historyFile))
 		return nil
@@ -436,6 +457,9 @@ type quotaStore struct {
 func (dirs paths) loadQuotaStore() (quotaStore, *quotaCache, bool, error) {
 	var v2 quotaStore
 	migrated, err := dirs.loadMigrating(quotaCacheFile, &v2)
+	if errors.Is(err, errNewerSchema) || (err == nil && v2.Schema > multiSlotVersion) {
+		return quotaStore{}, nil, false, errNewerSchema
+	}
 	if err == nil && v2.Schema == multiSlotVersion {
 		if v2.Slots == nil {
 			v2.Slots = map[string]quotaCache{}
@@ -454,6 +478,9 @@ func (dirs paths) loadQuotaStore() (quotaStore, *quotaCache, bool, error) {
 }
 
 func (dirs paths) saveQuotaStore(store quotaStore) error {
+	if err := dirs.guardWrite(quotaCacheFile); err != nil {
+		return err
+	}
 	if len(store.Slots) == 0 {
 		_ = removeFileWithRetry(filepath.Join(dirs.data, quotaCacheFile))
 		return nil
@@ -526,6 +553,8 @@ func (dirs paths) loadPersonalStore(file string) (personalStore, *personalCache,
 		return v2, nil, nil
 	} else if errors.Is(err, os.ErrNotExist) {
 		return personalStore{Schema: multiSlotVersion, Slots: map[string]personalCache{}}, nil, os.ErrNotExist
+	} else if errors.Is(err, errNewerSchema) {
+		return personalStore{}, nil, errNewerSchema
 	}
 	var legacy personalCache
 	if err := dirs.load(file, &legacy); err != nil {
@@ -537,6 +566,9 @@ func (dirs paths) loadPersonalStore(file string) (personalStore, *personalCache,
 func (dirs paths) loadPersonalStoreMigrating(file string) (personalStore, *personalCache, bool, error) {
 	var v2 personalStore
 	migrated, err := dirs.loadMigrating(file, &v2)
+	if errors.Is(err, errNewerSchema) || (err == nil && v2.Schema > multiSlotVersion && (!migrated || v2.Slots != nil)) {
+		return personalStore{}, nil, false, errNewerSchema
+	}
 	// When migrated is true (legacy plaintext decoded via decodeLegacyJSON), a
 	// legacy single-slot personal-view.dat also carries schema == 2 (personalViewSchema)
 	// without a "slots" field; require v2.Slots != nil for plaintext v2 stores so
@@ -639,6 +671,9 @@ func (dirs paths) savePersonalSlotLocked(ctx context.Context, file, slotKey stri
 }
 
 func (dirs paths) savePersonalSlot(file, slotKey string, cache personalCache) error {
+	if err := dirs.guardWrite(file); err != nil {
+		return err
+	}
 	store, legacy, err := dirs.loadPersonalStore(file)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -706,146 +741,305 @@ func (dirs paths) deletePersonalSlot(file, slotKey string, localBindings ...stri
 	return nil
 }
 
-// decodeProtected strictly decodes plain JSON into value. For single-slot
-// pointer types (*membership, *stateData, *personalCache, *quotaCache,
-// *bookFile) read via dirs.load/loadMigrating on a v2 multi-slot file, it
-// transparently extracts the active login's slot (or sole slot) while still
-// enforcing strict unknown-field rejection.
-func (dirs paths) decodeProtected(name string, plain []byte, value any) bool {
-	if strict(plain, value) {
-		if dst, ok := value.(*membership); ok && name == authorizationFile {
-			if login := dirs.login(); login != "" && dst.Permit.Salt != "" && dst.Permit.Code != "" && !dst.Permit.matchesIdentity(login) {
-				*dst = membership{}
-				return false
+// inspectProtectedEnvelope validates that plain is a single JSON object and
+// inspects its top-level schema/version epoch without failing on unknown future
+// fields. Returns isV2=true for v2 multi-slot containers, errNewerSchema when
+// schema/version exceeds multiSlotVersion, or invalidStorage for malformed JSON.
+func inspectProtectedEnvelope(name string, plain []byte) (bool, error) {
+	var rawMap map[string]json.RawMessage
+	if !decodeLocalJSON(plain, &rawMap) || rawMap == nil {
+		return false, invalidStorage
+	}
+	parseIntField := func(raw json.RawMessage) (int, bool) {
+		var n int
+		if err := json.Unmarshal(raw, &n); err != nil {
+			return 0, false
+		}
+		return n, true
+	}
+	switch name {
+	case authorizationFile, membershipSlotsFile:
+		if rawSchema, ok := rawMap["schema"]; ok {
+			s, ok := parseIntField(rawSchema)
+			if !ok {
+				return false, invalidStorage
+			}
+			if s > multiSlotVersion {
+				return false, errNewerSchema
 			}
 		}
+		if rawVer, ok := rawMap["version"]; ok {
+			v, ok := parseIntField(rawVer)
+			if !ok {
+				return false, invalidStorage
+			}
+			if v > multiSlotVersion {
+				return false, errNewerSchema
+			}
+			if v == multiSlotVersion {
+				return true, nil
+			}
+			if v != 0 {
+				return false, invalidStorage
+			}
+		}
+		return false, nil
+	case stateFile, historyFile, quotaCacheFile, personalFile, personalViewFile:
+		// Note: legacy v1 personalCache uses uppercase "Schema", while v2
+		// multi-slot stores always use lowercase "schema".
+		if rawSchema, ok := rawMap["schema"]; ok {
+			s, ok := parseIntField(rawSchema)
+			if !ok {
+				return false, invalidStorage
+			}
+			if s > multiSlotVersion {
+				return false, errNewerSchema
+			}
+			if s == multiSlotVersion {
+				return true, nil
+			}
+			return false, invalidStorage
+		}
+		return false, nil
+	default:
+		if rawSchema, ok := rawMap["schema"]; ok {
+			if s, ok := parseIntField(rawSchema); ok && s > multiSlotVersion {
+				return false, errNewerSchema
+			}
+		}
+		if rawVer, ok := rawMap["version"]; ok {
+			if v, ok := parseIntField(rawVer); ok && v > multiSlotVersion {
+				return false, errNewerSchema
+			}
+		}
+		return false, nil
+	}
+}
+
+// checkDiskSchemaEpoch inspects an existing on-disk protected file without
+// acquiring any new business locks and returns errNewerSchema if the file
+// already carries a schema/version higher than multiSlotVersion.
+func (dirs paths) checkDiskSchemaEpoch(name string) error {
+	if strings.TrimSpace(dirs.data) == "" || strings.TrimSpace(name) == "" {
+		return nil
+	}
+	raw, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
+	if err != nil {
+		return nil
+	}
+	plain, unsealErr := dirs.unseal(name, raw)
+	if unsealErr != nil {
+		if dirs.isStorageEncrypted() {
+			return nil
+		}
+		plain = raw
+	}
+	if _, envErr := inspectProtectedEnvelope(name, plain); errors.Is(envErr, errNewerSchema) {
+		return errNewerSchema
+	}
+	return nil
+}
+
+// guardWrite enforces pre-write hot-upgrade safety inside the caller's existing
+// business lock without acquiring any additional business locks:
+//  1. Rejects non-regular target paths as invalidStorage.
+//  2. Refuses writes with errStaleProcess when a newer plugin version is
+//     already installed on disk.
+//  3. Refuses writes with errNewerSchema when the target file on disk already
+//     has a schema/version newer than multiSlotVersion.
+func (dirs paths) guardWrite(name string) error {
+	if strings.TrimSpace(dirs.data) != "" && strings.TrimSpace(name) != "" {
+		target := filepath.Join(dirs.data, name)
+		if info, err := lstatFile(target); err == nil {
+			if !info.Mode().IsRegular() {
+				return invalidStorage
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return invalidStorage
+		}
+	}
+	if dirs.detectInstalledUpgrade() != "" {
+		return errStaleProcess
+	}
+	return dirs.checkDiskSchemaEpoch(name)
+}
+
+func isSingleSlotDecodeTarget(value any) bool {
+	switch value.(type) {
+	case *membership, *stateData, *personalCache, *quotaCache, *bookFile:
 		return true
+	default:
+		return false
+	}
+}
+
+func isV2StoreDecodeTarget(value any) bool {
+	switch value.(type) {
+	case *stateStore, *personalStore, *quotaStore, *historyStore:
+		return true
+	default:
+		return false
+	}
+}
+
+// decodeProtected forward-compatibly decodes plain JSON into value.
+func (dirs paths) decodeProtected(name string, plain []byte, value any) bool {
+	return dirs.decodeProtectedWithErr(name, plain, value) == nil
+}
+
+// decodeProtectedWithErr forward-compatibly decodes plain JSON into value while
+// explicitly rejecting future higher-schema files with errNewerSchema. For
+// single-slot pointer types (*membership, *stateData, *personalCache,
+// *quotaCache, *bookFile) read via dirs.load/loadMigrating on a v2 multi-slot
+// file, it transparently extracts the active login's slot (or sole slot).
+func (dirs paths) decodeProtectedWithErr(name string, plain []byte, value any) error {
+	isV2, envErr := inspectProtectedEnvelope(name, plain)
+	if envErr != nil {
+		return envErr
+	}
+	if !isV2 && isV2StoreDecodeTarget(value) {
+		return invalidStorage
+	}
+	if !(isV2 && isSingleSlotDecodeTarget(value)) {
+		if decodeLocalJSON(plain, value) {
+			if dst, ok := value.(*membership); ok && name == authorizationFile {
+				if *dst == (membership{}) {
+					return invalidStorage
+				}
+				if login := dirs.login(); login != "" && dst.Permit.Salt != "" && dst.Permit.Code != "" && !dst.Permit.matchesIdentity(login) {
+					*dst = membership{}
+					return invalidStorage
+				}
+			}
+			return nil
+		}
+		return invalidStorage
 	}
 	switch dst := value.(type) {
 	case *membership:
 		if name != authorizationFile {
-			return false
+			return invalidStorage
 		}
 		var mf membershipFile
-		if !strict(plain, &mf) {
-			return false
+		if !decodeLocalJSON(plain, &mf) {
+			return invalidStorage
 		}
 		store, _, ok := mf.toStore()
 		if !ok || len(store.Slots) == 0 {
-			return false
+			return invalidStorage
 		}
 		if login := dirs.login(); login != "" {
 			if _, slot, found := store.slotForLogin(login); found {
 				*dst = slot.Member
-				return true
+				return nil
 			}
-			return false
+			return invalidStorage
 		}
 		if len(store.Slots) == 1 {
 			for _, slot := range store.Slots {
 				*dst = slot.Member
-				return true
+				return nil
 			}
 		}
-		return false
+		return invalidStorage
 	case *stateData:
 		if name != stateFile {
-			return false
+			return invalidStorage
 		}
 		var ss stateStore
-		if !strict(plain, &ss) || ss.Schema != multiSlotVersion {
-			return false
+		if !decodeLocalJSON(plain, &ss) || ss.Schema != multiSlotVersion {
+			return invalidStorage
 		}
 		if key := loginSlotKey(dirs.login()); key != "" {
 			if st, ok := ss.Slots[key]; ok {
 				*dst = st
-				return true
+				return nil
 			}
 			if len(ss.Slots) == 0 && ss.Legacy != nil {
 				*dst = *ss.Legacy
-				return true
+				return nil
 			}
-			return false
+			return invalidStorage
 		}
 		if len(ss.Slots) == 1 {
 			for _, st := range ss.Slots {
 				*dst = st
-				return true
+				return nil
 			}
 		}
 		if len(ss.Slots) == 0 && ss.Legacy != nil {
 			*dst = *ss.Legacy
-			return true
+			return nil
 		}
-		return false
+		return invalidStorage
 	case *personalCache:
 		if name != personalFile && name != personalViewFile {
-			return false
+			return invalidStorage
 		}
 		var ps personalStore
-		if !strict(plain, &ps) || ps.Schema != multiSlotVersion {
-			return false
+		if !decodeLocalJSON(plain, &ps) || ps.Schema != multiSlotVersion {
+			return invalidStorage
 		}
 		if key := loginSlotKey(dirs.login()); key != "" {
 			if pc, ok := ps.Slots[key]; ok {
 				*dst = pc
-				return true
+				return nil
 			}
-			return false
+			return invalidStorage
 		}
 		if len(ps.Slots) == 1 {
 			for _, pc := range ps.Slots {
 				*dst = pc
-				return true
+				return nil
 			}
 		}
-		return false
+		return invalidStorage
 	case *quotaCache:
 		if name != quotaCacheFile {
-			return false
+			return invalidStorage
 		}
 		var qs quotaStore
-		if !strict(plain, &qs) || qs.Schema != multiSlotVersion {
-			return false
+		if !decodeLocalJSON(plain, &qs) || qs.Schema != multiSlotVersion {
+			return invalidStorage
 		}
 		if key := loginSlotKey(dirs.login()); key != "" {
 			if qc, ok := qs.Slots[key]; ok {
 				*dst = qc
-				return true
+				return nil
 			}
-			return false
+			return invalidStorage
 		}
 		if len(qs.Slots) == 1 {
 			for _, qc := range qs.Slots {
 				*dst = qc
-				return true
+				return nil
 			}
 		}
-		return false
+		return invalidStorage
 	case *bookFile:
 		if name != historyFile {
-			return false
+			return invalidStorage
 		}
 		var hs historyStore
-		if !strict(plain, &hs) || hs.Schema != multiSlotVersion {
-			return false
+		if !decodeLocalJSON(plain, &hs) || hs.Schema != multiSlotVersion {
+			return invalidStorage
 		}
 		if key := loginSlotKey(dirs.login()); key != "" {
 			if bf, ok := hs.Slots[key]; ok && bf != nil {
 				*dst = *bf
-				return true
+				return nil
 			}
-			return false
+			return invalidStorage
 		}
 		if len(hs.Slots) == 1 {
 			for _, bf := range hs.Slots {
 				if bf != nil {
 					*dst = *bf
-					return true
+					return nil
 				}
 			}
 		}
-		return false
+		return invalidStorage
 	}
-	return false
+	return invalidStorage
 }

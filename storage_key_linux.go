@@ -147,37 +147,26 @@ func hasMachineSaltFile(dataDir string) (bool, error) {
 	return true, nil
 }
 
-func hasExistingEncryptedStateFiles(dataDir string) (bool, error) {
-	buf := make([]byte, len(envelopeMagic))
-	for _, name := range protectedStorageFiles {
-		path := filepath.Join(dataDir, name)
-		info, err := os.Lstat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return false, invalidStorage
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return false, fmt.Errorf("%w: state file cannot be a symlink or non-regular file", invalidStorage)
-		}
-		f, err := os.Open(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return false, invalidStorage
-		}
-		n, readErr := io.ReadFull(f, buf)
-		_ = f.Close()
-		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-			return false, invalidStorage
-		}
-		if n >= len(envelopeMagic) && hasEnvelopeMagic(buf[:n]) {
-			return true, nil
-		}
+func guardExistingEncryptedBeforeSecretServiceCreate(dataDir string, wrapUnavailable bool) error {
+	hasEnc, encErr := hasExistingEncryptedStateFiles(dataDir)
+	if encErr != nil {
+		return encErr
 	}
-	return false, nil
+	if !hasEnc {
+		return nil
+	}
+	existing, lookupErr := loadSecretServiceKey(dataDir)
+	if lookupErr == nil {
+		zeroBytes(existing)
+		return errKeyExists
+	}
+	if errors.Is(lookupErr, errKeyNotFound) {
+		return missingSecretServiceKeyError()
+	}
+	if wrapUnavailable {
+		return boundSecretServiceUnavailableError(lookupErr)
+	}
+	return lookupErr
 }
 
 func (linuxKeyStore) loadKey(dataDir string) ([]byte, error) {
@@ -249,7 +238,17 @@ func loadLinuxKey(dataDir string, locked bool) ([]byte, error) {
 			}
 			return key, nil
 		}
-		if bound == linuxKeystoreSecretSvc && !errors.Is(ssErr, errKeyNotFound) {
+		if errors.Is(ssErr, errKeyNotFound) {
+			hasEnc, encErr := hasExistingEncryptedStateFiles(dataDir)
+			if encErr != nil {
+				return nil, encErr
+			}
+			if hasEnc {
+				return nil, missingSecretServiceKeyError()
+			}
+			return nil, errKeyNotFound
+		}
+		if bound == linuxKeystoreSecretSvc {
 			return nil, boundSecretServiceUnavailableError(ssErr)
 		}
 		return nil, ssErr
@@ -269,11 +268,7 @@ func loadLinuxKey(dataDir string, locked bool) ([]byte, error) {
 					return nil, encErr
 				}
 				if hasEnc {
-					return nil, fmt.Errorf(
-						"%w: Linux Secret Service key missing for data directory bound to %s keystore (restore your desktop keyring or run `agy-usage stop --consent` and re-join)",
-						invalidStorage,
-						linuxKeystoreSecretSvc,
-					)
+					return nil, missingSecretServiceKeyError()
 				}
 				return nil, errKeyNotFound
 			}
@@ -324,18 +319,17 @@ func loadLinuxKey(dataDir string, locked bool) ([]byte, error) {
 			return mKey, nil
 		}
 
-		if errors.Is(ssErr, errKeyNotFound) {
-			return nil, errKeyNotFound
-		}
-
-		// Secret Service is unavailable and neither .keystore-backend nor
-		// .master.salt exists. Fail closed if any protected AEAD ciphertext
-		// already exists (pre-upgrade desktop directory).
+		// Neither .keystore-backend nor .master.salt exists and Secret Service
+		// did not return a key. Fail closed if any protected AEAD ciphertext
+		// or storage seal already exists.
 		hasEnc, encErr := hasExistingEncryptedStateFiles(dataDir)
 		if encErr != nil {
 			return nil, encErr
 		}
 		if hasEnc {
+			if errors.Is(ssErr, errKeyNotFound) {
+				return nil, missingSecretServiceKeyError()
+			}
 			return nil, boundSecretServiceUnavailableError(ssErr)
 		}
 		return nil, errKeyNotFound
@@ -396,6 +390,9 @@ func (linuxKeyStore) createKey(dataDir string) ([]byte, error) {
 				return nil, keystoreBackendConflictError(linuxKeystoreMachine, linuxKeystoreSecretSvc)
 			}
 		}
+		if guardErr := guardExistingEncryptedBeforeSecretServiceCreate(dataDir, bound == linuxKeystoreSecretSvc); guardErr != nil {
+			return nil, guardErr
+		}
 		key, ssErr := createSecretServiceKey(dataDir)
 		if ssErr != nil {
 			if bound == linuxKeystoreSecretSvc && !errors.Is(ssErr, errKeyExists) {
@@ -413,6 +410,9 @@ func (linuxKeyStore) createKey(dataDir string) ([]byte, error) {
 	default:
 		switch bound {
 		case linuxKeystoreSecretSvc:
+			if guardErr := guardExistingEncryptedBeforeSecretServiceCreate(dataDir, true); guardErr != nil {
+				return nil, guardErr
+			}
 			key, ssErr := createSecretServiceKey(dataDir)
 			if ssErr != nil {
 				if errors.Is(ssErr, errKeyExists) {
@@ -449,6 +449,10 @@ func (linuxKeyStore) createKey(dataDir string) ([]byte, error) {
 			return nil, errKeyExists
 		}
 
+		if guardErr := guardExistingEncryptedBeforeSecretServiceCreate(dataDir, true); guardErr != nil {
+			return nil, guardErr
+		}
+
 		key, ssErr := createSecretServiceKey(dataDir)
 		if ssErr == nil {
 			if metaErr := writeLinuxKeystoreBackendLocked(dataDir, linuxKeystoreSecretSvc); metaErr != nil {
@@ -460,16 +464,6 @@ func (linuxKeyStore) createKey(dataDir string) ([]byte, error) {
 		}
 		if errors.Is(ssErr, errKeyExists) {
 			return nil, errKeyExists
-		}
-
-		// Refuse headless fallback if protected AEAD ciphertext already exists
-		// in this directory without .master.salt (pre-upgrade desktop directory).
-		hasEnc, encErr := hasExistingEncryptedStateFiles(dataDir)
-		if encErr != nil {
-			return nil, encErr
-		}
-		if hasEnc {
-			return nil, boundSecretServiceUnavailableError(ssErr)
 		}
 
 		// Headless / SSH / no D-Bus fallback for fresh or legacy plaintext
@@ -558,6 +552,14 @@ func keystoreBackendConflictError(bound, requested string) error {
 		bound,
 		linuxKeystoreEnv,
 		requested,
+	)
+}
+
+func missingSecretServiceKeyError() error {
+	return fmt.Errorf(
+		"%w: Linux Secret Service key missing for data directory bound to %s keystore (restore your desktop keyring or run `agy-usage stop --consent` and re-join)",
+		invalidStorage,
+		linuxKeystoreSecretSvc,
 	)
 }
 
