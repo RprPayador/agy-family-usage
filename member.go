@@ -14,12 +14,13 @@ import (
 )
 
 const (
-	authorizationFile = "membership.dat"
-	stateFile         = "state.dat"
-	anchorFile        = "anchors.json"
-	verifiedCallsFile = "verified-calls.json"
-	historyFile       = "history.json"
-	quotaCacheFile    = "quota.json"
+	authorizationFile   = "membership.dat"
+	membershipSlotsFile = "membership-slots.dat"
+	stateFile           = "state.dat"
+	anchorFile          = "anchors.json"
+	verifiedCallsFile   = "verified-calls.json"
+	historyFile         = "history.json"
+	quotaCacheFile      = "quota.json"
 )
 
 var syncRunTimeout = 90 * time.Second
@@ -31,6 +32,7 @@ type stateData struct {
 	Sent              int64          `json:"sent,omitempty"`
 	Interval          int            `json:"interval,omitempty"`
 	Version           string         `json:"version,omitempty"`
+	InstalledVersion  string         `json:"installedVersion,omitempty"`
 	Update            string         `json:"update,omitempty"`
 	AvailableUpdate   string         `json:"availableUpdate,omitempty"`
 	ManualTarget      bool           `json:"manualTarget,omitempty"`
@@ -73,6 +75,7 @@ type reportStatus struct {
 	Retry             int64          `json:"retry,omitempty"`
 	Interval          int            `json:"intervalSeconds,omitempty"`
 	Version           string         `json:"version,omitempty"`
+	InstalledVersion  string         `json:"installedVersion,omitempty"`
 	Update            string         `json:"update,omitempty"`
 	AvailableUpdate   string         `json:"availableUpdate,omitempty"`
 	ManualTarget      bool           `json:"manualTarget,omitempty"`
@@ -300,7 +303,7 @@ func (dirs paths) stopAll(reason string) reportStatus {
 	// Remove authorizationFile first so any concurrent writer fails dirs.guard().
 	var firstErr error
 	authRemoved := false
-	for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile, storageSealFile} {
+	for _, name := range []string{authorizationFile, membershipSlotsFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile, storageSealFile} {
 		err := removeFileWithRetry(filepath.Join(dirs.data, name))
 		if name == authorizationFile && err == nil {
 			authRemoved = true
@@ -340,7 +343,7 @@ func (dirs paths) stopSlot(slotKey, login, reason string) reportStatus {
 	if errors.Is(err, os.ErrNotExist) || (err == nil && len(store.Slots) == 0) {
 		var firstErr error
 		authRemoved := false
-		for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile, storageSealFile} {
+		for _, name := range []string{authorizationFile, membershipSlotsFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile, storageSealFile} {
 			rmErr := removeFileWithRetry(filepath.Join(dirs.data, name))
 			if name == authorizationFile && rmErr == nil {
 				authRemoved = true
@@ -373,7 +376,7 @@ func (dirs paths) stopSlot(slotKey, login, reason string) reportStatus {
 	if len(store.Slots) == 0 {
 		var firstErr error
 		authRemoved := false
-		for _, name := range []string{authorizationFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile, storageSealFile} {
+		for _, name := range []string{authorizationFile, membershipSlotsFile, stateFile, anchorFile, verifiedCallsFile, historyFile, quotaCacheFile, personalFile, personalViewFile, storageSealFile} {
 			rmErr := removeFileWithRetry(filepath.Join(dirs.data, name))
 			if name == authorizationFile && rmErr == nil {
 				authRemoved = true

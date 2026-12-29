@@ -1239,4 +1239,25 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.equal(await find("#autoUpgradeBadge").isHidden(), true);
     assert.doesNotMatch(await find("#version").innerText(), /已关闭静默自动升级/);
   });
+
+  test(`${engine} storage and restart-required never reveal invite setup screen`, async context => {
+    const { find, refresh } = await openPanel(context, engine, {
+      local: { state: "storage", scope: { cli: false, desktop: false } },
+      personal: []
+    });
+    assert.equal(await find("#setup").isHidden(), true, "storage state must not reveal invite/join form");
+    assert.equal(await find("#family").isHidden(), true);
+    assert.equal(await find("#personal").isHidden(), true);
+    assert.match(await find("#state").innerText(), /无法读取本机授权.*重启 Antigravity/);
+
+    await refresh({
+      local: { state: "restart-required", version: "0.4.22", installedVersion: "0.4.23", scope: { cli: false, desktop: false } },
+      reportState: "restart-required",
+      personal: []
+    });
+    assert.equal(await find("#setup").isHidden(), true, "restart-required state must not reveal invite/join form");
+    assert.equal(await find("#family").isHidden(), true);
+    assert.equal(await find("#personal").isHidden(), true);
+    assert.match(await find("#state").innerText(), /0\.4\.23.*0\.4\.22.*重启 Antigravity/);
+  });
 }

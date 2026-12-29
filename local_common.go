@@ -276,6 +276,7 @@ func newStorageSealMarker() storageSealMarker {
 
 var protectedStorageFiles = []string{
 	authorizationFile,
+	membershipSlotsFile,
 	stateFile,
 	anchorFile,
 	verifiedCallsFile,
@@ -287,7 +288,7 @@ var protectedStorageFiles = []string{
 
 func protectedStorageLock(name string) string {
 	switch name {
-	case authorizationFile:
+	case authorizationFile, membershipSlotsFile:
 		return membershipLockFile
 	case stateFile, historyFile:
 		return syncLockFile

@@ -181,14 +181,15 @@ func TestRemoveFileWithRetryAndCleanupPropagation(t *testing.T) {
 
 func TestProtectedStorageLockMapping(t *testing.T) {
 	want := map[string]string{
-		authorizationFile: membershipLockFile,
-		stateFile:         syncLockFile,
-		historyFile:       syncLockFile,
-		anchorFile:        desktopEvidenceLockFile,
-		verifiedCallsFile: verifiedCallsLockFile,
-		quotaCacheFile:    quotaLockFile,
-		personalFile:      personalViewLockFile,
-		personalViewFile:  personalViewLockFile,
+		authorizationFile:   membershipLockFile,
+		membershipSlotsFile: membershipLockFile,
+		stateFile:           syncLockFile,
+		historyFile:         syncLockFile,
+		anchorFile:          desktopEvidenceLockFile,
+		verifiedCallsFile:   verifiedCallsLockFile,
+		quotaCacheFile:      quotaLockFile,
+		personalFile:        personalViewLockFile,
+		personalViewFile:    personalViewLockFile,
 	}
 	for _, name := range protectedStorageFiles {
 		got := protectedStorageLock(name)

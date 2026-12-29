@@ -10,8 +10,12 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
+
+	familyupdate "github.com/RprPayador/agy-family-usage/internal/update"
 )
 
 //go:embed panel.html
@@ -20,6 +24,81 @@ var familyPanel string
 const panelURI = "ui://agy-usage/family.html"
 const panelMIME = "text/html;profile=mcp-app"
 const panelTokenPlaceholder = "__AGY_PANEL_TOKEN__"
+const restartRequiredState = "restart-required"
+const maxDiskVersionFileBytes = 32 << 10
+
+var panelDiskUpgradeProbe func(paths) string
+
+func readRegularVersionFile(path string, maxBytes int64) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxBytes {
+		return ""
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil || int64(len(raw)) > maxBytes {
+		return ""
+	}
+	var doc struct {
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return ""
+	}
+	candidate := strings.TrimSpace(doc.Version)
+	if !familyupdate.Newer(candidate, "0.0.0") {
+		return ""
+	}
+	return candidate
+}
+
+// detectInstalledUpgrade checks whether a newer plugin version has been
+// installed on disk (manifest.json, plugin.json, or staged update descriptor)
+// while this long-lived MCP process is still running an older in-memory binary.
+// Fails open safely (returns "") whenever metadata files are absent or unreadable.
+func (dirs paths) detectInstalledUpgrade() string {
+	if panelDiskUpgradeProbe != nil {
+		return panelDiskUpgradeProbe(dirs)
+	}
+	best := ""
+	consider := func(candidate string) {
+		if candidate == "" || !familyupdate.Newer(candidate, version) {
+			return
+		}
+		if best == "" || familyupdate.Newer(candidate, best) {
+			best = candidate
+		}
+	}
+	if exePath, err := executablePath(); err == nil && strings.TrimSpace(exePath) != "" {
+		root := pluginRootDirWithHome(exePath, dirs.home)
+		if root != "" {
+			consider(readRegularVersionFile(filepath.Join(root, "manifest.json"), maxDiskVersionFileBytes))
+			consider(readRegularVersionFile(filepath.Join(root, "plugin.json"), maxDiskVersionFileBytes))
+		}
+	}
+	if trusted := dirs.trustedDataDir(); trusted != "" {
+		consider(readRegularVersionFile(filepath.Join(trusted, "plugin-updates", clientKind+".json"), 4096))
+	}
+	return best
+}
+
+func restartRequiredResult(installed string) panelResult {
+	status := reportStatus{
+		State:            restartRequiredState,
+		Version:          version,
+		InstalledVersion: installed,
+	}
+	res := localResult(status)
+	res.ReportState = restartRequiredState
+	return res
+}
 
 type commandReport struct {
 	Local       reportStatus  `json:"local"`
@@ -74,6 +153,9 @@ func (dirs paths) panelStatus() panelResult {
 }
 
 func (dirs paths) readReport(withPersonal bool) panelResult {
+	if newer := dirs.detectInstalledUpgrade(); newer != "" {
+		return restartRequiredResult(newer)
+	}
 	member, status := dirs.loadStatus()
 	result := localResult(status)
 	if member == (membership{}) {
@@ -245,6 +327,9 @@ type panelAction struct {
 }
 
 func (dirs paths) panelAction(input panelAction) panelResult {
+	if newer := dirs.detectInstalledUpgrade(); newer != "" {
+		return restartRequiredResult(newer)
+	}
 	switch input.Op {
 	case "status", "":
 		return dirs.panelStatus()
