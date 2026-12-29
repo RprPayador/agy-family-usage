@@ -1420,6 +1420,9 @@ func TestAuditRecordsWindowsAutoConfigURLAndRedactsOutbound(t *testing.T) {
 			ProxyEnable:   false,
 			AutoConfigURL: pacURL,
 		})
+		prevEnv := environSource
+		environSource = func() []string { return []string{} }
+		t.Cleanup(func() { environSource = prevEnv })
 		now := time.Now()
 		dirs, _, family := joinedPanel(t, now)
 		seedVerifiedCall(t, dirs, now, "response-pac-only-1")
