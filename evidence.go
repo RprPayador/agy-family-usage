@@ -68,6 +68,9 @@ const (
 	stepTempRemoveMaxAttempts = 5
 	stepTempDirMaxAge         = 30 * time.Minute
 	stepTempCleanupInterval   = 10 * time.Minute
+	stepCopyChunkBytes        = 1 << 20
+	genMetadataBatchSize      = 256
+	maxStepScanWorkers        = 4
 )
 
 // SQLite conversation scanning budgets (variables so unit tests can exercise
@@ -79,6 +82,7 @@ var (
 	maxConversationStepsRows = 50000
 	maxGenMetadataTotalBytes = int64(64 << 20)
 	maxConversationDBTimeout = 10 * time.Second
+	stepStaticQuiesceWindow  = 2 * time.Second
 	newConversationDBContext = func(ctx context.Context) (context.Context, context.CancelFunc) {
 		if maxConversationDBTimeout > 0 {
 			return context.WithTimeout(ctx, maxConversationDBTimeout)
@@ -650,7 +654,6 @@ type stepFileFingerprint struct {
 type stepDBFingerprint struct {
 	db  stepFileFingerprint
 	wal stepFileFingerprint
-	shm stepFileFingerprint
 }
 
 type cachedStepRecord struct {
@@ -684,6 +687,12 @@ var (
 	stepSnapshotCopies  atomic.Int64
 	stepTempCleanupMu   sync.Mutex
 	lastStepTempCleanup time.Time
+	stepCopyBufPool     = sync.Pool{
+		New: func() any {
+			buf := make([]byte, stepCopyChunkBytes)
+			return &buf
+		},
+	}
 )
 
 func stepCacheKey(path string) string {
@@ -767,30 +776,37 @@ func statStepDB(path string) (stepDBFingerprint, time.Time, error) {
 		},
 	}
 	latestMod := info.ModTime()
-	for _, side := range []struct {
-		suffix string
-		target *stepFileFingerprint
-	}{
-		{suffix: "-wal", target: &fp.wal},
-		{suffix: "-shm", target: &fp.shm},
-	} {
-		sidecar, sideErr := os.Lstat(path + side.suffix)
-		if sideErr != nil {
-			if errors.Is(sideErr, os.ErrNotExist) {
-				continue
-			}
-			return stepDBFingerprint{}, time.Time{}, sideErr
+	if walInfo, walErr := os.Lstat(path + "-wal"); walErr != nil {
+		if !errors.Is(walErr, os.ErrNotExist) {
+			return stepDBFingerprint{}, time.Time{}, walErr
 		}
-		if !sidecar.Mode().IsRegular() {
+	} else {
+		if !walInfo.Mode().IsRegular() {
 			return stepDBFingerprint{}, time.Time{}, errStepDBNotRegular
 		}
-		*side.target = stepFileFingerprint{
+		fp.wal = stepFileFingerprint{
 			exists: true,
-			size:   sidecar.Size(),
-			mod:    sidecar.ModTime().UnixNano(),
+			size:   walInfo.Size(),
+			mod:    walInfo.ModTime().UnixNano(),
 		}
-		if sidecar.ModTime().After(latestMod) {
-			latestMod = sidecar.ModTime()
+		if walInfo.ModTime().After(latestMod) {
+			latestMod = walInfo.ModTime()
+		}
+	}
+	// Check -shm to reject symlinks/non-regular files and preserve latestMod
+	// discovery for checkpointed WAL DBs whose .db mtime lags on NTFS, while
+	// excluding -shm from stepDBFingerprint so read-only mtime jitter never
+	// invalidates cached databases or triggers snapshot inconsistency retries.
+	if shmInfo, shmErr := os.Lstat(path + "-shm"); shmErr != nil {
+		if !errors.Is(shmErr, os.ErrNotExist) {
+			return stepDBFingerprint{}, time.Time{}, shmErr
+		}
+	} else {
+		if !shmInfo.Mode().IsRegular() {
+			return stepDBFingerprint{}, time.Time{}, errStepDBNotRegular
+		}
+		if shmInfo.ModTime().After(latestMod) {
+			latestMod = shmInfo.ModTime()
 		}
 	}
 	return fp, latestMod, nil
@@ -857,7 +873,10 @@ func maybeCleanupStaleStepTempDirs(now time.Time) {
 	cleanupStaleStepTempDirs(os.TempDir(), now, stepTempDirMaxAge)
 }
 
-func copyStepFile(src, dst string, remaining *int64, optional bool) (retryable bool, err error) {
+func copyStepFile(ctx context.Context, src, dst string, remaining *int64, optional bool) (retryable bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	info, err := os.Lstat(src)
 	if err != nil {
 		if optional && errors.Is(err, os.ErrNotExist) {
@@ -883,87 +902,100 @@ func copyStepFile(src, dst string, remaining *int64, optional bool) (retryable b
 	if err != nil {
 		return false, err
 	}
-	n, copyErr := io.Copy(out, io.LimitReader(in, *remaining+1))
-	closeErr := out.Close()
-	if copyErr != nil {
-		return true, copyErr
+	bufPtr := stepCopyBufPool.Get().(*[]byte)
+	defer stepCopyBufPool.Put(bufPtr)
+	buf := *bufPtr
+
+	limit := *remaining + 1
+	var written int64
+	for {
+		if err := ctx.Err(); err != nil {
+			_ = out.Close()
+			return false, err
+		}
+		toRead := int64(len(buf))
+		if limit-written < toRead {
+			toRead = limit - written
+		}
+		if toRead <= 0 {
+			break
+		}
+		n, readErr := in.Read(buf[:toRead])
+		if n > 0 {
+			if err := ctx.Err(); err != nil {
+				_ = out.Close()
+				return false, err
+			}
+			w, writeErr := out.Write(buf[:n])
+			written += int64(w)
+			if writeErr != nil {
+				_ = out.Close()
+				return true, writeErr
+			}
+			if w != n {
+				_ = out.Close()
+				return true, io.ErrShortWrite
+			}
+			if written > *remaining {
+				_ = out.Close()
+				return false, errStepDBTooLarge
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			_ = out.Close()
+			return true, readErr
+		}
 	}
-	if closeErr != nil {
+	if closeErr := out.Close(); closeErr != nil {
 		return false, closeErr
 	}
-	if n > *remaining {
-		return false, errStepDBTooLarge
-	}
-	*remaining -= n
+	*remaining -= written
 	return false, nil
 }
 
-func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, stepDBFingerprint, stepReadDiag, bool, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
+func canDirectReadStaticStepDB(path string, fp stepDBFingerprint, now time.Time) (bool, error) {
+	if fp.wal.exists && fp.wal.size > 0 {
+		return false, nil
 	}
-	maybeCleanupStaleStepTempDirs(time.Now())
-
-	beforeFP, _, err := statStepDBFn(path)
+	if fp.db.mod <= 0 || now.Sub(time.Unix(0, fp.db.mod)) < stepStaticQuiesceWindow {
+		return false, nil
+	}
+	info, err := os.Lstat(path)
 	if err != nil {
-		retryable := !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errStepDBNotRegular)
-		return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
+		return false, nil
 	}
-	if beforeFP.db.size > maxConversationDBBytes {
-		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, errStepDBTooLarge
+	if !info.Mode().IsRegular() {
+		return false, errStepDBNotRegular
 	}
+	shmInfo, shmErr := os.Lstat(path + "-shm")
+	if shmErr == nil {
+		if !shmInfo.Mode().IsRegular() {
+			return false, errStepDBNotRegular
+		}
+		return false, nil
+	}
+	if !errors.Is(shmErr, os.ErrNotExist) {
+		return false, nil
+	}
+	return true, nil
+}
 
-	tmpDir, err := os.MkdirTemp("", stepTempDirPrefix)
-	if err != nil {
-		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
-	}
-	defer func() {
-		_ = removeStepTempDir(tmpDir)
-	}()
-
-	stepSnapshotCopies.Add(1)
-	remaining := maxConversationDBBytes
-	snapDB := filepath.Join(tmpDir, "conv.db")
-	if retryable, err := copyStepFile(path, snapDB, &remaining, false); err != nil {
-		return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
-	}
-	// Skip copying the WAL-index sidecar ("-shm"): on Windows, SQLite holds
-	// mandatory byte-range locks (ERROR_LOCK_VIOLATION) on -shm during active
-	// writes, while opening the isolated .db + -wal snapshot automatically
-	// rebuilds a fresh -shm index inside tmpDir.
-	if err := ctx.Err(); err != nil {
-		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
-	}
-	if retryable, err := copyStepFile(path+"-wal", snapDB+"-wal", &remaining, true); err != nil {
-		return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
-	}
-
-	afterFP, _, afterErr := statStepDBFn(path)
-	consistent := afterErr == nil && afterFP == beforeFP
-
-	dbCtx, cancel := newConversationDBContext(ctx)
-	defer cancel()
+func queryStepRecords(dbCtx context.Context, dsn string) ([]cachedStepRecord, stepReadDiag, bool, error) {
 	if err := dbCtx.Err(); err != nil {
-		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
+		return nil, stepReadDiag{}, false, err
 	}
-
-	dsn := url.URL{
-		Scheme:   "file",
-		Path:     "/" + strings.TrimPrefix(filepath.ToSlash(snapDB), "/"),
-		RawQuery: "mode=rw&_pragma=busy_timeout(5000)&_pragma=trusted_schema(0)&_pragma=query_only(1)",
-	}
-	db, err := sql.Open("sqlite", dsn.String())
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return nil, stepDBFingerprint{}, stepReadDiag{}, false, true, err
+		return nil, stepReadDiag{}, true, err
 	}
 	defer db.Close()
 
 	tx, err := db.BeginTx(dbCtx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, stepDBFingerprint{}, stepReadDiag{}, false, dbCtx.Err() == nil, err
+		return nil, stepReadDiag{}, dbCtx.Err() == nil, err
 	}
 	defer tx.Rollback()
 
@@ -971,13 +1003,13 @@ func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, 
 	rowLimit := maxConversationStepsRows
 	if rowLimit <= 0 {
 		diag.stepsTruncated = true
-		return nil, afterFP, diag, consistent, false, nil
+		return nil, diag, false, nil
 	}
 	// Query newest rows first (DESC) with rowLimit+1 so we preserve the latest
 	// calls and detect truncation explicitly when the table exceeds rowLimit.
 	rows, err := tx.QueryContext(dbCtx, "SELECT metadata FROM steps WHERE length(metadata) BETWEEN 1 AND 1048576 ORDER BY idx DESC LIMIT ?", rowLimit+1)
 	if err != nil {
-		return nil, stepDBFingerprint{}, stepReadDiag{}, false, dbCtx.Err() == nil, err
+		return nil, stepReadDiag{}, dbCtx.Err() == nil, err
 	}
 	defer rows.Close()
 
@@ -989,7 +1021,7 @@ func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, 
 	scannedRows := 0
 	for rows.Next() {
 		if dbCtx.Err() != nil {
-			return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, dbCtx.Err()
+			return nil, stepReadDiag{}, false, dbCtx.Err()
 		}
 		if scannedRows >= rowLimit {
 			diag.stepsTruncated = true
@@ -998,7 +1030,7 @@ func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, 
 		scannedRows++
 		var raw []byte
 		if err := rows.Scan(&raw); err != nil {
-			return nil, stepDBFingerprint{}, stepReadDiag{}, false, dbCtx.Err() == nil, err
+			return nil, stepReadDiag{}, dbCtx.Err() == nil, err
 		}
 		row, gen, ok := step(raw)
 		if !ok {
@@ -1017,14 +1049,18 @@ func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, 
 		final[row.ID] = record{row, gen}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, stepDBFingerprint{}, stepReadDiag{}, false, dbCtx.Err() == nil, err
+		return nil, stepReadDiag{}, dbCtx.Err() == nil, err
 	}
 	if dbCtx.Err() != nil {
-		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, dbCtx.Err()
+		return nil, stepReadDiag{}, false, dbCtx.Err()
 	}
 
 	ordered := make([]record, 0, len(final))
 	for _, last := range final {
+		row := last.row
+		if last.gen < 0 || row.At.Before(row.Began) || row.End.Before(row.At) {
+			continue
+		}
 		ordered = append(ordered, last)
 	}
 	// Process newest generations first so hitting the gen_metadata byte budget
@@ -1042,46 +1078,210 @@ func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, 
 		return cmp.Compare(b.row.ID, a.row.ID)
 	})
 
+	type genMetaEntry struct {
+		model string
+		size  int64
+	}
 	records := make([]cachedStepRecord, 0, len(ordered))
 	var genBytes int64
-	for _, last := range ordered {
+	budgetExhausted := false
+	for start := 0; start < len(ordered) && !budgetExhausted; start += genMetadataBatchSize {
 		if dbCtx.Err() != nil {
-			return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, dbCtx.Err()
-		}
-		row := last.row
-		if last.gen < 0 || row.At.Before(row.Began) || row.End.Before(row.At) {
-			continue
+			return nil, stepReadDiag{}, false, dbCtx.Err()
 		}
 		remaining := maxGenMetadataTotalBytes - genBytes
 		if remaining <= 0 {
 			diag.genBudgetTruncated = true
 			break
 		}
-		rowCap := min(int64(maxGenMetadataRow), remaining)
-		var raw []byte
-		if err := tx.QueryRowContext(dbCtx, "SELECT data FROM gen_metadata WHERE idx = ? AND length(data) <= ?", last.gen, rowCap).Scan(&raw); err != nil {
+		end := min(start+genMetadataBatchSize, len(ordered))
+		batch := ordered[start:end]
+		batchRowCap := min(int64(maxGenMetadataRow), remaining)
+
+		uniqueIDs := make([]int64, 0, len(batch))
+		seenIDs := make(map[int64]struct{}, len(batch))
+		for _, item := range batch {
+			if _, ok := seenIDs[item.gen]; !ok {
+				seenIDs[item.gen] = struct{}{}
+				uniqueIDs = append(uniqueIDs, item.gen)
+			}
+		}
+
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(uniqueIDs)), ",")
+		args := make([]any, 0, len(uniqueIDs)+1)
+		for _, id := range uniqueIDs {
+			args = append(args, id)
+		}
+		args = append(args, batchRowCap)
+
+		query := "SELECT idx, data FROM gen_metadata WHERE idx IN (" + placeholders + ") AND length(data) <= ?"
+		metaRows, err := tx.QueryContext(dbCtx, query, args...)
+		if err != nil {
 			if dbCtx.Err() != nil {
-				return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, dbCtx.Err()
+				return nil, stepReadDiag{}, false, dbCtx.Err()
 			}
-			if rowCap < int64(maxGenMetadataRow) {
+			return nil, stepReadDiag{}, true, err
+		}
+		batchData := make(map[int64]genMetaEntry, len(uniqueIDs))
+		for metaRows.Next() {
+			if dbCtx.Err() != nil {
+				metaRows.Close()
+				return nil, stepReadDiag{}, false, dbCtx.Err()
+			}
+			var idx int64
+			var raw []byte
+			if err := metaRows.Scan(&idx, &raw); err != nil {
+				metaRows.Close()
+				return nil, stepReadDiag{}, dbCtx.Err() == nil, err
+			}
+			batchData[idx] = genMetaEntry{
+				model: servedModel(raw),
+				size:  int64(len(raw)),
+			}
+		}
+		if err := metaRows.Err(); err != nil {
+			metaRows.Close()
+			return nil, stepReadDiag{}, dbCtx.Err() == nil, err
+		}
+		metaRows.Close()
+
+		for _, last := range batch {
+			if dbCtx.Err() != nil {
+				return nil, stepReadDiag{}, false, dbCtx.Err()
+			}
+			rem := maxGenMetadataTotalBytes - genBytes
+			if rem <= 0 {
 				diag.genBudgetTruncated = true
-			} else {
-				records = append(records, cachedStepRecord{row: row, missingMeta: true})
+				budgetExhausted = true
+				break
 			}
-			continue
+			rowCap := min(int64(maxGenMetadataRow), rem)
+			entry, ok := batchData[last.gen]
+			if !ok {
+				if batchRowCap < int64(maxGenMetadataRow) || rowCap < int64(maxGenMetadataRow) {
+					diag.genBudgetTruncated = true
+				} else {
+					records = append(records, cachedStepRecord{row: last.row, missingMeta: true})
+				}
+				continue
+			}
+			if entry.size > rowCap || genBytes+entry.size > maxGenMetadataTotalBytes {
+				diag.genBudgetTruncated = true
+				budgetExhausted = true
+				break
+			}
+			genBytes += entry.size
+			records = append(records, cachedStepRecord{
+				row:   last.row,
+				model: entry.model,
+			})
 		}
-		genBytes += int64(len(raw))
-		if genBytes > maxGenMetadataTotalBytes {
-			diag.genBudgetTruncated = true
-			break
+	}
+	if err := dbCtx.Err(); err != nil {
+		return nil, stepReadDiag{}, false, err
+	}
+	return records, diag, false, nil
+}
+
+func readStepRecordsOnce(ctx context.Context, path string) ([]cachedStepRecord, stepDBFingerprint, stepReadDiag, bool, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
+	}
+	dbCtx, cancel := newConversationDBContext(ctx)
+	defer cancel()
+	if err := dbCtx.Err(); err != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
+	}
+	now := time.Now()
+	maybeCleanupStaleStepTempDirs(now)
+
+	beforeFP, _, err := statStepDBFn(path)
+	if err != nil {
+		retryable := !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errStepDBNotRegular)
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
+	}
+	if beforeFP.db.size > maxConversationDBBytes {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, errStepDBTooLarge
+	}
+
+	// Fast path: zero-copy read-only immutable open for quiescent static DBs
+	// without active -wal or -shm sidecars. Falls back to isolated snapshot
+	// copy on any open/query failure or concurrent write (afterFP != beforeFP).
+	canDirect, directCheckErr := canDirectReadStaticStepDB(path, beforeFP, now)
+	if directCheckErr != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, directCheckErr
+	}
+	if canDirect {
+		directDSN := url.URL{
+			Scheme:   "file",
+			Path:     "/" + strings.TrimPrefix(filepath.ToSlash(path), "/"),
+			RawQuery: "mode=ro&immutable=1&_pragma=trusted_schema(0)&_pragma=query_only(1)",
 		}
-		records = append(records, cachedStepRecord{
-			row:   row,
-			model: servedModel(raw),
-		})
+		records, diag, _, directErr := queryStepRecords(dbCtx, directDSN.String())
+		if dbCtx.Err() != nil {
+			return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, dbCtx.Err()
+		}
+		if directErr == nil {
+			afterFP, _, afterErr := statStepDBFn(path)
+			_, shmErr := os.Lstat(path + "-shm")
+			if afterErr == nil && afterFP == beforeFP && errors.Is(shmErr, os.ErrNotExist) {
+				return records, afterFP, diag, true, false, nil
+			}
+		}
+		// Direct read failed or detected concurrent modification; re-stat before
+		// falling back to isolated temp-dir snapshot copy.
+		if dbCtx.Err() != nil {
+			return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, dbCtx.Err()
+		}
+		beforeFP, _, err = statStepDBFn(path)
+		if err != nil {
+			retryable := !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errStepDBNotRegular)
+			return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
+		}
+		if beforeFP.db.size > maxConversationDBBytes {
+			return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, errStepDBTooLarge
+		}
+	}
+
+	tmpDir, err := os.MkdirTemp("", stepTempDirPrefix)
+	if err != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
+	}
+	defer func() {
+		_ = removeStepTempDir(tmpDir)
+	}()
+
+	stepSnapshotCopies.Add(1)
+	remaining := maxConversationDBBytes
+	snapDB := filepath.Join(tmpDir, "conv.db")
+	if retryable, err := copyStepFile(dbCtx, path, snapDB, &remaining, false); err != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
+	}
+	// Skip copying the WAL-index sidecar ("-shm"): on Windows, SQLite holds
+	// mandatory byte-range locks (ERROR_LOCK_VIOLATION) on -shm during active
+	// writes, while opening the isolated .db + -wal snapshot automatically
+	// rebuilds a fresh -shm index inside tmpDir.
+	if err := dbCtx.Err(); err != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
+	}
+	if retryable, err := copyStepFile(dbCtx, path+"-wal", snapDB+"-wal", &remaining, true); err != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
 	}
 	if err := dbCtx.Err(); err != nil {
 		return nil, stepDBFingerprint{}, stepReadDiag{}, false, false, err
+	}
+
+	afterFP, _, afterErr := statStepDBFn(path)
+	consistent := afterErr == nil && afterFP == beforeFP
+
+	snapDSN := url.URL{
+		Scheme:   "file",
+		Path:     "/" + strings.TrimPrefix(filepath.ToSlash(snapDB), "/"),
+		RawQuery: "mode=rw&_pragma=busy_timeout(5000)&_pragma=trusted_schema(0)&_pragma=query_only(1)",
+	}
+	records, diag, retryable, err := queryStepRecords(dbCtx, snapDSN.String())
+	if err != nil {
+		return nil, stepDBFingerprint{}, stepReadDiag{}, false, retryable, err
 	}
 	return records, afterFP, diag, consistent, false, nil
 }
@@ -2385,6 +2585,7 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 		logs, _ := os.ReadDir(folder)
 		for _, file := range logs {
 			if ctx.Err() != nil {
+				skips["scan-timeout"]++
 				return nil, skips, nil
 			}
 			if !file.Type().IsRegular() || !processName.MatchString(file.Name()) {
@@ -2422,6 +2623,10 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 	desktopLogs := map[string]desktopLogResult{}
 	if selected.Desktop {
 		for _, src := range dirs.desktopSources() {
+			if ctx.Err() != nil {
+				skips["scan-timeout"]++
+				return nil, skips, nil
+			}
 			info, err := os.Stat(src.dir)
 			if err != nil || !info.IsDir() {
 				continue
@@ -2437,14 +2642,27 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 		}
 	}
 	anchorProofs := book.proofsFor(login)
-	found := map[string]call{}
-	type dbCandidate struct {
-		dir       string
-		path      string
-		latestMod time.Time
+	ownedDirs := make(map[string]bool)
+	for _, ownerDir := range owners {
+		if ownerDir != "" {
+			ownedDirs[ownerDir] = true
+		}
 	}
-	var dbCandidates []dbCandidate
+
+	type stepDBCandidate struct {
+		dir         string
+		path        string
+		isDesktop   bool
+		desktopRoot string
+		desktopLog  desktopLogResult
+		owned       bool
+		latestMod   time.Time
+	}
+	var candidates []stepDBCandidate
 	for _, dir := range sources {
+		desktopRoot, isDesktop := desktopRoots[dir]
+		dl := desktopLogs[dir]
+		isOwned := ownedDirs[dir] || (isDesktop && (len(anchorProofs) > 0 || len(dl.verified) > 0))
 		folder := filepath.Join(dir, "conversations")
 		if !isRegularDir(folder) {
 			continue
@@ -2452,28 +2670,45 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 		files, _ := os.ReadDir(folder)
 		for _, file := range files {
 			if ctx.Err() != nil {
+				skips["scan-timeout"]++
 				return nil, skips, nil
 			}
 			if !file.Type().IsRegular() || !strings.HasSuffix(file.Name(), ".db") {
 				continue
 			}
-			path := filepath.Join(folder, file.Name())
-			_, latestMod, err := statStepDBFn(path)
-			if err != nil {
+			fullPath := filepath.Join(folder, file.Name())
+			_, latestMod, statErr := statStepDBFn(fullPath)
+			if statErr != nil {
 				skips["db-read-error"]++
 				continue
 			}
 			if latestMod.Before(since) {
+				// Safe prune: strictly outside the [since, now] scan window.
 				continue
 			}
-			dbCandidates = append(dbCandidates, dbCandidate{
-				dir:       dir,
-				path:      path,
-				latestMod: latestMod,
+			candidates = append(candidates, stepDBCandidate{
+				dir:         dir,
+				path:        fullPath,
+				isDesktop:   isDesktop,
+				desktopRoot: desktopRoot,
+				desktopLog:  dl,
+				owned:       isOwned,
+				latestMod:   latestMod,
 			})
 		}
 	}
-	slices.SortFunc(dbCandidates, func(a, b dbCandidate) int {
+
+	// Prioritize directories with active ownership for this account, then
+	// remaining audit directories (never skipped so foreign-owner,
+	// unverified-conversation, and conflicting-duplicate gates stay intact).
+	// Within each group, scan newest .db files first.
+	slices.SortFunc(candidates, func(a, b stepDBCandidate) int {
+		if a.owned != b.owned {
+			if a.owned {
+				return -1
+			}
+			return 1
+		}
 		if !a.latestMod.Equal(b.latestMod) {
 			if a.latestMod.After(b.latestMod) {
 				return -1
@@ -2482,69 +2717,127 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 		}
 		return cmp.Compare(normalizedPathKey(a.path), normalizedPathKey(b.path))
 	})
-	dbFilesScanned := 0
-	for _, cand := range dbCandidates {
-		if ctx.Err() != nil {
-			return nil, skips, nil
+
+	limit := max(0, maxConversationDBFiles)
+	if len(candidates) > limit {
+		skips["db-limit"] += len(candidates) - limit
+		candidates = candidates[:limit]
+	}
+
+	type stepScanResult struct {
+		path        string
+		isDesktop   bool
+		desktopRoot string
+		rows        []call
+		diag        stepReadDiag
+		err         error
+		skips       map[string]int
+		rejectedIDs map[string]bool
+	}
+	results := make([]stepScanResult, len(candidates))
+	if len(candidates) > 0 {
+		workerCount := min(maxStepScanWorkers, max(1, runtime.NumCPU()))
+		if len(candidates) < workerCount {
+			workerCount = len(candidates)
 		}
-		if dbFilesScanned >= maxConversationDBFiles {
-			skips["db-limit"]++
-			continue
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workerCount)
+		for range workerCount {
+			go func() {
+				defer wg.Done()
+				for {
+					if ctx.Err() != nil {
+						return
+					}
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(candidates) {
+						return
+					}
+					cand := candidates[idx]
+					localSkips := map[string]int{}
+					localRejected := map[string]bool{}
+					accept := func(row call) bool {
+						if owner, exists := owners[row.ID]; exists {
+							if owner == cand.dir {
+								return true
+							}
+							localSkips["foreign-owner"]++
+							if owner != "" && row.ID != "" {
+								localRejected[row.ID] = true
+							}
+							return false
+						}
+						if cand.isDesktop {
+							response := digest(row.ID)
+							if anchorProofs[response].accepts(response, login, row) {
+								return true
+							}
+							if event, inLog := cand.desktopLog.verified[row.ID]; inLog && desktopLogEventAccepts(event, row) {
+								return true
+							}
+						}
+						localSkips["unverified-conversation"]++
+						return false
+					}
+					rows, diag, err := stepsWithDiag(ctx, cand.path, since, now, accept)
+					results[idx] = stepScanResult{
+						path:        cand.path,
+						isDesktop:   cand.isDesktop,
+						desktopRoot: cand.desktopRoot,
+						rows:        rows,
+						diag:        diag,
+						err:         err,
+						skips:       localSkips,
+						rejectedIDs: localRejected,
+					}
+				}
+			}()
 		}
-		dbFilesScanned++
-		dir := cand.dir
-		desktopRoot, isDesktop := desktopRoots[dir]
-		dl := desktopLogs[dir]
-		accept := func(row call) bool {
-			if owner, exists := owners[row.ID]; exists {
-				if owner == dir {
-					return true
-				}
-				skips["foreign-owner"]++
-				if owner != "" && row.ID != "" {
-					rejectedIDs[row.ID] = true
-				}
-				return false
-			}
-			if isDesktop {
-				response := digest(row.ID)
-				if anchorProofs[response].accepts(response, login, row) {
-					return true
-				}
-				if event, inLog := dl.verified[row.ID]; inLog && desktopLogEventAccepts(event, row) {
-					return true
-				}
-			}
-			skips["unverified-conversation"]++
-			return false
+		wg.Wait()
+	}
+
+	if ctx.Err() != nil {
+		skips["scan-timeout"]++
+		return nil, skips, nil
+	}
+
+	// Merge worker results on the main goroutine in deterministic path order.
+	slices.SortFunc(results, func(a, b stepScanResult) int {
+		return cmp.Compare(normalizedPathKey(a.path), normalizedPathKey(b.path))
+	})
+
+	found := map[string]call{}
+	for _, res := range results {
+		for k, v := range res.skips {
+			skips[k] += v
 		}
-		rows, diag, err := stepsWithDiag(ctx, cand.path, since, now, accept)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, skips, nil
-			}
-			if errors.Is(err, context.DeadlineExceeded) {
+		for id := range res.rejectedIDs {
+			rejectedIDs[id] = true
+		}
+		if res.err != nil {
+			if errors.Is(res.err, context.DeadlineExceeded) {
 				skips["db-timeout"]++
 			} else {
 				skips["db-read-error"]++
 			}
 			continue
 		}
-		if diag.missingMeta > 0 {
-			skips["gen-metadata-missing"] += diag.missingMeta
+		if res.diag.missingMeta > 0 {
+			skips["gen-metadata-missing"] += res.diag.missingMeta
 		}
-		if diag.stepsTruncated {
+		if res.diag.stepsTruncated {
 			skips["steps-row-limit"]++
 		}
-		if diag.genBudgetTruncated {
+		if res.diag.genBudgetTruncated {
 			skips["gen-metadata-budget"]++
 		}
-		if diag.snapshotInconsistent {
+		if res.diag.snapshotInconsistent {
 			skips["db-snapshot-inconsistent"]++
 		}
-		for _, row := range rows {
-			if isDesktop {
-				row.DesktopRoot = desktopRoot
+		for _, row := range res.rows {
+			if res.isDesktop {
+				row.DesktopRoot = res.desktopRoot
 			}
 			if prior, ok := found[row.ID]; ok && (prior.Model != row.Model || prior.tokens != row.tokens || !prior.At.Equal(row.At)) {
 				row.Model = ""
