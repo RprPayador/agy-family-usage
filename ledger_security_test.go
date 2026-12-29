@@ -1412,3 +1412,98 @@ func TestMergeVerifiedCallsReadOnlyNoWriteUnderSharedLockAndConcurrentRace(t *te
 		}
 	})
 }
+
+func TestObservedAmountTokenDimensionAndZeroRateHistory(t *testing.T) {
+	t.Run("equal USD prefers higher total tokens over unpriced", func(t *testing.T) {
+		current := amount{Input: 0, Output: 0, Cache: 0, InputTokens: 5000, OutputTokens: 2000, CacheTokens: 1000, Unpriced: 0}
+		saved := amount{Input: 0, Output: 0, Cache: 0, InputTokens: 2000, OutputTokens: 1000, CacheTokens: 0, Unpriced: 3}
+		got := observedAmount(current, saved)
+		if got.totalTokens() != current.totalTokens() {
+			t.Fatalf("expected higher-token current to win on equal USD, got %+v", got)
+		}
+		gotRev := observedAmount(saved, current)
+		if gotRev.totalTokens() != current.totalTokens() {
+			t.Fatalf("expected higher-token saved to win on equal USD, got %+v", gotRev)
+		}
+	})
+
+	t.Run("equal USD and equal tokens falls back to higher unpriced", func(t *testing.T) {
+		current := amount{Input: 1.0, InputTokens: 1000, Unpriced: 1}
+		saved := amount{Input: 1.0, InputTokens: 1000, Unpriced: 4}
+		if got := observedAmount(current, saved); got.Unpriced != 4 {
+			t.Fatalf("expected higher Unpriced saved to win tie, got %+v", got)
+		}
+	})
+
+	t.Run("price drop retains higher USD and higher tokens", func(t *testing.T) {
+		saved := amount{Input: 10.0, Output: 5.0, Cache: 1.0, InputTokens: 100000, OutputTokens: 20000, CacheTokens: 50000}
+		current := amount{Input: 6.0, Output: 3.0, Cache: 0.5, InputTokens: 180000, OutputTokens: 40000, CacheTokens: 90000}
+		got := observedAmount(current, saved)
+		if got.total() != saved.total() {
+			t.Fatalf("expected higher USD %.2f preserved, got %.2f", saved.total(), got.total())
+		}
+		if got.InputTokens != current.InputTokens || got.OutputTokens != current.OutputTokens || got.CacheTokens != current.CacheTokens {
+			t.Fatalf("expected higher tokens from current preserved, got %+v", got)
+		}
+		if !validAmount(got) || !got.validForUpload() {
+			t.Fatalf("merged amount must satisfy validAmount and validForUpload: %+v", got)
+		}
+	})
+
+	t.Run("oversized token candidate rejected by validForUpload guard", func(t *testing.T) {
+		saved := amount{Input: 10.0, InputTokens: 1000, OutputTokens: 500}
+		current := amount{Input: 5.0, InputTokens: maxUploadTokens + 1, OutputTokens: 0}
+		got := observedAmount(current, saved)
+		if !validAmount(got) || !got.validForUpload() {
+			t.Fatalf("result must remain upload-valid: %+v", got)
+		}
+		if got.totalTokens() != saved.totalTokens() {
+			t.Fatalf("expected un-uploadable token count rejected, got %+v", got)
+		}
+	})
+
+	t.Run("collect retains pure zero-rate historical window with tokens", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		dirs := testPaths(t)
+		grant := testPermit(now)
+		grant.From = now.Add(-20 * 24 * time.Hour).UnixMilli()
+		member := membership{redemption: redemption{Permit: grant, Upload: strings.Repeat("e", 64)}}
+
+		reset := now.Add(2 * 24 * time.Hour).UnixMilli()
+		start := reset - week
+		priorStart := start - week
+		priorEnd := start
+
+		book := &bookFile{
+			Binding: digest(member.Upload),
+			Pools: map[string][]bookWindow{
+				"Gemini": {{
+					Start: priorStart,
+					End:   priorEnd,
+					amount: amount{
+						InputTokens:  50000,
+						OutputTokens: 10000,
+						CacheTokens:  5000,
+					},
+				}},
+			},
+		}
+		pools := []reading{{
+			Pool:  "Gemini",
+			Read:  now.UnixMilli(),
+			Reset: reset,
+			Used:  0.10,
+		}}
+
+		report, _, err := dirs.collect(member, account, pools, nil, book, now)
+		if err != nil {
+			t.Fatalf("collect dropped pure zero-rate historical window: err=%v", err)
+		}
+		if len(report.Windows) != 1 || len(report.Windows[0].Previous) != 1 {
+			t.Fatalf("expected 1 window with 1 previous zero-rate window, got %+v", report.Windows)
+		}
+		if got := report.Windows[0].Previous[0].totalTokens(); got != 65000 {
+			t.Fatalf("expected 65000 tokens in previous window, got %d", got)
+		}
+	})
+}

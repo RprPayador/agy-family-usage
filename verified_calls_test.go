@@ -1098,3 +1098,61 @@ func TestVerifiedCallsWriteAndPruneFailClosedOnLoadErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadVerifiedCallsRespectsLockDuringMigration(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	const callID = "resp-loadvc-lock-0001"
+	vcPath := filepath.Join(dirs.data, verifiedCallsFile)
+	if err := writeJSON(vcPath, verifiedCallBook{
+		Login: verifiedCallsBinding(account),
+		Calls: map[string]call{
+			callID: {
+				ID:     callID,
+				Model:  "gemini-4-carbon",
+				At:     now.Add(-10 * time.Minute),
+				tokens: tokens{Input: 42000, Output: 8000},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	origTimeout := stateLockTimeout
+	stateLockTimeout = 60 * time.Millisecond
+	t.Cleanup(func() { stateLockTimeout = origTimeout })
+
+	// Hold a shared lock on verified-calls.lock so loadVerifiedCalls can read
+	// under shared lock, but its exclusive lock upgrade for migration times out.
+	unlockShared, err := dirs.lockShared(context.Background(), verifiedCallsLockFile, time.Second)
+	if err != nil {
+		t.Fatalf("lockShared failed: %v", err)
+	}
+	book, ok := dirs.loadVerifiedCalls()
+	if !ok || len(book.Calls) != 1 || book.Calls[callID].Input != 42000 {
+		unlockShared()
+		t.Fatalf("expected in-memory read view when exclusive lock times out, ok=%v book=%+v", ok, book)
+	}
+	rawDuringShared, err := os.ReadFile(vcPath)
+	if err != nil || !json.Valid(rawDuringShared) {
+		unlockShared()
+		t.Fatalf("loadVerifiedCalls performed lockless migration write while shared lock was held: err=%v", err)
+	}
+	unlockShared()
+
+	// Once the shared lock is released, loadVerifiedCalls acquires the exclusive
+	// lock and completes migration cleanly.
+	book, ok = dirs.loadVerifiedCalls()
+	if !ok || len(book.Calls) != 1 || book.Calls[callID].Input != 42000 {
+		t.Fatalf("loadVerifiedCalls after lock release failed: ok=%v book=%+v", ok, book)
+	}
+	rawAfter, err := os.ReadFile(vcPath)
+	if err != nil || json.Valid(rawAfter) {
+		t.Fatalf("expected verified-calls.json encrypted after exclusive migration, err=%v", err)
+	}
+}

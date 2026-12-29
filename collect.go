@@ -824,12 +824,25 @@ func observedAmount(current, saved amount) amount {
 		return saved
 	}
 	chosen := current
-	if saved.total() > current.total() || saved.total() == current.total() && saved.Unpriced > current.Unpriced {
+	other := saved
+	if saved.total() > current.total() ||
+		(saved.total() == current.total() && (saved.totalTokens() > current.totalTokens() ||
+			(saved.totalTokens() == current.totalTokens() && saved.Unpriced > current.Unpriced))) {
 		chosen = saved
+		other = current
 	}
 	if current.Overlap || saved.Overlap {
 		chosen.Overlap = true
 		chosen.Incomplete = true
+	}
+	if other.totalTokens() > chosen.totalTokens() {
+		candidate := chosen
+		candidate.InputTokens = other.InputTokens
+		candidate.OutputTokens = other.OutputTokens
+		candidate.CacheTokens = other.CacheTokens
+		if validAmount(candidate) && candidate.validForUpload() {
+			chosen = candidate
+		}
 	}
 	return chosen
 }
@@ -965,9 +978,11 @@ func (dirs paths) collect(member membership, login string, pools []reading, call
 			prior := &line.Previous[index]
 			prior.amount = observedAmount(prior.amount, cached[index])
 			prior.Incomplete = prior.Start < member.Permit.usageFrom() || prior.Overlap
-			verified = verified || prior.total() > 0 || prior.Unpriced > 0 || prior.Overlap
+			verified = verified || prior.total() > 0 || prior.totalTokens() > 0 || prior.Unpriced > 0 || prior.Overlap
 		}
-		if line.Last != 0 || line.Overlap || slices.ContainsFunc(line.Previous, func(prior closed) bool { return prior.total() > 0 || prior.Unpriced > 0 || prior.Overlap }) {
+		if line.Last != 0 || line.Overlap || slices.ContainsFunc(line.Previous, func(prior closed) bool {
+			return prior.total() > 0 || prior.totalTokens() > 0 || prior.Unpriced > 0 || prior.Overlap
+		}) {
 			report.Windows = append(report.Windows, line)
 		}
 	}
