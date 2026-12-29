@@ -83,7 +83,9 @@ func (dirs paths) watchNeedsRestartBeyond(statusUpdate, skipVersion string) bool
 	if familyupdate.Newer(skipVersion, baseline) {
 		baseline = skipVersion
 	}
-	return familyupdate.Newer(statusUpdate, baseline) || familyupdate.Newer(dirs.engine().ActiveVersion(), baseline)
+	return familyupdate.Newer(statusUpdate, baseline) ||
+		familyupdate.Newer(dirs.engine().ActiveVersion(), baseline) ||
+		familyupdate.Newer(dirs.detectInstalledUpgrade(), baseline)
 }
 
 func (dirs paths) watch() {

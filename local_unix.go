@@ -384,7 +384,7 @@ func (dirs paths) hasValidStorageSealWithLock(locked bool) bool {
 	}
 	defer zeroBytes(plain)
 	var marker storageSealMarker
-	return strict(plain, &marker) && marker.Version == storageSealVersion && marker.Sealed
+	return decodeLocalJSON(plain, &marker) && marker.Version == storageSealVersion && marker.Sealed
 }
 
 // isStorageEncrypted reports whether dataDir has already entered encrypted mode.
@@ -548,15 +548,15 @@ func (dirs paths) load(name string, value any) error {
 		}
 		defer zeroBytes(plain)
 
-		if !dirs.decodeProtected(name, plain, value) {
-			return invalidStorage
+		if err := dirs.decodeProtectedWithErr(name, plain, value); err != nil {
+			return err
 		}
 		return nil
 	}
-	// Legacy v0.4.17 plaintext JSON: strictly validate, then atomically migrate
+	// Legacy v0.4.17 plaintext JSON: validate, then atomically migrate
 	// the legacy directory to AEAD envelopes and seal it under an exclusive lock.
-	if !dirs.decodeProtected(name, raw, value) {
-		return invalidStorage
+	if err := dirs.decodeProtectedWithErr(name, raw, value); err != nil {
+		return err
 	}
 	return dirs.migrateLegacyStorage(name, value)
 }
@@ -594,10 +594,13 @@ func (dirs paths) loadMigrating(name string, value any) (migrated bool, err erro
 		}
 		defer zeroBytes(plain)
 
-		if !dirs.decodeProtected(name, plain, value) {
-			return false, invalidStorage
+		if err := dirs.decodeProtectedWithErr(name, plain, value); err != nil {
+			return false, err
 		}
 		return false, nil
+	}
+	if _, envErr := inspectProtectedEnvelope(name, raw); errors.Is(envErr, errNewerSchema) {
+		return false, errNewerSchema
 	}
 	if !decodeLegacyJSON(raw, value) {
 		return false, invalidStorage

@@ -2418,3 +2418,155 @@ func TestAnchorsWritePathsFailClosedOnLoadErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestDesktopLogOwnershipPropagatesRejectedAndEvictsCachedCalls(t *testing.T) {
+	const otherAccount = "other@example.invalid"
+	now := time.Now().Truncate(time.Second)
+	since := now.Add(-time.Hour)
+	tValid := now.Add(-20 * time.Minute)
+	tForeign := now.Add(-15 * time.Minute)
+	tSelfAfter := now.Add(-10 * time.Minute)
+
+	t.Run("foreign_blocked_id_propagates_to_rejectedIDs_and_evicts_cached_record", func(t *testing.T) {
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+		root := filepath.Join(dirs.roaming, "Antigravity")
+		desktop := filepath.Join(dirs.home, ".gemini", "antigravity")
+
+		// Seed local verified calls cache with both a legitimate cached call and a call
+		// that will be identified as belonging to a foreign account in language_server.log.
+		seed := map[string]call{
+			"resp-desk-keep-cached": {
+				ID:     "resp-desk-keep-cached",
+				Model:  "gemini-4-neon",
+				At:     tValid,
+				Began:  tValid,
+				End:    tValid.Add(time.Second),
+				tokens: tokens{Input: 1000, Output: 200},
+			},
+			"resp-desk-foreign-evict": {
+				ID:     "resp-desk-foreign-evict",
+				Model:  "gemini-4-neon",
+				At:     tForeign,
+				Began:  tForeign,
+				End:    tForeign.Add(time.Second),
+				tokens: tokens{Input: 2000, Output: 300},
+			},
+		}
+		if merged := dirs.mergeAndPersistVerifiedCalls(account, seed, nil, since, now); len(merged) != 2 {
+			t.Fatalf("expected 2 seeded cached calls, got %+v", merged)
+		}
+
+		// Standalone desktop language_server.log shows a foreign applyAuthResult block
+		// containing resp-desk-foreign-evict, followed by self applyAuthResult and resp-desk-self-after.
+		logText := strings.Join([]string{
+			fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server_oauth.go:215] applyAuthResult: email=%s, authMethod=consumer, quotaProject=\r\n", desktopStamp(tForeign.Add(-time.Minute)), otherAccount),
+			desktopResponseLine(tForeign.Add(100*time.Millisecond), "resp-desk-foreign-evict"),
+			fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server_oauth.go:215] applyAuthResult: email=%s, authMethod=consumer, quotaProject=\r\n", desktopStamp(tSelfAfter.Add(-time.Minute)), account),
+			desktopResponseLine(tSelfAfter.Add(100*time.Millisecond), "resp-desk-self-after"),
+		}, "")
+		writeDesktopLog(t, dirs, logText)
+
+		res := desktopLogOwnership(root, account, since, now)
+		if !res.rejected["resp-desk-foreign-evict"] {
+			t.Fatalf("expected resp-desk-foreign-evict in desktopLogOwnership.rejected, got %+v", res)
+		}
+		if _, ok := res.verified["resp-desk-foreign-evict"]; ok {
+			t.Fatalf("foreign-blocked ID must not appear in desktopLogOwnership.verified: %+v", res)
+		}
+		if _, ok := res.verified["resp-desk-self-after"]; !ok {
+			t.Fatalf("expected resp-desk-self-after in desktopLogOwnership.verified, got %+v", res)
+		}
+
+		writeStep(t, desktop, "conv-foreign", "resp-desk-foreign-evict", "gemini-4-neon", tForeign, tokens{Input: 2000, Output: 300})
+		writeStep(t, desktop, "conv-self", "resp-desk-self-after", "gemini-4-neon", tSelfAfter, tokens{Input: 1500, Output: 250})
+
+		live, skips, rejectedIDs := dirs.evidenceWithConflicts(t.Context(), scope{Desktop: true}, account, anchorBook{}, since, now)
+		if !rejectedIDs["resp-desk-foreign-evict"] {
+			t.Fatalf("expected evidenceWithConflicts rejectedIDs to include resp-desk-foreign-evict, got %+v", rejectedIDs)
+		}
+		if _, ok := live["resp-desk-foreign-evict"]; ok {
+			t.Fatalf("foreign-blocked call must not be accepted in live calls: %+v", live)
+		}
+		if _, ok := live["resp-desk-self-after"]; !ok {
+			t.Fatalf("expected self call in live calls, got %+v", live)
+		}
+		if skips["foreign-owner"] != 1 {
+			t.Fatalf("expected foreign-owner=1 skip, got %+v", skips)
+		}
+
+		merged := dirs.mergeAndPersistVerifiedCalls(account, live, rejectedIDs, since, now)
+		if _, ok := merged["resp-desk-foreign-evict"]; ok {
+			t.Fatalf("expected foreign-blocked ID to be evicted from cached verified calls, got %+v", merged)
+		}
+		if _, ok := merged["resp-desk-keep-cached"]; !ok {
+			t.Fatalf("expected legitimate cached call to be preserved, got %+v", merged)
+		}
+		if _, ok := merged["resp-desk-self-after"]; !ok {
+			t.Fatalf("expected new self call in merged verified calls, got %+v", merged)
+		}
+	})
+
+	t.Run("profile_mismatch_before_and_after_scan_does_not_reject_or_admit", func(t *testing.T) {
+		// 1. Pre-scan profile mismatch.
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, otherAccount)
+		root := filepath.Join(dirs.roaming, "Antigravity")
+		logText := strings.Join([]string{
+			fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server_oauth.go:215] applyAuthResult: email=%s, authMethod=consumer, quotaProject=\r\n", desktopStamp(tForeign.Add(-time.Minute)), otherAccount),
+			desktopResponseLine(tForeign.Add(100*time.Millisecond), "resp-mismatch-pre-01"),
+			fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server_oauth.go:215] applyAuthResult: email=%s, authMethod=consumer, quotaProject=\r\n", desktopStamp(tSelfAfter.Add(-time.Minute)), account),
+			desktopResponseLine(tSelfAfter.Add(100*time.Millisecond), "resp-mismatch-pre-self"),
+		}, "")
+		writeDesktopLog(t, dirs, logText)
+		res := desktopLogOwnership(root, account, since, now)
+		if len(res.verified) != 0 || len(res.rejected) != 0 {
+			t.Fatalf("pre-scan profile mismatch must return empty verified and rejected, got %+v", res)
+		}
+
+		// 2. Post-scan profile mismatch (profile changes mid-scan).
+		dirs2 := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs2, account)
+		root2 := filepath.Join(dirs2.roaming, "Antigravity")
+		writeDesktopLog(t, dirs2, logText)
+		origOpen := openFile
+		t.Cleanup(func() { openFile = origOpen })
+		openFile = func(name string) (*os.File, error) {
+			f, err := origOpen(name)
+			if err == nil && strings.HasSuffix(filepath.ToSlash(name), "/logs/language_server.log") {
+				writeDesktopProfile(t, dirs2, otherAccount)
+			}
+			return f, err
+		}
+		res2 := desktopLogOwnership(root2, account, since, now)
+		if len(res2.verified) != 0 || len(res2.rejected) != 0 {
+			t.Fatalf("post-scan profile mismatch must return empty verified and rejected, got %+v", res2)
+		}
+	})
+
+	t.Run("scan_aborted_does_not_populate_rejected_or_admit", func(t *testing.T) {
+		origBytes := maxDesktopLogBytes
+		maxDesktopLogBytes = 1024
+		t.Cleanup(func() { maxDesktopLogBytes = origBytes })
+
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+		root := filepath.Join(dirs.roaming, "Antigravity")
+		filler := strings.Repeat(fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server.go:1] %s\r\n", desktopStamp(tSelfAfter), strings.Repeat("z", 120)), 16)
+		logText := strings.Join([]string{
+			fmt.Sprintf("ERROR: logging before google.Init: I%s 1 server_oauth.go:215] applyAuthResult: email=%s, authMethod=consumer, quotaProject=\r\n", desktopStamp(tForeign.Add(-time.Minute)), otherAccount),
+			desktopResponseLine(tForeign.Add(100*time.Millisecond), "resp-aborted-foreign-01"),
+			filler,
+		}, "")
+		writeDesktopLog(t, dirs, logText)
+
+		res := desktopLogOwnership(root, account, since, now)
+		if len(res.verified) != 0 || len(res.rejected) != 0 {
+			t.Fatalf("aborted scan must return empty verified and rejected, got %+v", res)
+		}
+	})
+}

@@ -229,14 +229,22 @@ func runReleaseGate(args []string) error {
 	if !validReleaseVersion(version) {
 		return fmt.Errorf("release gate: invalid --version %q", version)
 	}
-	// Versions strictly below DefaultManifestV2MinVersion (0.4.23) remain
-	// compatible with historical manifest/v1 servers and do not require the gate.
-	if familyupdate.Newer(familyupdate.DefaultManifestV2MinVersion, version) {
-		return nil
-	}
+	var isV2 bool
 	switch manifestSchema {
 	case "", "v2", familyupdate.ManifestSchemaV2:
+		isV2 = true
+	case "v1", familyupdate.ManifestSchemaV1:
+		isV2 = false
 	default:
+		return fmt.Errorf("release gate blocked: invalid --manifest-schema=%q (expected v1 or v2)", manifestSchema)
+	}
+	isBelowV2Cutoff := familyupdate.Newer(familyupdate.DefaultManifestV2MinVersion, version)
+	if !isV2 {
+		// Only versions strictly below DefaultManifestV2MinVersion (0.4.23) with
+		// explicit manifest/v1 schema are exempt from the server v2 readiness gate.
+		if isBelowV2Cutoff {
+			return nil
+		}
 		return fmt.Errorf("release gate blocked: version %s (>= %s) must be signed with manifest/v2, got --manifest-schema=%q",
 			version, familyupdate.DefaultManifestV2MinVersion, manifestSchema)
 	}
@@ -246,6 +254,6 @@ func runReleaseGate(args []string) error {
 	if serverReady {
 		return nil
 	}
-	return fmt.Errorf("release gate blocked: version %s (>= %s) requires magpie-plus server manifest/v2 verification support before publishing; pass --server-repo <magpie-plus-dir> (or AGY_MAGPIE_SERVER_REPO) to verify server source, or --server-manifest-v2-ready (or AGY_SERVER_MANIFEST_V2_READY=1) after confirming the server upgrade is live",
-		version, familyupdate.DefaultManifestV2MinVersion)
+	return fmt.Errorf("release gate blocked: version %s with manifest/v2 requires magpie-plus server manifest/v2 verification support before publishing; pass --server-repo <magpie-plus-dir> (or AGY_MAGPIE_SERVER_REPO) to verify server source, or --server-manifest-v2-ready (or AGY_SERVER_MANIFEST_V2_READY=1) after confirming the server upgrade is live",
+		version)
 }

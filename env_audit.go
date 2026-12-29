@@ -14,7 +14,10 @@ import (
 
 const maxHostsFileBytes = 4 << 20
 
-var proxyEnvBlocked = errors.New("proxy-env-blocked")
+var (
+	proxyEnvBlocked       = errors.New("proxy-env-blocked")
+	errHostsFileTruncated = errors.New("hosts-file-truncated")
+)
 
 // agyEnvSignIns mirrors magpie-plus/internal/provider/agy_keyring.go.
 // When any of these environment variables is non-empty (ignoring surrounding
@@ -72,8 +75,8 @@ var officialGoogleHosts = []string{
 
 var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
-// winINetProxyConfig represents Windows WinINET per-user proxy settings
-// (HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings).
+// winINetProxyConfig represents Windows WinINET proxy settings (per-user HKCU
+// or machine-level HKLM when ProxySettingsPerUser == 0).
 type winINetProxyConfig struct {
 	ProxyEnable   bool
 	ProxyServer   string
@@ -84,9 +87,11 @@ type winINetProxyConfig struct {
 // transport auditing so unit tests can inject deterministic values with no
 // host side effects.
 type envAuditInput struct {
-	Environ      []string
-	HostsContent []byte
-	WinINet      winINetProxyConfig
+	Environ        []string
+	HostsContent   []byte
+	HostsReadErr   error
+	HostsTruncated bool
+	WinINet        winINetProxyConfig
 }
 
 // envAuditResult summarizes blocking tamper signals and low-risk proxy audit
@@ -148,6 +153,10 @@ func readDefaultHostsFile() ([]byte, error) {
 	if path == "" {
 		return nil, nil
 	}
+	return readHostsFile(path)
+}
+
+func readHostsFile(path string) ([]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -156,23 +165,33 @@ func readDefaultHostsFile() ([]byte, error) {
 		return nil, err
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxHostsFileBytes))
+	data, err := io.ReadAll(io.LimitReader(file, maxHostsFileBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(data) > maxHostsFileBytes {
+		return data[:maxHostsFileBytes], errHostsFileTruncated
 	}
 	return data, nil
 }
 
 // runEnvAudit collects the current process environment, system hosts file, and
 // Windows WinINET proxy configuration (where applicable) and evaluates them.
-// Failures reading hosts or registry keys are tolerated gracefully.
+// Missing hosts files and registry read errors are tolerated; unreadable or
+// oversized hosts files fail closed.
 func runEnvAudit() envAuditResult {
-	hostsContent, _ := hostsFileReader()
+	hostsContent, hostsErr := hostsFileReader()
+	hostsTruncated := errors.Is(hostsErr, errHostsFileTruncated)
+	if hostsTruncated {
+		hostsErr = nil
+	}
 	winINet, _ := winINetProxyProbe()
 	return auditEnvironment(envAuditInput{
-		Environ:      environSource(),
-		HostsContent: hostsContent,
-		WinINet:      winINet,
+		Environ:        environSource(),
+		HostsContent:   hostsContent,
+		HostsReadErr:   hostsErr,
+		HostsTruncated: hostsTruncated,
+		WinINet:        winINet,
 	})
 }
 
@@ -217,6 +236,16 @@ func auditEnvironment(in envAuditInput) envAuditResult {
 		for _, h := range hijacks {
 			res.Reasons = append(res.Reasons, "hosts-hijack:"+h)
 		}
+		res.Blocked = true
+	}
+	if in.HostsTruncated {
+		res.HostsHijacks = append(res.HostsHijacks, "audit-truncated")
+		res.Reasons = append(res.Reasons, "hosts-hijack:audit-truncated")
+		res.Blocked = true
+	}
+	if in.HostsReadErr != nil {
+		res.HostsHijacks = append(res.HostsHijacks, "audit-unreadable")
+		res.Reasons = append(res.Reasons, "hosts-hijack:audit-unreadable")
 		res.Blocked = true
 	}
 
@@ -295,32 +324,59 @@ func auditHostsContent(raw []byte) []string {
 	}
 	var findings []string
 	seen := map[string]bool{}
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 0, 4096), 256<<10)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if idx := strings.IndexByte(line, '#'); idx >= 0 {
-			line = line[:idx]
+	reader := bufio.NewReader(bytes.NewReader(raw))
+	for {
+		line, err := readHostsLine(reader)
+		if len(line) > 0 {
+			auditHostsLine(line, seen, &findings)
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		ipField := fields[0]
-		for _, host := range fields[1:] {
-			normalized := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-			if !slices.Contains(officialGoogleHosts, normalized) {
-				continue
-			}
-			kind := classifyHostsAddr(ipField)
-			entry := normalized + "->" + kind
-			if !seen[entry] {
-				seen[entry] = true
-				findings = append(findings, entry)
-			}
+		if err != nil {
+			break
 		}
 	}
 	return findings
+}
+
+func readHostsLine(reader *bufio.Reader) (string, error) {
+	var buf []byte
+	inComment := false
+	for {
+		chunk, isPrefix, err := reader.ReadLine()
+		if !inComment && len(chunk) > 0 {
+			if idx := bytes.IndexByte(chunk, '#'); idx >= 0 {
+				buf = append(buf, chunk[:idx]...)
+				inComment = true
+			} else {
+				buf = append(buf, chunk...)
+			}
+		}
+		if !isPrefix || err != nil {
+			if len(buf) == 0 {
+				return "", err
+			}
+			return string(buf), err
+		}
+	}
+}
+
+func auditHostsLine(line string, seen map[string]bool, findings *[]string) {
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return
+	}
+	ipField := fields[0]
+	for _, host := range fields[1:] {
+		normalized := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if !slices.Contains(officialGoogleHosts, normalized) {
+			continue
+		}
+		kind := classifyHostsAddr(ipField)
+		entry := normalized + "->" + kind
+		if !seen[entry] {
+			seen[entry] = true
+			*findings = append(*findings, entry)
+		}
+	}
 }
 
 // sanitizeProxySummary removes any embedded userinfo/credentials from a proxy

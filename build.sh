@@ -6,7 +6,7 @@ OUTPUT="${SCRIPT_DIR}/dist"
 UPDATE_PUBLIC_KEY=""
 SIGNING_KEY=""
 ALLOW_UNSIGNED=0
-MANIFEST_SCHEMA="${AGY_MANIFEST_SCHEMA:-v2}"
+MANIFEST_SCHEMA="${AGY_MANIFEST_SCHEMA:-}"
 SERVER_MANIFEST_V2_READY="${AGY_SERVER_MANIFEST_V2_READY:-}"
 SERVER_REPO="${AGY_MAGPIE_SERVER_REPO:-}"
 PLATFORMS=("windows-amd64" "darwin-arm64" "darwin-amd64")
@@ -25,16 +25,33 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-case "$MANIFEST_SCHEMA" in
-  v1|v2|agy-family-usage/manifest/v1|agy-family-usage/manifest/v2) ;;
-  *) echo "Invalid --manifest-schema: ${MANIFEST_SCHEMA} (expected v1 or v2)" >&2; exit 2 ;;
-esac
-
 mkdir -p "$OUTPUT"
 OUTPUT="$(cd "$OUTPUT" && pwd)"
 cd "$SCRIPT_DIR"
 
 VER="$(node -e 'const fs=require("fs");console.log(JSON.parse(fs.readFileSync("plugin.json","utf8")).version)')"
+if [[ -z "$MANIFEST_SCHEMA" ]]; then
+  MANIFEST_SCHEMA="$(node -e '
+    const ver = process.argv[1];
+    const parts = ver.split(".").map((s) => (/^\d+$/.test(s) ? Number.parseInt(s, 10) : -1));
+    const min = [0, 4, 23];
+    let isBelow = false;
+    if (parts.length === 3 && parts.every((n) => Number.isInteger(n) && n >= 0)) {
+      for (let i = 0; i < 3; i++) {
+        if (parts[i] !== min[i]) {
+          isBelow = parts[i] < min[i];
+          break;
+        }
+      }
+    }
+    console.log(isBelow ? "v1" : "v2");
+  ' "$VER")"
+fi
+
+case "$MANIFEST_SCHEMA" in
+  v1|v2|agy-family-usage/manifest/v1|agy-family-usage/manifest/v2) ;;
+  *) echo "Invalid --manifest-schema: ${MANIFEST_SCHEMA} (expected v1 or v2)" >&2; exit 2 ;;
+esac
 if [[ -z "$SIGNING_KEY" && "$ALLOW_UNSIGNED" != "1" ]]; then
   echo "Release builds require --signing-key to generate signed manifest.json artifacts (pass --allow-unsigned only for local development builds)." >&2
   exit 1

@@ -1,0 +1,11 @@
+{
+  "permit": {
+    "code": "6666666666666666",
+    "from": 1798163519000,
+    "fullLedger": false,
+    "historyFrom": 1797558719000,
+    "salt": "5555555555555555555555555555555555555555555555555555555555555555",
+    "until": 1798969046000
+  },
+  "upload": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+}

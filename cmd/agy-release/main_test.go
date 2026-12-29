@@ -155,9 +155,28 @@ func TestReleaseGateManifestV2Readiness(t *testing.T) {
 	t.Setenv("AGY_SERVER_MANIFEST_V2_READY", "")
 	t.Setenv("AGY_MAGPIE_SERVER_REPO", "")
 
-	// 1. Historical version (< 0.4.23) passes without server confirmation.
-	if err := run([]string{"gate", "--version", "0.4.22"}); err != nil {
-		t.Fatalf("expected v0.4.22 to pass release gate without confirmation, got %v", err)
+	// 1. Historical version (< 0.4.23) with explicit manifest/v1 passes without server confirmation.
+	if err := run([]string{"gate", "--version", "0.4.22", "--manifest-schema", "v1"}); err != nil {
+		t.Fatalf("expected v0.4.22 with --manifest-schema v1 to pass release gate without confirmation, got %v", err)
+	}
+	if err := run([]string{"gate", "--version", "0.4.22", "--manifest-schema", familyupdate.ManifestSchemaV1}); err != nil {
+		t.Fatalf("expected v0.4.22 with explicit manifest/v1 URI to pass release gate without confirmation, got %v", err)
+	}
+
+	// 1b. Historical version (< 0.4.23) with v2 (default or explicit) MUST be blocked when server confirmation is missing.
+	if err := run([]string{"gate", "--version", "0.4.22"}); err == nil {
+		t.Fatal("expected v0.4.22 with default v2 schema to be blocked when server manifest/v2 readiness is unconfirmed")
+	}
+	if err := run([]string{"gate", "--version", "0.4.22", "--manifest-schema", "v2"}); err == nil {
+		t.Fatal("expected v0.4.22 with --manifest-schema v2 to be blocked when server manifest/v2 readiness is unconfirmed")
+	}
+	if err := run([]string{"gate", "--version", "0.4.22", "--manifest-schema", familyupdate.ManifestSchemaV2}); err == nil {
+		t.Fatal("expected v0.4.22 with manifest/v2 URI to be blocked when server manifest/v2 readiness is unconfirmed")
+	}
+
+	// 1c. Invalid --manifest-schema is rejected regardless of version.
+	if err := run([]string{"gate", "--version", "0.4.22", "--manifest-schema", "v99"}); err == nil {
+		t.Fatal("expected invalid --manifest-schema v99 to be blocked for v0.4.22")
 	}
 
 	// 2. Version >= 0.4.23 is blocked when server confirmation is missing.
@@ -170,7 +189,7 @@ func TestReleaseGateManifestV2Readiness(t *testing.T) {
 		t.Fatal("expected v0.4.23 with --manifest-schema v1 to be blocked")
 	}
 
-	// 4. Simulated un-upgraded server repo (only manifest/v1) blocks >= 0.4.23 even if ready flag is passed.
+	// 4. Simulated un-upgraded server repo (only manifest/v1) blocks v2 for both 0.4.22 and >= 0.4.23 even if ready flag is passed.
 	oldServer := t.TempDir()
 	oldIntegrityDir := filepath.Join(oldServer, "internal", "family")
 	if err := os.MkdirAll(oldIntegrityDir, 0755); err != nil {
@@ -184,6 +203,9 @@ func manifestSignMessage(client, version, binarySHA256, manifestHash string) []b
 	if err := os.WriteFile(filepath.Join(oldIntegrityDir, "integrity.go"), []byte(oldIntegritySrc), 0644); err != nil {
 		t.Fatal(err)
 	}
+	if err := run([]string{"gate", "--version", "0.4.22", "--manifest-schema", "v2", "--server-repo", oldServer}); err == nil {
+		t.Fatal("expected un-upgraded server repo to block v0.4.22 + v2 release gate")
+	}
 	if err := run([]string{"gate", "--version", "0.4.23", "--server-repo", oldServer}); err == nil {
 		t.Fatal("expected un-upgraded server repo to block v0.4.23 release gate")
 	}
@@ -191,7 +213,7 @@ func manifestSignMessage(client, version, binarySHA256, manifestHash string) []b
 		t.Fatal("expected un-upgraded server repo check not to be bypassed by --server-manifest-v2-ready")
 	}
 
-	// 5. Simulated upgraded server repo with manifest/v2 and 0.4.23 cutoff passes >= 0.4.23.
+	// 5. Simulated upgraded server repo with manifest/v2 and 0.4.23 cutoff passes v2 for 0.4.22 and >= 0.4.23.
 	newServer := t.TempDir()
 	newIntegrityDir := filepath.Join(newServer, "internal", "family")
 	if err := os.MkdirAll(newIntegrityDir, 0755); err != nil {
@@ -206,11 +228,17 @@ func manifestSignMessageV2(client, version, platform, binarySHA256, manifestHash
 	if err := os.WriteFile(filepath.Join(newIntegrityDir, "integrity.go"), []byte(newIntegritySrc), 0644); err != nil {
 		t.Fatal(err)
 	}
+	if err := run([]string{"gate", "--version", "0.4.22", "--manifest-schema", "v2", "--server-repo", newServer}); err != nil {
+		t.Fatalf("expected upgraded server repo to pass v0.4.22 + v2 release gate, got %v", err)
+	}
 	if err := run([]string{"gate", "--version", "0.4.23", "--server-repo", newServer}); err != nil {
 		t.Fatalf("expected upgraded server repo to pass v0.4.23 release gate, got %v", err)
 	}
 
-	// 6. Explicit --server-manifest-v2-ready flag or env passes >= 0.4.23.
+	// 6. Explicit --server-manifest-v2-ready flag or env passes v2 for 0.4.22 and >= 0.4.23.
+	if err := run([]string{"gate", "--version", "0.4.22", "--manifest-schema", "v2", "--server-manifest-v2-ready"}); err != nil {
+		t.Fatalf("expected --server-manifest-v2-ready to pass v0.4.22 + v2 release gate, got %v", err)
+	}
 	if err := run([]string{"gate", "--version", "0.4.23", "--server-manifest-v2-ready"}); err != nil {
 		t.Fatalf("expected --server-manifest-v2-ready to pass v0.4.23 release gate, got %v", err)
 	}
