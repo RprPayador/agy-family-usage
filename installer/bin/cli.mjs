@@ -26,8 +26,8 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { createInflateRaw } from 'node:zlib';
 
-const INSTALLER_VERSION = '0.4.21';
-const DEFAULT_VERSION = '0.4.21';
+const INSTALLER_VERSION = '0.4.22';
+const DEFAULT_VERSION = '0.4.22';
 const DEFAULT_MIRROR_URL = (process.env.AGY_USAGE_MIRROR_URL || '').trim();
 const GITHUB_RELEASE_BASE =
   'https://github.com/RprPayador/agy-family-usage/releases/download';
@@ -54,6 +54,20 @@ const MAX_ZIP_TOTAL_BYTES = 100 * 1024 * 1024;
 // nest per-platform digests under keys such as "windows-amd64", "darwin-arm64",
 // and "darwin-amd64".
 const KNOWN_RELEASES = Object.freeze({
+  '0.4.22': {
+    'windows-amd64': {
+      sha256: '6b5345fe1f77ac97c60d2dff37c69cf74296f54f9115282f9f94f216b1fb68f5',
+      size: 5160949,
+    },
+    'darwin-arm64': {
+      sha256: '720ca99fd0c88f9d727d25f2062f460ca19e409505112ec0a9802dbb5e89ac4d',
+      size: 4858832,
+    },
+    'darwin-amd64': {
+      sha256: '5a5480cbc3eae50e8c849617eb3d7d32d27ecde671aafbf1ad3c0eb5f84c5755',
+      size: 5117978,
+    },
+  },
   '0.4.21': {
     'windows-amd64': {
       sha256: 'bd0b054aff667bdce4bb8da4b6ed0ee80b4905230a3cabb8cf5047268765eb3e',
@@ -368,7 +382,7 @@ function parseArgs(argv) {
     throw new Error(`无效的 --source 值: ${opts.source}（仅支持 auto | github | mirror）`);
   }
   if (!/^\d+\.\d+\.\d+$/.test(opts.version)) {
-    throw new Error(`无效的版本号格式: ${opts.version}（应为如 0.4.21）`);
+    throw new Error(`无效的版本号格式: ${opts.version}（应为如 0.4.22）`);
   }
   opts.mirror = opts.mirror.trim().replace(/\/+$/, '');
   if (opts.mirror) {

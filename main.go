@@ -15,7 +15,7 @@ import (
 
 const clientKind = "agy"
 
-var version = "0.4.21"
+var version = "0.4.22"
 var releasePublicKey string
 
 func (dirs paths) engine() familyupdate.Engine {
