@@ -232,7 +232,7 @@ func scanCLILog(path, login string) (ids []string, valid bool, authConflict bool
 	if login == "" {
 		return nil, false, false
 	}
-	file, err := os.Open(path)
+	file, err := openRegularLogFile(path)
 	if err != nil {
 		return nil, false, false
 	}
@@ -316,6 +316,23 @@ func scanCLILog(path, login string) (ids []string, valid bool, authConflict bool
 func isRegularDir(path string) bool {
 	info, err := os.Lstat(path)
 	return err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0
+}
+
+func isRegularDirPath(base string, parts ...string) bool {
+	if !isRegularDir(base) {
+		return false
+	}
+	cur := base
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+		cur = filepath.Join(cur, part)
+		if !isRegularDir(cur) {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizedPathKey(path string) string {
@@ -446,17 +463,24 @@ func (dirs paths) cliDirsWithDiag(since time.Time) ([]string, int) {
 		if !localPath(t3Base) {
 			continue
 		}
+		t3Base = filepath.Clean(t3Base)
+		if !isRegularDir(t3Base) {
+			continue
+		}
 		for _, sub := range []string{"userdata", "dev"} {
+			if !isRegularDirPath(t3Base, sub, "providers", "antigravity") {
+				continue
+			}
 			provRoot := filepath.Join(t3Base, sub, "providers", "antigravity")
 			entries, _ := os.ReadDir(provRoot)
 			for _, entry := range entries {
 				if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 					continue
 				}
-				slot := filepath.Join(provRoot, entry.Name(), "antigravity-acp")
-				if !isRegularDir(slot) {
+				if !isRegularDirPath(provRoot, entry.Name(), "antigravity-acp") {
 					continue
 				}
+				slot := filepath.Join(provRoot, entry.Name(), "antigravity-acp")
 				addFixed(slot)
 			}
 		}
@@ -2382,6 +2406,7 @@ func desktopLogEventAccepts(event time.Time, row call) bool {
 
 type desktopLogResult struct {
 	verified         map[string]time.Time
+	rejected         map[string]bool
 	vscodeIDs        map[string]bool
 	confirmedSelfIDs map[string]bool
 	usedDefaultTrust bool
@@ -3059,8 +3084,16 @@ func desktopLogOwnership(root, login string, since, now time.Time) desktopLogRes
 	seen := map[string]time.Time{}
 	mergeLogEventTimes(seen, scan.defaultTrusted)
 	mergeLogEventTimes(seen, scan.confirmedSelf)
+	var rejected map[string]bool
+	if len(scan.rejected) > 0 {
+		rejected = scan.rejected
+		for id := range rejected {
+			delete(seen, id)
+		}
+	}
 	return desktopLogResult{
 		verified: seen,
+		rejected: rejected,
 	}
 }
 
@@ -3190,6 +3223,9 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 		}
 	}
 	for _, dir := range sources {
+		if !isRegularDirPath(dir, "log") {
+			continue
+		}
 		folder := filepath.Join(dir, "log")
 		logs, _ := os.ReadDir(folder)
 		for _, file := range logs {
@@ -3236,8 +3272,8 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 				skips["scan-timeout"]++
 				return nil, skips, nil
 			}
-			info, err := os.Stat(src.dir)
-			if err != nil || !info.IsDir() {
+			srcDir := filepath.Clean(src.dir)
+			if !isRegularDirPath(filepath.Dir(srcDir), filepath.Base(srcDir)) {
 				continue
 			}
 			sources = append(sources, src.dir)
@@ -3249,6 +3285,11 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 					confirmedSelfIDs: map[string]bool{},
 				}
 				res := desktopLogOwnership(src.root, login, since, now)
+				for id := range res.rejected {
+					if id != "" {
+						rejectedIDs[id] = true
+					}
+				}
 				mergeLogEventTimes(combined.verified, res.verified)
 				if src.vscodeHub {
 					hubRes, hubRejected := dirs.vscodeHubLogOwnership(ctx, src.dir, login, since, now)
