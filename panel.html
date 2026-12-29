@@ -534,6 +534,24 @@ ol#members > li.is-you {
   min-width: 0;
 }
 .mem-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none }
+.mem-presence {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--mute);
+  white-space: nowrap;
+}
+.mem-presence-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+  flex: none;
+  background: var(--tone-5);
+}
+.mem-presence-dot.online { background: var(--good) }
+.mem-presence-dot.offline { background: var(--tone-5) }
 .mem-ident strong { font-size: 13px; font-weight: 600; color: var(--text) }
 .mem-nums {
   display: inline-flex;
@@ -1032,6 +1050,15 @@ function showDate(time, clockOnly = false) {
   const date = new Date(time);
   const day = `${two(date.getMonth() + 1)}/${two(date.getDate())}`;
   return (clockOnly ? "" : day + " ") + `${two(date.getHours())}:${two(date.getMinutes())}`;
+}
+function formatRelativeTime(ts, now) {
+  if (!validTime(ts)) return "";
+  const refNow = validTime(now) ? now : Date.now();
+  const diff = Math.max(0, refNow - ts);
+  if (diff < minute) return "刚刚";
+  if (diff < hour) return `${Math.floor(diff / minute)} 分钟前`;
+  if (diff < 24 * hour) return `${Math.floor(diff / hour)} 小时前`;
+  return `${Math.floor(diff / (24 * hour))} 天前`;
 }
 function formatCountdown(reset, now) {
   if (!validTime(reset)) return "未触发重置";
@@ -1999,29 +2026,51 @@ function renderFamilyTrendChart(host, family, pool, colorMap) {
     body.append(xAxis);
 
     // Colored Member Heartbeat Strip (aligned 1:1 with chart time span; sleep gaps stay blank)
+    // Decoupled from buildFamilyStackedData so non-viewOnly zero-spend / evidence members remain visible.
     const span = Math.max(1, last - first);
-    const cycleStart = validTime(pool.start) ? pool.start : (validTime(pool.reset) ? pool.reset - week : 0);
+    const poolStart = validTime(pool?.start) ? pool.start : 0;
+    const hbMembers = list(family?.members).filter(m => !m.viewOnly);
     const events = [];
-    for (const m of members) {
-      if (m.pts.length) {
-        for (let i = 0; i < m.pts.length; i++) {
-          const p = m.pts[i];
-          const delta = numeric(p.deltaUsd) ? p.deltaUsd : (i > 0 ? Math.max(0, p.usd - m.pts[i - 1].usd) : 0);
-          if (m.isBuckets) {
-            if (!(delta > 1e-4)) continue;
-          } else if (i === 0 && m.pts.length > 1 && p.usd === 0 && cycleStart > 0 && Math.abs(p.at - cycleStart) < minute) {
-            continue;
-          }
-          events.push({ at: p.at, color: m.color, strong: delta > 0.5 });
+    for (let idx = 0; idx < hbMembers.length; idx++) {
+      const m = hbMembers[idx];
+      const mColor = colorMap.get(m) || memberPalette[idx % memberPalette.length];
+      const use = list(m.usage).find(u => u.pool === pool.name);
+      const ev = use ? pricedAmount(use) : null;
+      const totalUsd = ev && Number.isFinite(ev.amount) && ev.amount > 0 ? ev.amount : 0;
+      const rawPts = list(use?.timeline)
+        .filter(p => validTime(p.at) && (!poolStart || p.at >= poolStart))
+        .sort((a, b) => a.at - b.at)
+        .map(p => ({ at: p.at, usd: Math.max(0, numeric(p.usd) ? p.usd : 0), deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0 }));
+      let run = 0;
+      for (const p of rawPts) {
+        if (p.usd < run) p.usd = run;
+        else run = p.usd;
+      }
+      if (rawPts.length) {
+        for (let i = 0; i < rawPts.length; i++) {
+          const p = rawPts[i];
+          const delta = numeric(p.deltaUsd) && p.deltaUsd > 0
+            ? p.deltaUsd
+            : (i > 0 ? Math.max(0, p.usd - rawPts[i - 1].usd) : (totalUsd > 0 ? p.usd : 0));
+          if (!(delta > 1e-4)) continue;
+          events.push({ at: p.at, color: mColor, strong: delta > 0.5 });
         }
-      } else if (validTime(m.at)) {
-        events.push({ at: m.at, color: m.color, strong: m.totalUsd > 0.5 });
+      } else if (validTime(use?.at)) {
+        events.push({ at: use.at, color: mColor, strong: totalUsd > 0.5 });
+      }
+      if (validTime(m.lastSeen) && m.lastSeen >= first && m.lastSeen <= last) {
+        events.push({
+          at: m.lastSeen,
+          color: mColor,
+          strong: false,
+          evidence: m.clientState === "evidence" || totalUsd <= 0
+        });
       }
     }
     if (events.length || obs.length) {
       const hb = make("div", "", "heartbeat-strip");
       const hbH = make("div", "", "heartbeat-head");
-      hbH.append(make("span", members.length > 1 ? "成员采样心跳（留白 = 休眠无新采样）" : "采样心跳（留白 = 休眠无新采样）"), make("span", `${showDate(first)} → ${showDate(last)}`));
+      hbH.append(make("span", hbMembers.length > 1 ? "成员采样心跳（留白 = 休眠无新采样）" : "采样心跳（留白 = 休眠无新采样）"), make("span", `${showDate(first)} → ${showDate(last)}`));
       hb.append(hbH);
       const hbStage = make("div", "", "heartbeat-stage");
       hb.append(hbStage);
@@ -2046,11 +2095,19 @@ function renderFamilyTrendChart(host, family, pool, colorMap) {
           if (bin.members.size > 0) {
             const items = [...bin.members.values()], cnt = items.length;
             const gapY = cnt > 1 ? 0.9 : 0;
-            const segH = cnt === 1 ? (items[0].strong ? 10.5 : 6.5) : Math.max(2.2, (BH - 2 - gapY * (cnt - 1)) / cnt);
+            const segH = cnt === 1 ? (items[0].strong ? 10.5 : (items[0].evidence ? 5.5 : 6.5)) : Math.max(2.2, (BH - 2 - gapY * (cnt - 1)) / cnt);
             let curB = BH - 1;
             for (const it of items) {
               const y = Math.max(0.5, curB - segH);
-              svgEl(hbSvg, "rect", { x: x.toFixed(1), y: y.toFixed(1), width: barW.toFixed(1), height: (curB - y).toFixed(1), rx: 0.7, fill: it.color, opacity: it.strong ? "0.92" : "0.68" });
+              svgEl(hbSvg, "rect", {
+                x: x.toFixed(1),
+                y: y.toFixed(1),
+                width: barW.toFixed(1),
+                height: (curB - y).toFixed(1),
+                rx: 0.7,
+                fill: it.color,
+                opacity: it.strong ? "0.92" : (it.evidence ? "0.58" : "0.68")
+              });
               curB = y - gapY;
             }
           } else if (bin.hasObs) {
@@ -2294,8 +2351,32 @@ function drawMember(member, family, pools, colorMap, activePoolName, now) {
     if (validTime(part.at)) detail.title = `上报 ${showDate(part.at)}`;
     details.append(detail);
   }
+  const clientState = typeof member.clientState === "string" ? member.clientState.trim() : "";
+  const hasLastSeen = validTime(member.lastSeen);
+  const hasPresenceMeta = !member.viewOnly && (typeof member.online === "boolean" || hasLastSeen || clientState !== "");
+  const isOnline = member.online === true;
+  const isOffline = member.online === false || (typeof member.online !== "boolean" && clientState === "offline");
+  const isEvidence = !member.viewOnly && (clientState === "evidence" || (isOnline && !usage.length));
+  const seenRel = hasLastSeen ? formatRelativeTime(member.lastSeen, now) : "";
+  const seenExact = hasLastSeen ? showDate(member.lastSeen) : "";
+
   if (member.viewOnly) details.append(make("small", "无需上报"));
-  else if (!usage.length) details.append(make("small", "本周暂无上报"));
+  else if (!usage.length) {
+    if (isEvidence) {
+      const msg = isOffline
+        ? (seenRel ? `离线 · 待核验 · 最后心跳 ${seenRel}` : "离线 · 待核验")
+        : (seenRel ? `在线 · 待核验 · 最近心跳 ${seenRel}` : "在线 · 待核验");
+      const evSmall = make("small", msg);
+      if (seenExact) evSmall.title = seenExact;
+      details.append(evSmall);
+    } else if (hasPresenceMeta && isOffline) {
+      const offSmall = make("small", seenRel ? `离线 · 最后心跳 ${seenRel}` : "离线 · 本周暂无上报");
+      if (seenExact) offSmall.title = seenExact;
+      details.append(offSmall);
+    } else {
+      details.append(make("small", "本周暂无上报"));
+    }
+  }
 
   // Primary pool usage for cumulative bar & mini timeline
   const focusPool = pools.find(p => p.name === activePoolName) || pools[0] || null;
@@ -2312,6 +2393,23 @@ function drawMember(member, family, pools, colorMap, activePoolName, now) {
   const nameEl = make("strong", member.name);
   ident.append(nameEl);
   if (member.you) ident.append(make("span", "我", "tag"));
+  if (hasPresenceMeta) {
+    const presence = make("span", "", "mem-presence" + (isOnline ? " is-online" : (isOffline ? " is-offline" : "")));
+    const pDot = make("i", "", "mem-presence-dot" + (isOnline ? " online" : (isOffline ? " offline" : "")));
+    pDot.setAttribute("aria-hidden", "true");
+    presence.append(pDot);
+    const pLabel = isOnline
+      ? (seenRel || "在线")
+      : (isOffline ? (seenRel ? `离线 · ${seenRel}` : "离线") : seenRel);
+    if (pLabel) presence.append(make("span", pLabel));
+    if (seenExact) presence.title = seenExact;
+    ident.append(presence);
+  }
+  if (isEvidence) {
+    const evTag = make("span", isOffline ? "离线 · 待核验" : "在线 · 待核验", isOffline ? "tag" : "tag good");
+    if (seenExact) evTag.title = seenExact;
+    ident.append(evTag);
+  }
   if (softLimit) {
     ident.append(make("span", softLimit.over ? `超限 · ${softLimit.shortTag}` : softLimit.shortTag, "tag " + (softLimit.over ? "danger" : "warning")));
   }
