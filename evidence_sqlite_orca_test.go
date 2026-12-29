@@ -844,3 +844,225 @@ func TestStepsSnapshotInconsistentAfterMaxAttemptsPropagatesDiagAndPartial(t *te
 		t.Fatalf("expected personal.go live window Partial=true, got %+v", live)
 	}
 }
+
+func TestCLIDirsDefaultLimitsRaisedTo2048(t *testing.T) {
+	if maxCLISessionDirs != 2048 {
+		t.Fatalf("expected default maxCLISessionDirs=2048, got %d", maxCLISessionDirs)
+	}
+	if maxConversationDBFiles != 2048 {
+		t.Fatalf("expected default maxConversationDBFiles=2048, got %d", maxConversationDBFiles)
+	}
+	if maxStepDBCacheEntries != 2048 {
+		t.Fatalf("expected default maxStepDBCacheEntries=2048, got %d", maxStepDBCacheEntries)
+	}
+}
+
+func TestCLIDirsFixedPriorityNoT3StarvationAndActiveSlotSorting(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	since := now.Add(-24 * time.Hour)
+
+	t.Run("over_256_orca_slots_default_limit_and_t3_preserved", func(t *testing.T) {
+		dirs := testPaths(t)
+		t3Home := t.TempDir()
+		t.Setenv("T3CODE_HOME", t3Home)
+		t.Setenv("ORCA_USER_DATA_PATH", filepath.Join(dirs.roaming, "ORCA"))
+
+		orcaBase := filepath.Join(dirs.roaming, "orca")
+		orcaAgyACP := filepath.Join(orcaBase, "antigravity-agy-chat", "antigravity-acp")
+		orcaChatACP := filepath.Join(orcaBase, "antigravity-chat", "antigravity-acp")
+		t3ACP := filepath.Join(t3Home, "userdata", "providers", "antigravity", "default", "antigravity-acp")
+		for _, dir := range []string{orcaAgyACP, orcaChatACP, t3ACP} {
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		const slotCount = 270
+		sessionsRoot := filepath.Join(orcaBase, "agy-sessions")
+		for i := range slotCount {
+			slot := filepath.Join(sessionsRoot, "slot-"+strconv.Itoa(1000+i))
+			if err := os.MkdirAll(slot, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Symlinked slot must be rejected and not counted.
+		symlinkSlot := filepath.Join(sessionsRoot, "slot-symlink-rejected")
+		symlinkTarget := t.TempDir()
+		symlinkCreated := os.Symlink(symlinkTarget, symlinkSlot) == nil
+
+		got, truncated := dirs.cliDirsWithDiag(since)
+		if truncated != 0 {
+			t.Fatalf("expected truncated=0 under default limit 2048 with %d slots, got %d", slotCount, truncated)
+		}
+		// 2 default CLI/ACP + 2 Orca canonical ACP + 1 T3 Code + 270 dynamic slots = 275.
+		wantTotal := 5 + slotCount
+		if len(got) != wantTotal {
+			t.Fatalf("expected %d cliDirs, got %d", wantTotal, len(got))
+		}
+		// Fixed dirs (including Orca canonical ACP and T3 Code) must appear in the fixed prefix.
+		fixedPrefix := got[:5]
+		for _, wantFixed := range []string{orcaAgyACP, orcaChatACP, t3ACP} {
+			if !slices.ContainsFunc(fixedPrefix, func(p string) bool { return pathEqual(p, wantFixed) }) {
+				t.Fatalf("expected fixed dir %q in prefix %v", wantFixed, fixedPrefix)
+			}
+		}
+		if symlinkCreated && slices.ContainsFunc(got, func(p string) bool { return pathEqual(p, symlinkSlot) }) {
+			t.Fatalf("expected symlink slot %q to be rejected", symlinkSlot)
+		}
+	})
+
+	t.Run("small_limit_keeps_fixed_t3_and_newest_active_slots", func(t *testing.T) {
+		orig := maxCLISessionDirs
+		maxCLISessionDirs = 8 // 5 fixed (2 default + 2 Orca ACP + 1 T3 Code) + 3 dynamic
+		t.Cleanup(func() { maxCLISessionDirs = orig })
+
+		dirs := testPaths(t)
+		t3Home := t.TempDir()
+		t.Setenv("T3CODE_HOME", t3Home)
+
+		orcaBase := filepath.Join(dirs.roaming, "orca")
+		orcaAgyACP := filepath.Join(orcaBase, "antigravity-agy-chat", "antigravity-acp")
+		orcaChatACP := filepath.Join(orcaBase, "antigravity-chat", "antigravity-acp")
+		t3ACP := filepath.Join(t3Home, "userdata", "providers", "antigravity", "default", "antigravity-acp")
+		for _, dir := range []string{orcaAgyACP, orcaChatACP, t3ACP} {
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		sessionsRoot := filepath.Join(orcaBase, "agy-sessions")
+		oldTime := since.Add(-48 * time.Hour)
+		for i := range 7 {
+			slot := filepath.Join(sessionsRoot, "aaa-old-"+strconv.Itoa(i))
+			if err := os.MkdirAll(slot, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(slot, oldTime, oldTime); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Three lexicographically late slots whose activity comes from log, .db, and -wal mtime.
+		slotLog := filepath.Join(sessionsRoot, "zzz-active-log")
+		slotDB := filepath.Join(sessionsRoot, "zzz-active-db")
+		slotWAL := filepath.Join(sessionsRoot, "zzz-active-wal")
+
+		if err := os.MkdirAll(filepath.Join(slotLog, "log"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		logFile := filepath.Join(slotLog, "log", "acp-server-20261228_100000-1.log")
+		if err := os.WriteFile(logFile, []byte("ok\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		tLog := now.Add(-30 * time.Minute)
+		_ = os.Chtimes(logFile, tLog, tLog)
+		_ = os.Chtimes(filepath.Join(slotLog, "log"), oldTime, oldTime)
+		_ = os.Chtimes(slotLog, oldTime, oldTime)
+
+		if err := os.MkdirAll(filepath.Join(slotDB, "conversations"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		dbFile := filepath.Join(slotDB, "conversations", "conv.db")
+		if err := os.WriteFile(dbFile, []byte("db"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		tDB := now.Add(-20 * time.Minute)
+		_ = os.Chtimes(dbFile, tDB, tDB)
+		_ = os.Chtimes(filepath.Join(slotDB, "conversations"), oldTime, oldTime)
+		_ = os.Chtimes(slotDB, oldTime, oldTime)
+
+		if err := os.MkdirAll(filepath.Join(slotWAL, "conversations"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		walFile := filepath.Join(slotWAL, "conversations", "conv.db-wal")
+		if err := os.WriteFile(walFile, []byte("wal"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		tWAL := now.Add(-10 * time.Minute)
+		_ = os.Chtimes(walFile, tWAL, tWAL)
+		_ = os.Chtimes(filepath.Join(slotWAL, "conversations"), oldTime, oldTime)
+		_ = os.Chtimes(slotWAL, oldTime, oldTime)
+
+		got, truncated := dirs.cliDirsWithDiag(since)
+		if len(got) != 8 || truncated != 7 {
+			t.Fatalf("expected len=8 truncated=7, got len=%d truncated=%d dirs=%v", len(got), truncated, got)
+		}
+		for _, wantFixed := range []string{orcaAgyACP, orcaChatACP, t3ACP} {
+			if !slices.ContainsFunc(got[:5], func(p string) bool { return pathEqual(p, wantFixed) }) {
+				t.Fatalf("expected fixed dir %q preserved under small cap, got %v", wantFixed, got[:5])
+			}
+		}
+		dynamicGot := got[5:]
+		wantDynamic := []string{slotWAL, slotDB, slotLog}
+		for i, want := range wantDynamic {
+			if !pathEqual(dynamicGot[i], want) {
+				t.Fatalf("expected dynamic[%d]=%q, got %v", i, want, dynamicGot)
+			}
+		}
+	})
+}
+
+func TestCLIDirLimitPropagatesDiagAndPartialInSyncAndPersonal(t *testing.T) {
+	globalStepDBCache.clear()
+	orig := maxCLISessionDirs
+	maxCLISessionDirs = 4 // 2 default CLI/ACP + 2 dynamic slots
+	t.Cleanup(func() { maxCLISessionDirs = orig })
+
+	now := time.Now().Truncate(time.Second)
+	dirs, member, _ := joinedPanel(t, now)
+	base := now.Truncate(5 * time.Minute).Add(-15 * time.Minute)
+	since := now.Add(-time.Hour)
+
+	sessionsRoot := filepath.Join(dirs.home, ".orca", "agy-sessions")
+	oldTime := since.Add(-48 * time.Hour)
+	for i := range 3 {
+		slot := filepath.Join(sessionsRoot, "aaa-old-slot-"+strconv.Itoa(i))
+		if err := os.MkdirAll(slot, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(slot, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	recent1 := filepath.Join(sessionsRoot, "zzz-recent-1")
+	recent2 := filepath.Join(sessionsRoot, "zzz-recent-2")
+	writeLog(t, recent1, account, "resp-clilimit-0001")
+	writeStep(t, recent1, "conv-1", "resp-clilimit-0001", "gemini-4-neon-d", base, tokens{Input: 1000, Output: 200})
+	writeLog(t, recent2, account, "resp-clilimit-0002")
+	writeStep(t, recent2, "conv-2", "resp-clilimit-0002", "gemini-4-carbon-d", base.Add(time.Minute), tokens{Input: 1500, Output: 300})
+
+	// 1. evidenceWithConflicts keeps the 2 recent slots and records skips["cli-dir-limit"]=3.
+	calls, skips, _ := dirs.evidenceWithConflicts(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 calls from recent slots, got %+v", calls)
+	}
+	if skips["cli-dir-limit"] != 3 {
+		t.Fatalf("expected skips[cli-dir-limit]=3, got %+v", skips)
+	}
+	if len(skips) != 1 {
+		t.Fatalf("expected only cli-dir-limit skip key, got %+v", skips)
+	}
+
+	// 2. member.go syncRun propagates skip and marks Partial=true.
+	status := dirs.syncRun(false)
+	if status.State != "sent" {
+		t.Fatalf("expected sent state, got %+v", status)
+	}
+	if status.Skipped["cli-dir-limit"] != 3 {
+		t.Fatalf("expected Skipped[cli-dir-limit]=3, got %+v", status.Skipped)
+	}
+	panel := dirs.panelStatus()
+	if len(panel.Personal) != 1 || !panel.Personal[0].Partial {
+		t.Fatalf("expected member.go personal sample Partial=true, got %+v", panel.Personal)
+	}
+
+	// 3. personal.go scanPersonalReadOnly also marks Partial=true.
+	_ = os.Remove(filepath.Join(dirs.data, personalFile))
+	_ = os.Remove(filepath.Join(dirs.data, personalViewFile))
+	live := dirs.scanPersonalReadOnly(t.Context(), member, account, panel.Report, nil, now.UnixMilli())
+	if len(live) != 1 || !live[0].Partial {
+		t.Fatalf("expected personal.go live window Partial=true, got %+v", live)
+	}
+}

@@ -63,7 +63,7 @@ const (
 	maxVerifiedCalls          = 100000
 	maxGenMetadataRow         = 33554432
 	stepsMaxAttempts          = 3
-	maxStepDBCacheEntries     = 512
+	maxStepDBCacheEntries     = 2048
 	stepTempDirPrefix         = "agy-steps-"
 	stepTempRemoveMaxAttempts = 5
 	stepTempDirMaxAge         = 30 * time.Minute
@@ -73,8 +73,8 @@ const (
 // SQLite conversation scanning budgets (variables so unit tests can exercise
 // limits with small fixtures).
 var (
-	maxCLISessionDirs        = 256
-	maxConversationDBFiles   = 512
+	maxCLISessionDirs        = 2048
+	maxConversationDBFiles   = 2048
 	maxConversationDBBytes   = int64(256 << 20)
 	maxConversationStepsRows = 50000
 	maxGenMetadataTotalBytes = int64(64 << 20)
@@ -302,15 +302,66 @@ func isRegularDir(path string) bool {
 	return err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0
 }
 
-func (dirs paths) cliDirs() []string {
-	gemini := filepath.Join(dirs.home, ".gemini")
-	all := []string{filepath.Join(gemini, "antigravity-cli"), filepath.Join(gemini, "antigravity-acp")}
-	addUnique := func(slot string) {
-		if len(all) >= maxCLISessionDirs {
-			return
+func normalizedPathKey(path string) string {
+	cleaned := filepath.Clean(path)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+func cliSlotActivityMod(slot string, dirMod time.Time) time.Time {
+	latest := dirMod
+	logDir := filepath.Join(slot, "log")
+	if isRegularDir(logDir) {
+		entries, _ := os.ReadDir(logDir)
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() || !processName.MatchString(entry.Name()) {
+				continue
+			}
+			info, err := os.Lstat(filepath.Join(logDir, entry.Name()))
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if info.ModTime().After(latest) {
+				latest = info.ModTime()
+			}
 		}
-		if !slices.ContainsFunc(all, func(other string) bool { return pathEqual(slot, other) }) {
-			all = append(all, slot)
+	}
+	convDir := filepath.Join(slot, "conversations")
+	if isRegularDir(convDir) {
+		entries, _ := os.ReadDir(convDir)
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasSuffix(name, ".db") && !strings.HasSuffix(name, "-wal") {
+				continue
+			}
+			info, err := os.Lstat(filepath.Join(convDir, name))
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if info.ModTime().After(latest) {
+				latest = info.ModTime()
+			}
+		}
+	}
+	return latest
+}
+
+func (dirs paths) cliDirs() []string {
+	found, _ := dirs.cliDirsWithDiag(time.Time{})
+	return found
+}
+
+func (dirs paths) cliDirsWithDiag(since time.Time) ([]string, int) {
+	gemini := filepath.Join(dirs.home, ".gemini")
+	fixed := []string{filepath.Join(gemini, "antigravity-cli"), filepath.Join(gemini, "antigravity-acp")}
+	addFixed := func(slot string) {
+		if !slices.ContainsFunc(fixed, func(other string) bool { return pathEqual(slot, other) }) {
+			fixed = append(fixed, slot)
 		}
 	}
 	roots := []string{filepath.Join(gemini, "sessions")}
@@ -349,23 +400,7 @@ func (dirs paths) cliDirs() []string {
 			if !isRegularDir(acpDir) {
 				continue
 			}
-			addUnique(acpDir)
-		}
-	}
-	for index, root := range roots {
-		entries, _ := os.ReadDir(root)
-		for _, entry := range entries {
-			if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
-				continue
-			}
-			slot := filepath.Join(root, entry.Name())
-			if index == 0 {
-				info, err := os.Stat(filepath.Join(slot, "brain"))
-				if err != nil || !info.IsDir() {
-					continue
-				}
-			}
-			addUnique(slot)
+			addFixed(acpDir)
 		}
 	}
 	for _, t3Base := range []string{os.Getenv("T3CODE_HOME"), filepath.Join(dirs.home, ".t3")} {
@@ -383,11 +418,80 @@ func (dirs paths) cliDirs() []string {
 				if !isRegularDir(slot) {
 					continue
 				}
-				addUnique(slot)
+				addFixed(slot)
 			}
 		}
 	}
-	return all
+
+	type cliSlotCandidate struct {
+		path        string
+		activityMod time.Time
+	}
+	var dynamic []cliSlotCandidate
+	for index, root := range roots {
+		entries, _ := os.ReadDir(root)
+		for _, entry := range entries {
+			if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			slot := filepath.Join(root, entry.Name())
+			info, err := os.Lstat(slot)
+			if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			if index == 0 {
+				brainInfo, brainErr := os.Stat(filepath.Join(slot, "brain"))
+				if brainErr != nil || !brainInfo.IsDir() {
+					continue
+				}
+			}
+			if slices.ContainsFunc(fixed, func(other string) bool { return pathEqual(slot, other) }) {
+				continue
+			}
+			if slices.ContainsFunc(dynamic, func(other cliSlotCandidate) bool { return pathEqual(slot, other.path) }) {
+				continue
+			}
+			dynamic = append(dynamic, cliSlotCandidate{
+				path:        slot,
+				activityMod: cliSlotActivityMod(slot, info.ModTime()),
+			})
+		}
+	}
+
+	slices.SortFunc(dynamic, func(a, b cliSlotCandidate) int {
+		if !since.IsZero() {
+			aRecent := !a.activityMod.Before(since)
+			bRecent := !b.activityMod.Before(since)
+			if aRecent != bRecent {
+				if aRecent {
+					return -1
+				}
+				return 1
+			}
+		}
+		if !a.activityMod.Equal(b.activityMod) {
+			if a.activityMod.After(b.activityMod) {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(normalizedPathKey(a.path), normalizedPathKey(b.path))
+	})
+
+	all := make([]string, 0, len(fixed)+len(dynamic))
+	all = append(all, fixed...)
+	for _, cand := range dynamic {
+		all = append(all, cand.path)
+	}
+	limit := maxCLISessionDirs
+	if limit < 0 {
+		limit = 0
+	}
+	if len(all) > limit {
+		truncated := len(all) - limit
+		return all[:limit], truncated
+	}
+	return all, 0
 }
 
 func walk(raw []byte, visit func(int, uint64, []byte)) bool {
@@ -2246,7 +2350,11 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 		if detectEnvSignInOverride(environSource()) != "" {
 			skips["env-signin-override"]++
 		} else {
-			sources = dirs.cliDirs()
+			var truncated int
+			sources, truncated = dirs.cliDirsWithDiag(since)
+			if truncated > 0 {
+				skips["cli-dir-limit"] += truncated
+			}
 		}
 	}
 	for _, dir := range sources {
@@ -2307,11 +2415,17 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 	}
 	anchorProofs := book.proofsFor(login)
 	found := map[string]call{}
-	dbFilesScanned := 0
+	type dbCandidate struct {
+		dir       string
+		path      string
+		latestMod time.Time
+	}
+	var dbCandidates []dbCandidate
 	for _, dir := range sources {
-		desktopRoot, isDesktop := desktopRoots[dir]
-		dl := desktopLogs[dir]
 		folder := filepath.Join(dir, "conversations")
+		if !isRegularDir(folder) {
+			continue
+		}
 		files, _ := os.ReadDir(folder)
 		for _, file := range files {
 			if ctx.Err() != nil {
@@ -2320,71 +2434,103 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 			if !file.Type().IsRegular() || !strings.HasSuffix(file.Name(), ".db") {
 				continue
 			}
-			if dbFilesScanned >= maxConversationDBFiles {
-				skips["db-limit"]++
+			path := filepath.Join(folder, file.Name())
+			_, latestMod, err := statStepDBFn(path)
+			if err != nil {
+				skips["db-read-error"]++
 				continue
 			}
-			dbFilesScanned++
-			accept := func(row call) bool {
-				if owner, exists := owners[row.ID]; exists {
-					if owner == dir {
-						return true
-					}
-					skips["foreign-owner"]++
-					if owner != "" && row.ID != "" {
-						rejectedIDs[row.ID] = true
-					}
-					return false
+			if latestMod.Before(since) {
+				continue
+			}
+			dbCandidates = append(dbCandidates, dbCandidate{
+				dir:       dir,
+				path:      path,
+				latestMod: latestMod,
+			})
+		}
+	}
+	slices.SortFunc(dbCandidates, func(a, b dbCandidate) int {
+		if !a.latestMod.Equal(b.latestMod) {
+			if a.latestMod.After(b.latestMod) {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(normalizedPathKey(a.path), normalizedPathKey(b.path))
+	})
+	dbFilesScanned := 0
+	for _, cand := range dbCandidates {
+		if ctx.Err() != nil {
+			return nil, skips, nil
+		}
+		if dbFilesScanned >= maxConversationDBFiles {
+			skips["db-limit"]++
+			continue
+		}
+		dbFilesScanned++
+		dir := cand.dir
+		desktopRoot, isDesktop := desktopRoots[dir]
+		dl := desktopLogs[dir]
+		accept := func(row call) bool {
+			if owner, exists := owners[row.ID]; exists {
+				if owner == dir {
+					return true
 				}
-				if isDesktop {
-					response := digest(row.ID)
-					if anchorProofs[response].accepts(response, login, row) {
-						return true
-					}
-					if event, inLog := dl.verified[row.ID]; inLog && desktopLogEventAccepts(event, row) {
-						return true
-					}
+				skips["foreign-owner"]++
+				if owner != "" && row.ID != "" {
+					rejectedIDs[row.ID] = true
 				}
-				skips["unverified-conversation"]++
 				return false
 			}
-			rows, diag, err := stepsWithDiag(ctx, filepath.Join(folder, file.Name()), since, now, accept)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, skips, nil
+			if isDesktop {
+				response := digest(row.ID)
+				if anchorProofs[response].accepts(response, login, row) {
+					return true
 				}
-				if errors.Is(err, context.DeadlineExceeded) {
-					skips["db-timeout"]++
-				} else {
-					skips["db-read-error"]++
+				if event, inLog := dl.verified[row.ID]; inLog && desktopLogEventAccepts(event, row) {
+					return true
 				}
-				continue
 			}
-			if diag.missingMeta > 0 {
-				skips["gen-metadata-missing"] += diag.missingMeta
+			skips["unverified-conversation"]++
+			return false
+		}
+		rows, diag, err := stepsWithDiag(ctx, cand.path, since, now, accept)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, skips, nil
 			}
-			if diag.stepsTruncated {
-				skips["steps-row-limit"]++
+			if errors.Is(err, context.DeadlineExceeded) {
+				skips["db-timeout"]++
+			} else {
+				skips["db-read-error"]++
 			}
-			if diag.genBudgetTruncated {
-				skips["gen-metadata-budget"]++
+			continue
+		}
+		if diag.missingMeta > 0 {
+			skips["gen-metadata-missing"] += diag.missingMeta
+		}
+		if diag.stepsTruncated {
+			skips["steps-row-limit"]++
+		}
+		if diag.genBudgetTruncated {
+			skips["gen-metadata-budget"]++
+		}
+		if diag.snapshotInconsistent {
+			skips["db-snapshot-inconsistent"]++
+		}
+		for _, row := range rows {
+			if isDesktop {
+				row.DesktopRoot = desktopRoot
 			}
-			if diag.snapshotInconsistent {
-				skips["db-snapshot-inconsistent"]++
-			}
-			for _, row := range rows {
-				if isDesktop {
-					row.DesktopRoot = desktopRoot
+			if prior, ok := found[row.ID]; ok && (prior.Model != row.Model || prior.tokens != row.tokens || !prior.At.Equal(row.At)) {
+				row.Model = ""
+				skips["conflicting-duplicate"]++
+				if row.ID != "" {
+					rejectedIDs[row.ID] = true
 				}
-				if prior, ok := found[row.ID]; ok && (prior.Model != row.Model || prior.tokens != row.tokens || !prior.At.Equal(row.At)) {
-					row.Model = ""
-					skips["conflicting-duplicate"]++
-					if row.ID != "" {
-						rejectedIDs[row.ID] = true
-					}
-				}
-				found[row.ID] = row
 			}
+			found[row.ID] = row
 		}
 	}
 	for id, row := range found {
