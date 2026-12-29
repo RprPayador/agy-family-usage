@@ -232,3 +232,44 @@ func TestPathsHeldLocksMask(t *testing.T) {
 		t.Fatal("unknown lock file should not set any heldLockMask bit")
 	}
 }
+
+func TestIsCloudSyncPath(t *testing.T) {
+	cloudPaths := []string{
+		filepath.Join("Users", "alice", "Dropbox", "agy"),
+		filepath.Join("Users", "alice", "OneDrive", "agy"),
+		filepath.Join("Users", "alice", "OneDrive - Personal", "agy"),
+		filepath.Join("Users", "alice", "OneDrive-Contoso", "agy"),
+		filepath.Join("Users", "alice", "Google Drive", "agy"),
+		filepath.Join("Users", "alice", "GoogleDrive", "agy"),
+		filepath.Join("Users", "alice", "My Drive", "agy"),
+		filepath.Join("Users", "alice", "iCloud Drive", "agy"),
+		filepath.Join("Users", "alice", "Library", "Mobile Documents", "com~apple~CloudDocs", "agy"),
+		filepath.Join("Users", "alice", "Library", "CloudStorage", "Dropbox", "agy"),
+		filepath.Join("Users", "alice", "Box", "agy"),
+		filepath.Join("Users", "alice", "Box Sync", "agy"),
+		filepath.Join("Users", "alice", "Nextcloud", "agy"),
+		filepath.Join("Users", "alice", "ownCloud", "agy"),
+		filepath.Join("Users", "alice", "pCloudDrive", "agy"),
+		filepath.Join("Users", "alice", "MEGA", "agy"),
+		filepath.Join("Users", "alice", "Syncthing", "agy"),
+		filepath.Join("Users", "alice", "坚果云", "agy"),
+		filepath.Join("Users", "alice", "百度网盘", "agy"),
+	}
+	for _, p := range cloudPaths {
+		if !isCloudSyncPath(p) {
+			t.Fatalf("expected isCloudSyncPath(%q) = true, got false", p)
+		}
+	}
+
+	safePaths := []string{
+		filepath.Join("Users", "alice", "AppData", "Local", "agy-family-usage"),
+		filepath.Join("Users", "alice", "private", "agy-data"),
+		filepath.Join("Users", "alice", "OneDriveBackup", "agy"),
+		filepath.Join("Users", "alice", "Library", "Application Support", "agy-family-usage"),
+	}
+	for _, p := range safePaths {
+		if isCloudSyncPath(p) {
+			t.Fatalf("expected isCloudSyncPath(%q) = false, got true", p)
+		}
+	}
+}

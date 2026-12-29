@@ -76,44 +76,7 @@ func isDirectGlobalSharedDir(path string) bool {
 	return false
 }
 
-func isCloudSyncPath(path string) bool {
-	parts := strings.Split(filepath.Clean(path), string(filepath.Separator))
-	for i, part := range parts {
-		lower := strings.ToLower(part)
-		if lower == "" {
-			continue
-		}
-		if lower == "library" && i+1 < len(parts) {
-			next := strings.ToLower(parts[i+1])
-			if next == "mobile documents" || next == "cloudstorage" {
-				return true
-			}
-		}
-		switch lower {
-		case "com~apple~clouddocs",
-			"icloud drive",
-			"dropbox",
-			"google drive",
-			"googledrive",
-			"my drive",
-			"box",
-			"box sync",
-			"nextcloud",
-			"owncloud",
-			"pcloud",
-			"pclouddrive",
-			"mega",
-			"syncthing",
-			"nutstore",
-			"坚果云",
-			"baidunetdisk",
-			"百度网盘":
-			return true
-		}
-		if lower == "onedrive" || strings.HasPrefix(lower, "onedrive ") || strings.HasPrefix(lower, "onedrive-") {
-			return true
-		}
-	}
+func isPlatformCloudSyncPath(string) bool {
 	return false
 }
 
