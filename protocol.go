@@ -1050,7 +1050,9 @@ func sanitizePolicyAudit(raw []string) []string {
 			continue
 		}
 		seen[entry] = struct{}{}
-		if strings.HasPrefix(entry, "endpoint-override:") || strings.HasPrefix(entry, "hosts-hijack:") {
+		if strings.HasPrefix(entry, "endpoint-override:") ||
+			strings.HasPrefix(entry, "hosts-hijack:") ||
+			entry == "custom-ca:NODE_TLS_REJECT_UNAUTHORIZED" {
 			blocking = append(blocking, entry)
 		} else {
 			other = append(other, entry)

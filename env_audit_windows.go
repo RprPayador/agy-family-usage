@@ -34,5 +34,8 @@ func readSystemWinINetProxy() (winINetProxyConfig, error) {
 	if server, _, err := key.GetStringValue("ProxyServer"); err == nil {
 		cfg.ProxyServer = strings.TrimSpace(server)
 	}
+	if pac, _, err := key.GetStringValue("AutoConfigURL"); err == nil {
+		cfg.AutoConfigURL = strings.TrimSpace(pac)
+	}
 	return cfg, nil
 }

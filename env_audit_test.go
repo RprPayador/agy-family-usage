@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1249,6 +1250,613 @@ func TestBlockedSyncRunReportsPolicyAndEnforcesZeroUsageAndThrottling(t *testing
 		if checkCalls != 0 || usageCalls != 0 || updateCalls != 0 || fetchCalls != 0 {
 			t.Fatalf("expected zero check/usage/update/fetch calls on denied policy, got check=%d usage=%d update=%d fetch=%d",
 				checkCalls, usageCalls, updateCalls, fetchCalls)
+		}
+	})
+}
+
+func TestAuditBlocksNodeTLSRejectUnauthorizedZeroOnly(t *testing.T) {
+	t.Run("zero_blocks_and_reuses_custom_ca_prefix", func(t *testing.T) {
+		for _, val := range []string{"0", "  0\t\n "} {
+			t.Run("val_"+strings.TrimSpace(val), func(t *testing.T) {
+				stubAuditSources(t, nil, winINetProxyConfig{})
+				now := time.Now()
+				dirs, _, family := joinedPanel(t, now)
+				seedVerifiedCall(t, dirs, now, "response-tls-disable-1")
+
+				t.Setenv("NODE_TLS_REJECT_UNAUTHORIZED", val)
+
+				res := runEnvAudit()
+				if !res.Blocked {
+					t.Fatalf("expected Blocked=true for NODE_TLS_REJECT_UNAUTHORIZED=%q, got %+v", val, res)
+				}
+				if !slices.Contains(res.TLSDisableVars, "NODE_TLS_REJECT_UNAUTHORIZED") {
+					t.Fatalf("expected NODE_TLS_REJECT_UNAUTHORIZED in TLSDisableVars, got %+v", res)
+				}
+				if !slices.Contains(res.Reasons, "custom-ca:NODE_TLS_REJECT_UNAUTHORIZED") {
+					t.Fatalf("expected custom-ca:NODE_TLS_REJECT_UNAUTHORIZED in Reasons, got %v", res.Reasons)
+				}
+				if slices.Contains(res.Signals, "custom-ca:NODE_TLS_REJECT_UNAUTHORIZED") {
+					t.Fatalf("expected custom-ca:NODE_TLS_REJECT_UNAUTHORIZED not duplicated in Signals, got %v", res.Signals)
+				}
+
+				calls, skips := dirs.evidence(t.Context(), scope{CLI: true}, account, anchorBook{}, now.Add(-time.Hour), now)
+				if len(calls) != 0 || skips[proxyEnvBlocked.Error()] == 0 {
+					t.Fatalf("expected evidence() blocked, got calls=%d skips=%v", len(calls), skips)
+				}
+
+				st := dirs.syncRun(true)
+				if st.State != proxyEnvBlocked.Error() {
+					t.Fatalf("expected state %q, got %+v", proxyEnvBlocked.Error(), st)
+				}
+				if st.Skipped[proxyEnvBlocked.Error()] != 1 {
+					t.Fatalf("expected proxy-env-blocked skip count 1, got %+v", st.Skipped)
+				}
+				if !slices.Contains(st.Audit, "custom-ca:NODE_TLS_REJECT_UNAUTHORIZED") {
+					t.Fatalf("expected custom-ca:NODE_TLS_REJECT_UNAUTHORIZED in st.Audit, got %v", st.Audit)
+				}
+				if len(family.uploads) != 0 {
+					t.Fatalf("expected 0 uploads when NODE_TLS_REJECT_UNAUTHORIZED=0, got %d", len(family.uploads))
+				}
+				if len(family.policyHellos) == 0 ||
+					family.policyHellos[len(family.policyHellos)-1].State != proxyEnvBlocked.Error() ||
+					!slices.Contains(family.policyHellos[len(family.policyHellos)-1].Audit, "custom-ca:NODE_TLS_REJECT_UNAUTHORIZED") {
+					t.Fatalf("expected /v1/policy hello with proxy-env-blocked and custom-ca:NODE_TLS_REJECT_UNAUTHORIZED, got %+v", family.policyHellos)
+				}
+			})
+		}
+	})
+
+	t.Run("mixed_case_zero_not_shadowed_by_trailing_one_or_empty", func(t *testing.T) {
+		res := auditEnvironment(envAuditInput{
+			Environ: []string{
+				"node_tls_reject_unauthorized=0",
+				"NODE_TLS_REJECT_UNAUTHORIZED=1",
+				"Node_Tls_Reject_Unauthorized=",
+			},
+		})
+		if !res.Blocked || !slices.Contains(res.Reasons, "custom-ca:NODE_TLS_REJECT_UNAUTHORIZED") {
+			t.Fatalf("expected mixed-case zero to block, got %+v", res)
+		}
+	})
+
+	t.Run("safe_non_zero_values_do_not_block_or_emit_audit", func(t *testing.T) {
+		for _, val := range []string{"1", "  1  ", "true", "   ", ""} {
+			res := auditEnvironment(envAuditInput{
+				Environ: []string{"NODE_TLS_REJECT_UNAUTHORIZED=" + val},
+			})
+			if res.Blocked || len(res.Reasons) != 0 || len(res.Signals) != 0 || len(res.TLSDisableVars) != 0 {
+				t.Fatalf("expected clean audit for NODE_TLS_REJECT_UNAUTHORIZED=%q, got %+v", val, res)
+			}
+		}
+	})
+
+	t.Run("usageEnv_strips_new_ca_and_tls_disable_vars", func(t *testing.T) {
+		input := []string{
+			"PATH=/usr/bin",
+			"NODE_TLS_REJECT_UNAUTHORIZED=0",
+			"CURL_CA_BUNDLE=/tmp/curl-ca.pem",
+			"GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/tmp/grpc-roots.pem",
+		}
+		got := usageEnv(input)
+		envMap := map[string]string{}
+		for _, entry := range got {
+			k, v, _ := strings.Cut(entry, "=")
+			envMap[strings.ToUpper(k)] = v
+		}
+		if envMap["PATH"] == "" {
+			t.Fatalf("expected PATH preserved in usageEnv, got %v", got)
+		}
+		for _, stripped := range []string{
+			"NODE_TLS_REJECT_UNAUTHORIZED",
+			"CURL_CA_BUNDLE",
+			"GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+		} {
+			if _, exists := envMap[stripped]; exists {
+				t.Fatalf("expected %s stripped from usageEnv, got %v", stripped, got)
+			}
+		}
+	})
+}
+
+func TestAuditRecordsNewCAAndGRPCProxySignalsWithoutBlocking(t *testing.T) {
+	cases := []struct {
+		name      string
+		value     string
+		wantAudit string
+		isCA      bool
+	}{
+		{"CURL_CA_BUNDLE", "/etc/ssl/curl-corp.pem", "custom-ca:CURL_CA_BUNDLE", true},
+		{"GRPC_DEFAULT_SSL_ROOTS_FILE_PATH", "/etc/ssl/grpc-roots.pem", "custom-ca:GRPC_DEFAULT_SSL_ROOTS_FILE_PATH", true},
+		{"GRPC_PROXY", "http://user:secret@proxy.corp.local:8080", "proxy-env:GRPC_PROXY", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stubAuditSources(t, nil, winINetProxyConfig{})
+			now := time.Now()
+			dirs, _, family := joinedPanel(t, now)
+			seedVerifiedCall(t, dirs, now, "response-new-signal-1")
+
+			t.Setenv(tc.name, tc.value)
+
+			res := runEnvAudit()
+			if res.Blocked {
+				t.Fatalf("expected %s to be non-blocking, got %+v", tc.name, res)
+			}
+			if tc.isCA && !slices.Contains(res.CustomCAVars, tc.name) {
+				t.Fatalf("expected %s in CustomCAVars, got %+v", tc.name, res)
+			}
+			if !tc.isCA && !slices.Contains(res.ProxyVars, tc.name) {
+				t.Fatalf("expected %s in ProxyVars, got %+v", tc.name, res)
+			}
+			if !slices.Contains(res.Signals, tc.wantAudit) {
+				t.Fatalf("expected %q in Signals, got %v", tc.wantAudit, res.Signals)
+			}
+
+			st := dirs.syncRun(true)
+			if st.State != "sent" {
+				t.Fatalf("expected syncRun to succeed under %s, got %+v", tc.name, st)
+			}
+			if !slices.Contains(st.Audit, tc.wantAudit) {
+				t.Fatalf("expected %q in st.Audit, got %v", tc.wantAudit, st.Audit)
+			}
+			if len(family.policyHellos) == 0 || !slices.Contains(family.policyHellos[len(family.policyHellos)-1].Audit, tc.wantAudit) {
+				t.Fatalf("expected /v1/policy audit to include %q, got %+v", tc.wantAudit, family.policyHellos)
+			}
+			raw, _ := json.Marshal(st)
+			if strings.Contains(string(raw), tc.value) || strings.Contains(string(raw), "secret") {
+				t.Fatalf("status JSON leaked raw env value for %s: %s", tc.name, string(raw))
+			}
+		})
+	}
+}
+
+func TestAuditRecordsWindowsAutoConfigURLAndRedactsOutbound(t *testing.T) {
+	const pacSecret = "SuperSecretPACToken777"
+	const pacURL = "https://alice:" + pacSecret + "@pac.corp.local:8443/internal/corp.pac?key=" + pacSecret
+
+	t.Run("pac_only_with_proxy_enable_false", func(t *testing.T) {
+		stubAuditSources(t, nil, winINetProxyConfig{
+			ProxyEnable:   false,
+			AutoConfigURL: pacURL,
+		})
+		now := time.Now()
+		dirs, _, family := joinedPanel(t, now)
+		seedVerifiedCall(t, dirs, now, "response-pac-only-1")
+
+		res := runEnvAudit()
+		if res.Blocked {
+			t.Fatalf("expected AutoConfigURL to be non-blocking, got %+v", res)
+		}
+		if !res.WinINetProxy {
+			t.Fatalf("expected WinINetProxy=true when AutoConfigURL is set, got %+v", res)
+		}
+		if res.WinINetProxyHost != "pac=https://pac.corp.local:8443" {
+			t.Fatalf("WinINetProxyHost = %q, want %q", res.WinINetProxyHost, "pac=https://pac.corp.local:8443")
+		}
+		if !slices.Contains(res.Signals, "wininet-proxy:pac=https://pac.corp.local:8443") {
+			t.Fatalf("expected sanitized wininet-proxy signal, got %v", res.Signals)
+		}
+
+		st := dirs.syncRun(true)
+		if st.State != "sent" {
+			t.Fatalf("expected syncRun to succeed with AutoConfigURL, got %+v", st)
+		}
+		rawStatus, _ := json.Marshal(st)
+		for _, forbidden := range []string{pacSecret, "alice:", "corp.pac", "key="} {
+			if strings.Contains(string(rawStatus), forbidden) {
+				t.Fatalf("local status leaked %q: %s", forbidden, string(rawStatus))
+			}
+		}
+		if len(family.policyHellos) == 0 {
+			t.Fatal("expected /v1/policy hello")
+		}
+		lastHello := family.policyHellos[len(family.policyHellos)-1]
+		if !slices.Equal(lastHello.Audit, []string{"wininet-proxy"}) {
+			t.Fatalf("outbound /v1/policy audit = %v, want [wininet-proxy]", lastHello.Audit)
+		}
+		rawHello, _ := json.Marshal(lastHello)
+		for _, forbidden := range []string{"pac.corp.local", pacSecret, "alice", "corp.pac", "8443"} {
+			if strings.Contains(string(rawHello), forbidden) {
+				t.Fatalf("outbound /v1/policy hello leaked %q: %s", forbidden, string(rawHello))
+			}
+		}
+	})
+
+	t.Run("pac_combined_with_proxy_server", func(t *testing.T) {
+		res := auditEnvironment(envAuditInput{
+			WinINet: winINetProxyConfig{
+				ProxyEnable:   true,
+				ProxyServer:   "http=bob:pass@proxy.local:8080",
+				AutoConfigURL: pacURL,
+			},
+		})
+		if res.Blocked || !res.WinINetProxy {
+			t.Fatalf("unexpected combined WinINet result: %+v", res)
+		}
+		wantHost := "http=proxy.local:8080;pac=https://pac.corp.local:8443"
+		if res.WinINetProxyHost != wantHost {
+			t.Fatalf("WinINetProxyHost = %q, want %q", res.WinINetProxyHost, wantHost)
+		}
+		if got := sanitizePolicyAudit(res.diagnosticSummary()); !slices.Equal(got, []string{"wininet-proxy"}) {
+			t.Fatalf("sanitizePolicyAudit() = %v, want [wininet-proxy]", got)
+		}
+	})
+
+	t.Run("whitespace_only_pac_ignored", func(t *testing.T) {
+		res := auditEnvironment(envAuditInput{
+			WinINet: winINetProxyConfig{AutoConfigURL: "  \t\n "},
+		})
+		if res.WinINetProxy || len(res.Signals) != 0 {
+			t.Fatalf("expected whitespace-only AutoConfigURL ignored, got %+v", res)
+		}
+	})
+}
+
+func TestNewAuditTagsMatchServerPolicyWhitelist(t *testing.T) {
+	// Mirror magpie-plus/internal/family/policy.go validation rules verbatim.
+	serverAllowedPrefixes := []string{
+		"endpoint-override:",
+		"hosts-hijack:",
+		"custom-ca:",
+		"proxy-env:",
+		"wininet-proxy:",
+		"env-signin:",
+	}
+	validServerEntry := func(entry string) bool {
+		if entry == "" || len(entry) > 96 {
+			return false
+		}
+		for _, r := range entry {
+			if r < 0x20 || r == 0x7f {
+				return false
+			}
+		}
+		if entry == "wininet-proxy" {
+			return true
+		}
+		for _, prefix := range serverAllowedPrefixes {
+			if strings.HasPrefix(entry, prefix) && len(entry) > len(prefix) {
+				return true
+			}
+		}
+		return false
+	}
+
+	res := auditEnvironment(envAuditInput{
+		Environ: []string{
+			"NODE_TLS_REJECT_UNAUTHORIZED=0",
+			"CURL_CA_BUNDLE=/etc/ssl/curl.pem",
+			"GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/etc/ssl/grpc.pem",
+			"GRPC_PROXY=http://127.0.0.1:8080",
+		},
+		WinINet: winINetProxyConfig{
+			AutoConfigURL: "https://user:pass@pac.corp.local/proxy.pac",
+		},
+	})
+	sanitized := sanitizePolicyAudit(res.diagnosticSummary())
+	want := []string{
+		"custom-ca:NODE_TLS_REJECT_UNAUTHORIZED",
+		"custom-ca:CURL_CA_BUNDLE",
+		"custom-ca:GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+		"proxy-env:GRPC_PROXY",
+		"wininet-proxy",
+	}
+	if !slices.Equal(sanitized, want) {
+		t.Fatalf("sanitizePolicyAudit() = %v, want %v", sanitized, want)
+	}
+	if len(sanitized) > maxPolicyAuditEntries {
+		t.Fatalf("sanitized count %d exceeds cap %d", len(sanitized), maxPolicyAuditEntries)
+	}
+	for _, entry := range sanitized {
+		if !validServerEntry(entry) {
+			t.Fatalf("sanitized entry %q would be rejected by magpie-plus /v1/policy", entry)
+		}
+	}
+
+	// Verify custom-ca:NODE_TLS_REJECT_UNAUTHORIZED is prioritized under the 16-entry cap.
+	var crowded []string
+	for i := range 20 {
+		crowded = append(crowded, fmt.Sprintf("proxy-env:PROXY_%02d", i))
+	}
+	crowded = append(crowded, "custom-ca:NODE_TLS_REJECT_UNAUTHORIZED")
+	capped := sanitizePolicyAudit(crowded)
+	if len(capped) != maxPolicyAuditEntries || capped[0] != "custom-ca:NODE_TLS_REJECT_UNAUTHORIZED" {
+		t.Fatalf("expected custom-ca:NODE_TLS_REJECT_UNAUTHORIZED prioritized first under cap, got %v", capped)
+	}
+}
+
+func TestBlockedPanelAndQuotaDoNotRunCLIOrWriteQuotaFile(t *testing.T) {
+	cases := []struct {
+		name  string
+		hosts []byte
+		env   []string
+	}{
+		{
+			name:  "hosts_hijack",
+			hosts: []byte("127.0.0.1 cloudcode-pa.googleapis.com\n"),
+		},
+		{
+			name: "node_tls_reject_unauthorized_zero",
+			env:  []string{"NODE_TLS_REJECT_UNAUTHORIZED=0"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var currentHosts []byte
+			var currentEnv []string
+			prevHosts := hostsFileReader
+			prevEnv := environSource
+			prevWinINet := winINetProxyProbe
+			prevUsageErr := usageSourceErr
+			prevUsage := usageSource
+			hostsFileReader = func() ([]byte, error) { return slices.Clone(currentHosts), nil }
+			environSource = func() []string { return slices.Clone(currentEnv) }
+			winINetProxyProbe = func() (winINetProxyConfig, error) { return winINetProxyConfig{}, nil }
+
+			now := time.Now()
+			var cliCalls atomic.Int32
+			usageSource = nil
+			usageSourceErr = func(context.Context, paths) ([]byte, error) {
+				cliCalls.Add(1)
+				return quotaDocument(now), nil
+			}
+			t.Cleanup(func() {
+				hostsFileReader = prevHosts
+				environSource = prevEnv
+				winINetProxyProbe = prevWinINet
+				usageSourceErr = prevUsageErr
+				usageSource = prevUsage
+			})
+
+			dirs := testPaths(t)
+			stubIdentity(t, account)
+			family := newFakeFamily(now)
+			srv := httptest.NewServer(family)
+			t.Cleanup(srv.Close)
+			if _, err := dirs.join(srv.URL+"#"+family.secret+family.permit.Code, scope{CLI: true}); err != nil {
+				t.Fatal(err)
+			}
+			// Remove any existing quota.json so we can verify none is written.
+			quotaPath := filepath.Join(dirs.data, quotaCacheFile)
+			_ = os.Remove(quotaPath)
+
+			currentHosts = tc.hosts
+			currentEnv = tc.env
+
+			panelRes := dirs.panelStatus()
+			if panelRes.ReportState != proxyEnvBlocked.Error() {
+				t.Fatalf("panelStatus().ReportState = %q, want %q", panelRes.ReportState, proxyEnvBlocked.Error())
+			}
+			if panelRes.Report != nil {
+				t.Fatalf("expected nil panel Report when blocked, got %+v", panelRes.Report)
+			}
+
+			member, _ := dirs.loadStatus()
+			if _, err := dirs.quotaWithTimeoutErr(t.Context(), member, account, 5*time.Second); !errors.Is(err, proxyEnvBlocked) {
+				t.Fatalf("quotaWithTimeoutErr() err = %v, want %v", err, proxyEnvBlocked)
+			}
+			if got := cliCalls.Load(); got != 0 {
+				t.Fatalf("expected 0 external CLI calls when blocked, got %d", got)
+			}
+			if _, err := os.Stat(quotaPath); !os.IsNotExist(err) {
+				t.Fatalf("expected quota.json not written when blocked, stat err=%v", err)
+			}
+		})
+	}
+
+	t.Run("mid_flight_block_during_cli_prevents_quota_json_write", func(t *testing.T) {
+		var currentHosts []byte
+		prevHosts := hostsFileReader
+		prevWinINet := winINetProxyProbe
+		prevUsageErr := usageSourceErr
+		prevUsage := usageSource
+		hostsFileReader = func() ([]byte, error) { return slices.Clone(currentHosts), nil }
+		winINetProxyProbe = func() (winINetProxyConfig, error) { return winINetProxyConfig{}, nil }
+		now := time.Now()
+		usageSource = nil
+		usageSourceErr = func(context.Context, paths) ([]byte, error) {
+			// Simulate hosts hijack occurring while external CLI is running.
+			currentHosts = []byte("127.0.0.1 cloudcode-pa.googleapis.com\n")
+			return quotaDocument(now), nil
+		}
+		t.Cleanup(func() {
+			hostsFileReader = prevHosts
+			winINetProxyProbe = prevWinINet
+			usageSourceErr = prevUsageErr
+			usageSource = prevUsage
+		})
+
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		family := newFakeFamily(now)
+		srv := httptest.NewServer(family)
+		t.Cleanup(srv.Close)
+		if _, err := dirs.join(srv.URL+"#"+family.secret+family.permit.Code, scope{CLI: true}); err != nil {
+			t.Fatal(err)
+		}
+		quotaPath := filepath.Join(dirs.data, quotaCacheFile)
+		_ = os.Remove(quotaPath)
+
+		member, _ := dirs.loadStatus()
+		if _, err := dirs.quotaWithTimeoutErr(t.Context(), member, account, 5*time.Second); !errors.Is(err, proxyEnvBlocked) {
+			t.Fatalf("expected proxyEnvBlocked on mid-flight hijack, got %v", err)
+		}
+		if _, err := os.Stat(quotaPath); !os.IsNotExist(err) {
+			t.Fatalf("expected quota.json not written after mid-flight hijack, stat err=%v", err)
+		}
+	})
+}
+
+func TestVerifyMidSyncBlockRefreshesAuditAndReportsPolicy(t *testing.T) {
+	var currentHosts []byte
+	prevHosts := hostsFileReader
+	prevWinINet := winINetProxyProbe
+	hostsFileReader = func() ([]byte, error) { return slices.Clone(currentHosts), nil }
+	winINetProxyProbe = func() (winINetProxyConfig, error) { return winINetProxyConfig{}, nil }
+	t.Cleanup(func() {
+		hostsFileReader = prevHosts
+		winINetProxyProbe = prevWinINet
+	})
+
+	now := time.Now()
+	dirs := testPaths(t)
+	stubIdentity(t, account)
+	family := newFakeFamily(now)
+
+	var mu sync.Mutex
+	var policyCalls []clientHello
+	var checkCount atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/v1/policy":
+			body, _ := io.ReadAll(io.LimitReader(req.Body, 8192))
+			var hello clientHello
+			if !strict(body, &hello) {
+				rw.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			policyCalls = append(policyCalls, hello)
+			mu.Unlock()
+			rw.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(rw).Encode(clientPolicy{IntervalSeconds: 240, UploadAllowed: true})
+			return
+		case "/v1/check":
+			if checkCount.Add(1) == 1 {
+				// Inject hosts hijack mid-sync during verify()'s member.check().
+				currentHosts = []byte("127.0.0.1 cloudcode-pa.googleapis.com\n")
+			}
+		}
+		family.ServeHTTP(rw, req)
+	}))
+	t.Cleanup(server.Close)
+
+	if _, err := dirs.join(server.URL+"#"+family.secret+family.permit.Code, scope{CLI: true}); err != nil {
+		t.Fatal(err)
+	}
+	cacheQuota(t, dirs, now)
+	seedVerifiedCall(t, dirs, now, "response-mid-sync-verify-1")
+
+	st := dirs.syncRun(true)
+	if st.State != proxyEnvBlocked.Error() {
+		t.Fatalf("st.State = %q, want %q", st.State, proxyEnvBlocked.Error())
+	}
+	wantTag := "hosts-hijack:cloudcode-pa.googleapis.com->loopback"
+	if !slices.Contains(st.Audit, wantTag) {
+		t.Fatalf("st.Audit = %v, want %q", st.Audit, wantTag)
+	}
+	if st.Skipped[proxyEnvBlocked.Error()] != 1 || st.Skipped["hosts-hijack"] != 1 {
+		t.Fatalf("st.Skipped = %+v, want proxy-env-blocked=1 and hosts-hijack=1", st.Skipped)
+	}
+	if len(family.uploads) != 0 {
+		t.Fatalf("expected 0 uploads after mid-sync block, got %d", len(family.uploads))
+	}
+
+	// Persisted state must also reflect the updated Audit and LastState.
+	persisted := dirs.currentStatus()
+	if persisted.State != proxyEnvBlocked.Error() || !slices.Contains(persisted.Audit, wantTag) {
+		t.Fatalf("persisted status = %+v, want blocked with %q", persisted, wantTag)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(policyCalls) < 2 {
+		t.Fatalf("expected at least 2 /v1/policy calls (initial + mid-sync blocked report), got %+v", policyCalls)
+	}
+	last := policyCalls[len(policyCalls)-1]
+	if last.State != proxyEnvBlocked.Error() || !slices.Contains(last.Audit, wantTag) {
+		t.Fatalf("last /v1/policy call = %+v, want state=%q audit containing %q", last, proxyEnvBlocked.Error(), wantTag)
+	}
+}
+
+func TestPersistDesktopLogEntriesBlocksWhenEnvAuditBlocked(t *testing.T) {
+	t.Run("blocked_before_call_leaves_anchor_file_unmodified", func(t *testing.T) {
+		stubAuditSources(t, nil, winINetProxyConfig{})
+		now := time.Now()
+		dirs, _, _ := joinedPanel(t, now)
+		writeDesktopProfile(t, dirs, account)
+		root := filepath.Join(dirs.roaming, "Antigravity")
+		anchorPath := filepath.Join(dirs.data, anchorFile)
+
+		// Seed an initial clean anchor so we can verify the file is untouched when blocked.
+		if err := dirs.persistDesktopLogEntries(t.Context(), root, nil, account, anchorBinding(account), map[string]time.Time{
+			"resp-clean-before-block": now.Add(-2 * time.Minute),
+		}, now); err != nil {
+			t.Fatalf("initial clean persistDesktopLogEntries failed: %v", err)
+		}
+		beforeBytes, err := os.ReadFile(anchorPath)
+		if err != nil {
+			t.Fatalf("read anchor file before block: %v", err)
+		}
+
+		t.Setenv("NODE_TLS_REJECT_UNAUTHORIZED", "0")
+		err = dirs.persistDesktopLogEntries(t.Context(), root, nil, account, anchorBinding(account), map[string]time.Time{
+			"resp-blocked-entry": now.Add(-time.Minute),
+		}, now)
+		if !errors.Is(err, proxyEnvBlocked) {
+			t.Fatalf("persistDesktopLogEntries() err = %v, want %v", err, proxyEnvBlocked)
+		}
+		afterBytes, err := os.ReadFile(anchorPath)
+		if err != nil {
+			t.Fatalf("read anchor file after block: %v", err)
+		}
+		if string(beforeBytes) != string(afterBytes) {
+			t.Fatalf("anchor file was modified despite blocked env audit")
+		}
+	})
+
+	t.Run("blocked_after_lock_before_persist_leaves_anchor_file_unmodified", func(t *testing.T) {
+		var currentHosts []byte
+		prevHosts := hostsFileReader
+		prevWinINet := winINetProxyProbe
+		hostsFileReader = func() ([]byte, error) { return slices.Clone(currentHosts), nil }
+		winINetProxyProbe = func() (winINetProxyConfig, error) { return winINetProxyConfig{}, nil }
+		t.Cleanup(func() {
+			hostsFileReader = prevHosts
+			winINetProxyProbe = prevWinINet
+		})
+
+		now := time.Now()
+		dirs, _, _ := joinedPanel(t, now)
+		writeDesktopProfile(t, dirs, account)
+		root := filepath.Join(dirs.roaming, "Antigravity")
+		anchorPath := filepath.Join(dirs.data, anchorFile)
+
+		if err := dirs.persistDesktopLogEntries(t.Context(), root, nil, account, anchorBinding(account), map[string]time.Time{
+			"resp-clean-seed": now.Add(-2 * time.Minute),
+		}, now); err != nil {
+			t.Fatalf("seed persistDesktopLogEntries failed: %v", err)
+		}
+		beforeBytes, err := os.ReadFile(anchorPath)
+		if err != nil {
+			t.Fatalf("read anchor file: %v", err)
+		}
+
+		// Trigger hosts hijack inside the guard callback executed after lock acquisition,
+		// so the pre-persistAnchorsUnlocked recheck must catch it and abort the write.
+		guardCalls := 0
+		guard := func(d paths) error {
+			guardCalls++
+			if d.hasHeldLock(desktopEvidenceLockFile) {
+				currentHosts = []byte("127.0.0.1 cloudcode-pa.googleapis.com\n")
+			}
+			return nil
+		}
+		err = dirs.persistDesktopLogEntries(t.Context(), root, guard, account, anchorBinding(account), map[string]time.Time{
+			"resp-mid-lock-blocked": now.Add(-time.Minute),
+		}, now)
+		if !errors.Is(err, proxyEnvBlocked) {
+			t.Fatalf("persistDesktopLogEntries() err = %v, want %v (guardCalls=%d)", err, proxyEnvBlocked, guardCalls)
+		}
+		afterBytes, err := os.ReadFile(anchorPath)
+		if err != nil {
+			t.Fatalf("read anchor file after mid-lock block: %v", err)
+		}
+		if string(beforeBytes) != string(afterBytes) {
+			t.Fatalf("anchor file was modified despite mid-lock hosts hijack")
 		}
 	})
 }

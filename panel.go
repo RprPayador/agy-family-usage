@@ -90,6 +90,10 @@ func (dirs paths) readReport(withPersonal bool) panelResult {
 		}
 		return result
 	}
+	if runEnvAudit().Blocked {
+		result.ReportState = proxyEnvBlocked.Error()
+		return result
+	}
 	httpCtx, httpCancel := context.WithTimeout(context.Background(), 16*time.Second)
 	defer httpCancel()
 
@@ -145,6 +149,9 @@ func (dirs paths) readReport(withPersonal bool) panelResult {
 			}
 		}
 		err = dirs.guard(member, login, time.Now())
+		if err == nil && runEnvAudit().Blocked {
+			err = proxyEnvBlocked
+		}
 	}
 	if err != nil {
 		result.Personal = []personalWindow{}
