@@ -3,25 +3,52 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
-const winINetSettingsKey = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+const (
+	winINetSettingsKey       = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+	winINetPolicyKey         = `Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings`
+	fallbackWindowsHostsPath = `C:\Windows\System32\drivers\etc\hosts`
+)
+
+var (
+	systemDirectoryFunc        = windows.GetSystemDirectory
+	winINetPerUserPolicyReader = readWinINetPerUserPolicy
+	winINetKeyReader           = readWinINetSettingsFromKey
+)
 
 func defaultHostsPath() string {
-	root := strings.TrimSpace(os.Getenv("SystemRoot"))
-	if root == "" {
-		root = `C:\Windows`
+	dir, err := systemDirectoryFunc()
+	if err != nil {
+		return fallbackWindowsHostsPath
 	}
-	return filepath.Join(root, "System32", "drivers", "etc", "hosts")
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return fallbackWindowsHostsPath
+	}
+	return filepath.Join(dir, "drivers", "etc", "hosts")
 }
 
-func readSystemWinINetProxy() (winINetProxyConfig, error) {
-	key, err := registry.OpenKey(registry.CURRENT_USER, winINetSettingsKey, registry.QUERY_VALUE)
+func readWinINetPerUserPolicy() (uint64, bool) {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, winINetPolicyKey, registry.QUERY_VALUE)
+	if err != nil {
+		return 0, false
+	}
+	defer key.Close()
+	val, _, err := key.GetIntegerValue("ProxySettingsPerUser")
+	if err != nil {
+		return 0, false
+	}
+	return val, true
+}
+
+func readWinINetSettingsFromKey(root registry.Key) (winINetProxyConfig, error) {
+	key, err := registry.OpenKey(root, winINetSettingsKey, registry.QUERY_VALUE)
 	if err != nil {
 		return winINetProxyConfig{}, nil
 	}
@@ -38,4 +65,11 @@ func readSystemWinINetProxy() (winINetProxyConfig, error) {
 		cfg.AutoConfigURL = strings.TrimSpace(pac)
 	}
 	return cfg, nil
+}
+
+func readSystemWinINetProxy() (winINetProxyConfig, error) {
+	if perUser, ok := winINetPerUserPolicyReader(); ok && perUser == 0 {
+		return winINetKeyReader(registry.LOCAL_MACHINE)
+	}
+	return winINetKeyReader(registry.CURRENT_USER)
 }

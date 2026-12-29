@@ -1477,6 +1477,9 @@ func blockedAuditSkips(audit envAuditResult) map[string]int {
 	if len(audit.EndpointVars) > 0 {
 		skips["env-endpoint-override"] = len(audit.EndpointVars)
 	}
+	if len(audit.TLSDisableVars) > 0 {
+		skips["env-tls-disable"] = len(audit.TLSDisableVars)
+	}
 	if len(audit.HostsHijacks) > 0 {
 		skips["hosts-hijack"] = len(audit.HostsHijacks)
 	}
