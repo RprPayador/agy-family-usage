@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1862,4 +1863,226 @@ func TestPersistDesktopLogEntriesBlocksWhenEnvAuditBlocked(t *testing.T) {
 			t.Fatalf("anchor file was modified despite mid-lock hosts hijack")
 		}
 	})
+}
+
+func TestAuditHostsContentStreamingLongLines(t *testing.T) {
+	longComment := "#" + strings.Repeat("c", 320<<10) + "\n"
+	longNonTargetLine := "127.0.0.1 " + strings.Repeat("alias.local ", 28000) + "\n"
+	longTargetSameLine := "127.0.0.1 " + strings.Repeat("alias.local ", 28000) + "cloudcode-pa.googleapis.com\n"
+	longInlineComment := "127.0.0.1 cloudcode-pa.googleapis.com #" + strings.Repeat("x", 320<<10) + "\r\n::1 daily-cloudcode-pa.googleapis.com"
+
+	cases := []struct {
+		name  string
+		hosts string
+		want  []string
+	}{
+		{
+			name:  "over_300kib_comment_before_hijacks",
+			hosts: longComment + "127.0.0.1 cloudcode-pa.googleapis.com\n::1 daily-cloudcode-pa.googleapis.com\n",
+			want: []string{
+				"cloudcode-pa.googleapis.com->loopback",
+				"daily-cloudcode-pa.googleapis.com->loopback",
+			},
+		},
+		{
+			name:  "over_300kib_non_target_line_before_hijacks",
+			hosts: longNonTargetLine + "192.168.1.50 cloudcode-pa.googleapis.com\n100.64.0.1 daily-cloudcode-pa.googleapis.com",
+			want: []string{
+				"cloudcode-pa.googleapis.com->private",
+				"daily-cloudcode-pa.googleapis.com->cgnat",
+			},
+		},
+		{
+			name:  "over_300kib_line_with_trailing_target_host",
+			hosts: longTargetSameLine,
+			want:  []string{"cloudcode-pa.googleapis.com->loopback"},
+		},
+		{
+			name:  "over_300kib_inline_comment_crlf_and_eof_no_newline",
+			hosts: longInlineComment,
+			want: []string{
+				"cloudcode-pa.googleapis.com->loopback",
+				"daily-cloudcode-pa.googleapis.com->loopback",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := auditHostsContent([]byte(tc.hosts))
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("auditHostsContent() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReadHostsFileAndFailClosedAudit(t *testing.T) {
+	t.Run("missing_file_returns_nil_without_blocking", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "does-not-exist-hosts")
+		data, err := readHostsFile(missing)
+		if err != nil || data != nil {
+			t.Fatalf("readHostsFile(missing) = (%d bytes, %v), want (nil, nil)", len(data), err)
+		}
+	})
+
+	t.Run("exact_limit_allowed_and_over_limit_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		exactPath := filepath.Join(dir, "exact-hosts")
+		exactData := bytes.Repeat([]byte("#"), maxHostsFileBytes)
+		if err := os.WriteFile(exactPath, exactData, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readHostsFile(exactPath)
+		if err != nil {
+			t.Fatalf("readHostsFile(exact 4MiB) unexpected err = %v", err)
+		}
+		if len(got) != maxHostsFileBytes {
+			t.Fatalf("len(got) = %d, want %d", len(got), maxHostsFileBytes)
+		}
+
+		overPath := filepath.Join(dir, "over-hosts")
+		overData := append(bytes.Repeat([]byte("#"), maxHostsFileBytes), '\n')
+		if err := os.WriteFile(overPath, overData, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gotOver, err := readHostsFile(overPath)
+		if !errors.Is(err, errHostsFileTruncated) {
+			t.Fatalf("readHostsFile(4MiB+1) err = %v, want %v", err, errHostsFileTruncated)
+		}
+		if len(gotOver) != maxHostsFileBytes {
+			t.Fatalf("len(gotOver) = %d, want %d", len(gotOver), maxHostsFileBytes)
+		}
+	})
+
+	t.Run("unreadable_directory_path_returns_error", func(t *testing.T) {
+		dir := t.TempDir()
+		_, err := readHostsFile(dir)
+		if err == nil {
+			t.Fatalf("expected error reading directory as hosts file, got nil")
+		}
+	})
+
+	t.Run("runEnvAudit_and_syncRun_fail_closed_on_read_err_and_truncation", func(t *testing.T) {
+		const secretPath = `/secret/private/hosts-path-99123`
+		cases := []struct {
+			name       string
+			reader     func() ([]byte, error)
+			wantReason string
+			wantExtra  string
+		}{
+			{
+				name: "permission_error",
+				reader: func() ([]byte, error) {
+					return nil, fmt.Errorf("open %s: %w", secretPath, os.ErrPermission)
+				},
+				wantReason: "hosts-hijack:audit-unreadable",
+			},
+			{
+				name: "io_error",
+				reader: func() ([]byte, error) {
+					return nil, fmt.Errorf("read %s: %w", secretPath, io.ErrUnexpectedEOF)
+				},
+				wantReason: "hosts-hijack:audit-unreadable",
+			},
+			{
+				name: "truncated_over_4mib",
+				reader: func() ([]byte, error) {
+					return []byte("127.0.0.1 localhost\n"), errHostsFileTruncated
+				},
+				wantReason: "hosts-hijack:audit-truncated",
+			},
+			{
+				name: "truncated_with_prefix_hijack",
+				reader: func() ([]byte, error) {
+					return []byte("127.0.0.1 cloudcode-pa.googleapis.com\n"), errHostsFileTruncated
+				},
+				wantReason: "hosts-hijack:audit-truncated",
+				wantExtra:  "hosts-hijack:cloudcode-pa.googleapis.com->loopback",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				prevHosts := hostsFileReader
+				prevWinINet := winINetProxyProbe
+				prevEnv := environSource
+				hostsFileReader = tc.reader
+				winINetProxyProbe = func() (winINetProxyConfig, error) { return winINetProxyConfig{}, nil }
+				environSource = func() []string { return nil }
+				t.Cleanup(func() {
+					hostsFileReader = prevHosts
+					winINetProxyProbe = prevWinINet
+					environSource = prevEnv
+				})
+
+				res := runEnvAudit()
+				if !res.Blocked {
+					t.Fatalf("runEnvAudit().Blocked = false, want true (res=%+v)", res)
+				}
+				if !slices.Contains(res.Reasons, tc.wantReason) {
+					t.Fatalf("runEnvAudit().Reasons = %v, want %q", res.Reasons, tc.wantReason)
+				}
+				if tc.wantExtra != "" && !slices.Contains(res.Reasons, tc.wantExtra) {
+					t.Fatalf("runEnvAudit().Reasons = %v, want %q", res.Reasons, tc.wantExtra)
+				}
+				sanitized := sanitizePolicyAudit(res.diagnosticSummary())
+				if !slices.Contains(sanitized, tc.wantReason) {
+					t.Fatalf("sanitizePolicyAudit() = %v, want %q preserved", sanitized, tc.wantReason)
+				}
+
+				now := time.Now()
+				dirs, _, family := joinedPanel(t, now)
+				seedVerifiedCall(t, dirs, now, "response-fail-closed-"+tc.name)
+				st := dirs.syncRun(true)
+				if st.State != proxyEnvBlocked.Error() {
+					t.Fatalf("syncRun().State = %q, want %q", st.State, proxyEnvBlocked.Error())
+				}
+				if st.Skipped[proxyEnvBlocked.Error()] != 1 || st.Skipped["hosts-hijack"] < 1 {
+					t.Fatalf("syncRun().Skipped = %+v, want proxy-env-blocked=1 and hosts-hijack>=1", st.Skipped)
+				}
+				if len(family.uploads) != 0 {
+					t.Fatalf("expected 0 uploads when hosts audit fails closed, got %d", len(family.uploads))
+				}
+				raw, _ := json.Marshal(st)
+				if strings.Contains(string(raw), secretPath) {
+					t.Fatalf("status JSON leaked local path %q: %s", secretPath, string(raw))
+				}
+			})
+		}
+	})
+}
+
+func TestBlockedAuditSkipsIncludesTLSDisableVars(t *testing.T) {
+	skips := blockedAuditSkips(envAuditResult{
+		Blocked:        true,
+		EndpointVars:   []string{"CODE_ASSIST_ENDPOINT"},
+		TLSDisableVars: []string{"NODE_TLS_REJECT_UNAUTHORIZED"},
+		HostsHijacks:   []string{"audit-truncated"},
+	})
+	if skips[proxyEnvBlocked.Error()] != 1 ||
+		skips["env-endpoint-override"] != 1 ||
+		skips["env-tls-disable"] != 1 ||
+		skips["hosts-hijack"] != 1 {
+		t.Fatalf("blockedAuditSkips() = %+v, want all blocking categories counted", skips)
+	}
+
+	stubAuditSources(t, nil, winINetProxyConfig{})
+	prevEnv := environSource
+	environSource = func() []string { return []string{"NODE_TLS_REJECT_UNAUTHORIZED=0"} }
+	t.Cleanup(func() { environSource = prevEnv })
+
+	now := time.Now()
+	dirs, _, family := joinedPanel(t, now)
+	seedVerifiedCall(t, dirs, now, "response-tls-skip-count-1")
+	st := dirs.syncRun(true)
+	if st.State != proxyEnvBlocked.Error() {
+		t.Fatalf("syncRun().State = %q, want %q", st.State, proxyEnvBlocked.Error())
+	}
+	if st.Skipped["env-tls-disable"] != 1 {
+		t.Fatalf("syncRun().Skipped = %+v, want env-tls-disable=1", st.Skipped)
+	}
+	if len(family.uploads) != 0 {
+		t.Fatalf("expected 0 uploads, got %d", len(family.uploads))
+	}
 }
