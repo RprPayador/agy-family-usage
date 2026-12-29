@@ -433,6 +433,9 @@ type memberRow struct {
 	Name                string      `json:"name"`
 	You                 bool        `json:"you,omitempty"`
 	ViewOnly            bool        `json:"viewOnly,omitempty"`
+	Online              *bool       `json:"online,omitempty"`
+	LastSeen            int64       `json:"lastSeen,omitempty"`
+	ClientState         string      `json:"clientState,omitempty"`
 	QuotaLimitX         float64     `json:"quotaLimitX,omitempty"`
 	QuotaLimitPct       float64     `json:"quotaLimitPct,omitempty"`
 	DeviceCount         int         `json:"deviceCount,omitempty"`

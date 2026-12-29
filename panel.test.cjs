@@ -1260,4 +1260,151 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.equal(await find("#personal").isHidden(), true);
     assert.match(await find("#state").innerText(), /0\.4\.23.*0\.4\.22.*重启 Antigravity/);
   });
+
+  test(`${engine} renders online evidence members, zero-spend heartbeat ticks, and offline presence across narrow and wide viewports`, async context => {
+    const t0 = now - 6 * hour;
+    const tReset = t0 + 168 * hour;
+    const hbReport = {
+      group: "心跳观测家庭",
+      now,
+      uploadAllowed: true,
+      pools: [
+        {
+          name: "Gemini",
+          start: t0,
+          reset: tReset,
+          read: now - 2 * minute,
+          used: 12.4,
+          capacityX: 20,
+          estimate: 1200.0,
+          quotaSource: "agy-cli",
+          observations: [
+            { at: t0 + 30 * minute, used: 2.1, usd: 15.0 },
+            { at: t0 + 3 * hour, used: 7.5, usd: 42.0 },
+            { at: now - 2 * minute, used: 12.4, usd: 68.0 }
+          ]
+        }
+      ],
+      members: [
+        {
+          name: "林岚",
+          you: true,
+          online: true,
+          lastSeen: now - 2 * minute,
+          clientState: "sent",
+          usage: [
+            {
+              pool: "Gemini",
+              at: now - 2 * minute,
+              input: 20.0,
+              output: 24.0,
+              cache: 4.0,
+              totalTokens: 52_000_000,
+              windowPct: 4.0,
+              sharePct: 70.6,
+              timelineSource: "buckets",
+              timeline: [
+                { at: t0 + 30 * minute, usd: 12.0, deltaUsd: 12.0 },
+                { at: t0 + 3 * hour, usd: 30.0, deltaUsd: 18.0 },
+                { at: now - 2 * minute, usd: 48.0, deltaUsd: 18.0 }
+              ]
+            }
+          ]
+        },
+        {
+          name: "阿澄",
+          online: true,
+          lastSeen: now - 5 * minute,
+          clientState: "sent",
+          usage: [
+            {
+              pool: "Gemini",
+              at: now - 5 * minute,
+              input: 8.0,
+              output: 10.0,
+              cache: 2.0,
+              totalTokens: 21_000_000,
+              windowPct: 1.67,
+              sharePct: 29.4,
+              timelineSource: "buckets",
+              timeline: [
+                { at: t0 + 30 * minute, usd: 3.0, deltaUsd: 3.0 },
+                { at: t0 + 3 * hour, usd: 12.0, deltaUsd: 9.0 },
+                { at: now - 5 * minute, usd: 20.0, deltaUsd: 8.0 }
+              ]
+            }
+          ]
+        },
+        {
+          name: "新成员小雪",
+          online: true,
+          lastSeen: now - 2 * hour,
+          clientState: "evidence",
+          usage: []
+        },
+        {
+          name: "零消费待命",
+          online: true,
+          lastSeen: now - 90 * minute,
+          clientState: "sent",
+          usage: [{ pool: "Gemini", at: now - 90 * minute, input: 0, output: 0, cache: 0 }]
+        },
+        {
+          name: "离线老周",
+          online: false,
+          lastSeen: now - 4 * hour,
+          clientState: "offline",
+          usage: []
+        },
+        { name: "仅查看管理员", viewOnly: true, usage: [] }
+      ]
+    };
+
+    const { find, capture } = await openPanel(context, engine, {
+      local: { ...local, state: "sent", version: "0.4.22" },
+      report: hbReport,
+      personal: []
+    });
+
+    // Stacked area chart still counts only the 2 spending members.
+    const trendText = await find("#familyTrend").innerText();
+    assert.match(trendText, /2 人堆叠/);
+    assert.doesNotMatch(trendText, /新成员小雪|零消费待命|离线老周|仅查看管理员/);
+
+    // Heartbeat SVG includes ticks for zero-spend / evidence members and keeps every rect crisp (<= 4px).
+    const hbCheck = await find("#familyTrend .heartbeat-svg").evaluate(svg => {
+      const rects = [...svg.querySelectorAll("rect")];
+      return {
+        widths: rects.map(r => r.getBoundingClientRect().width),
+        fills: [...new Set(rects.map(r => r.getAttribute("fill")))]
+      };
+    });
+    assert.ok(hbCheck.widths.length > 0, "expected heartbeat rects");
+    for (const w of hbCheck.widths) {
+      assert.ok(w > 0 && w <= 4, `heartbeat rect width ${w} must stay <= 4`);
+    }
+    assert.ok(hbCheck.fills.includes("var(--member-2)"), "evidence member must render heartbeat tick in its palette color");
+    assert.ok(hbCheck.fills.includes("var(--member-3)"), "zero-spend online member must render heartbeat tick in its palette color");
+
+    // Member rows: evidence member shows online dot, relative time, and 在线 · 待核验 (not 本周暂无上报).
+    const evRow = find("#members > li").nth(2);
+    const evText = await evRow.innerText();
+    assert.match(evText, /新成员小雪/);
+    assert.match(evText, /2 小时前/);
+    assert.match(evText, /在线 · 待核验/);
+    assert.doesNotMatch(evText, /本周暂无上报/);
+    assert.equal(await evRow.locator(".mem-presence-dot.online").count(), 1);
+    assert.match(await evRow.locator(".mem-presence").getAttribute("title"), /\d{2}\/\d{2} \d{2}:\d{2}/);
+
+    // Offline member shows gray offline dot and relative lastSeen time.
+    const offRow = find("#members > li").nth(4);
+    const offText = await offRow.innerText();
+    assert.match(offText, /离线老周/);
+    assert.match(offText, /4 小时前/);
+    assert.equal(await offRow.locator(".mem-presence-dot.offline").count(), 1);
+    assert.match(await offRow.locator(".mem-presence").getAttribute("title"), /\d{2}\/\d{2} \d{2}:\d{2}/);
+
+    await capture("heartbeat-presence-sidebar-380", 380, "light");
+    await capture("heartbeat-presence-wide-1080", 1080, "light");
+  });
 }
