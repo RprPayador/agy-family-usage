@@ -108,7 +108,10 @@ var (
 	maxHubDiscoveryFileBytes int64 = 64 << 10
 )
 
-const vscodeExtensionStateKey = "google.google-antigravity"
+const (
+	vscodeExtensionStateKey = "google.google-antigravity"
+	vscodeAccountSwitchFile = "vscode-account-switch.json"
+)
 
 var (
 	processName              = regexp.MustCompile(`^(?:acp-server-\d{8}_\d{6}-\d+|cli-\d{8}_\d{6})\.log$`)
@@ -1802,12 +1805,37 @@ func (dirs paths) recordDesktopAtGuarded(ctx context.Context, root string, guard
 }
 
 func (dirs paths) recordVSCodeHubAtGuarded(ctx context.Context, appDir string, guard func(paths) error, login, conversation string, invocation, steps int, event string, at time.Time) error {
-	logPath := latestVSCodeHubLogPath(appDir)
-	if logPath == "" {
+	if detectEnvSignInOverride(environSource()) != "" {
+		return envSignInOverride
+	}
+	login = normalize(login)
+	if login == "" {
+		return noEvidence
+	}
+	logPath, pid, startTime, ok := uniqueLiveVSCodeHubLog(appDir, at)
+	if !ok {
 		return noEvidence
 	}
 	return dirs.recordDesktopLogAtGuarded(ctx, "vscode-hub\x00"+logPath, logPath, func() bool {
-		return dirs.vscodeProfileEmail(ctx) == normalize(login)
+		if detectEnvSignInOverride(environSource()) != "" {
+			return false
+		}
+		profileEmail, stateDBMod := dirs.vscodeProfileInfo(ctx)
+		if profileEmail != login {
+			return false
+		}
+		live := liveHubPIDs(appDir)
+		if len(live) != 1 || !live[pid] {
+			return false
+		}
+		watermark, wmOK := dirs.observeVSCodeAccountWatermark(login, stateDBMod, at)
+		if !wmOK {
+			return false
+		}
+		if !watermark.IsZero() && (startTime.IsZero() || startTime.Before(watermark)) {
+			return false
+		}
+		return true
 	}, guard, login, conversation, invocation, steps, event, at)
 }
 
@@ -1935,6 +1963,9 @@ func (dirs paths) persistDesktopProofsContext(ctx context.Context, login string,
 			continue
 		}
 		if row.VSCodeHub {
+			if detectEnvSignInOverride(environSource()) != "" {
+				continue
+			}
 			if !vscodeChecked {
 				vscodeOK = dirs.vscodeProfileEmail(ctx) == login
 				vscodeChecked = true
@@ -2081,6 +2112,7 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 	}
 	binding := anchorBinding(login)
 	guard := func(d paths) error { return d.guard(member, login, now) }
+	vscodeEnvBlocked := false
 	for _, src := range dirs.desktopSources() {
 		logPath := filepath.Join(src.root, "logs", "language_server.log")
 		if info, err := os.Lstat(logPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxDesktopLogBytes {
@@ -2106,28 +2138,40 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 		}
 		if src.vscodeHub {
 			hubKey := "vscode-hub:" + src.dir
-			if stamp, hasLogs := vscodeHubLogDirStamp(src.dir, login, since); hasLogs && (seenLogs == nil || seenLogs[hubKey] != stamp) {
-				ctx := context.Background()
-				res, _ := dirs.vscodeHubLogOwnership(ctx, src.dir, login, since, now)
-				if len(res.verified) == 0 {
-					if seenLogs != nil && dirs.vscodeProfileEmail(ctx) == login {
-						seenLogs[hubKey] = stamp
-					}
-				} else {
-					needsProfile := res.usedDefaultTrust
-					profileCheck := func() bool {
-						return !needsProfile || dirs.vscodeProfileEmail(ctx) == login
-					}
-					if err := dirs.persistDesktopLogEntriesChecked(ctx, profileCheck, guard, login, binding, res.verified, now); err != nil {
-						if errors.Is(err, proxyEnvBlocked) {
-							return proxyEnvBlocked
+			if stamp, hasLogs := vscodeHubLogDirStamp(src.dir, login, since); hasLogs {
+				if detectEnvSignInOverride(environSource()) != "" {
+					vscodeEnvBlocked = true
+					continue
+				}
+				if seenLogs == nil || seenLogs[hubKey] != stamp {
+					ctx := context.Background()
+					res, _ := dirs.vscodeHubLogOwnership(ctx, src.dir, login, since, now)
+					if len(res.verified) == 0 {
+						if seenLogs != nil && dirs.vscodeProfileEmail(ctx) == login {
+							seenLogs[hubKey] = stamp
 						}
-					} else if seenLogs != nil {
-						seenLogs[hubKey] = stamp
+					} else {
+						needsProfile := res.usedDefaultTrust
+						profileCheck := func() bool {
+							if detectEnvSignInOverride(environSource()) != "" {
+								return false
+							}
+							return !needsProfile || dirs.vscodeProfileEmail(ctx) == login
+						}
+						if err := dirs.persistDesktopLogEntriesChecked(ctx, profileCheck, guard, login, binding, res.verified, now); err != nil {
+							if errors.Is(err, proxyEnvBlocked) {
+								return proxyEnvBlocked
+							}
+						} else if seenLogs != nil {
+							seenLogs[hubKey] = stamp
+						}
 					}
 				}
 			}
 		}
+	}
+	if vscodeEnvBlocked {
+		return envSignInOverride
 	}
 	return nil
 }
@@ -2604,11 +2648,16 @@ func queryVSCodeExtensionEmail(dbCtx context.Context, dsn string) (string, bool,
 }
 
 func readVSCodeExtensionEmail(ctx context.Context, dbPath string) (string, bool, error) {
+	email, _, found, err := readVSCodeExtensionEmailWithMod(ctx, dbPath)
+	return email, found, err
+}
+
+func readVSCodeExtensionEmailWithMod(ctx context.Context, dbPath string) (string, time.Time, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return "", false, err
+		return "", time.Time{}, false, err
 	}
 	dbCtx := ctx
 	var cancel context.CancelFunc = func() {}
@@ -2617,18 +2666,18 @@ func readVSCodeExtensionEmail(ctx context.Context, dbPath string) (string, bool,
 	}
 	defer cancel()
 
-	beforeFP, _, err := statStepDBFn(dbPath)
+	beforeFP, latestMod, err := statStepDBFn(dbPath)
 	if err != nil {
-		return "", false, err
+		return "", time.Time{}, false, err
 	}
 	if beforeFP.db.size > maxVSCodeStateDBBytes {
-		return "", false, errStepDBTooLarge
+		return "", time.Time{}, false, errStepDBTooLarge
 	}
 
 	now := time.Now()
 	canDirect, directCheckErr := canDirectReadStaticStepDB(dbPath, beforeFP, now)
 	if directCheckErr != nil {
-		return "", false, directCheckErr
+		return "", time.Time{}, false, directCheckErr
 	}
 	if canDirect {
 		directDSN := url.URL{
@@ -2638,28 +2687,31 @@ func readVSCodeExtensionEmail(ctx context.Context, dbPath string) (string, bool,
 		}
 		email, found, directErr := queryVSCodeExtensionEmail(dbCtx, directDSN.String())
 		if dbCtx.Err() != nil {
-			return "", false, dbCtx.Err()
+			return "", time.Time{}, false, dbCtx.Err()
 		}
 		if directErr == nil {
-			afterFP, _, afterErr := statStepDBFn(dbPath)
+			afterFP, afterMod, afterErr := statStepDBFn(dbPath)
 			_, shmErr := os.Lstat(dbPath + "-shm")
 			if afterErr == nil && afterFP == beforeFP && errors.Is(shmErr, os.ErrNotExist) {
-				return email, found, nil
+				if afterMod.After(latestMod) {
+					latestMod = afterMod
+				}
+				return email, latestMod, found, nil
 			}
 		}
-		beforeFP, _, err = statStepDBFn(dbPath)
+		beforeFP, latestMod, err = statStepDBFn(dbPath)
 		if err != nil {
-			return "", false, err
+			return "", time.Time{}, false, err
 		}
 		if beforeFP.db.size > maxVSCodeStateDBBytes {
-			return "", false, errStepDBTooLarge
+			return "", time.Time{}, false, errStepDBTooLarge
 		}
 	}
 
 	maybeCleanupStaleStepTempDirs(now)
 	tmpDir, err := os.MkdirTemp("", stepTempDirPrefix)
 	if err != nil {
-		return "", false, err
+		return "", time.Time{}, false, err
 	}
 	defer func() {
 		_ = removeStepTempDir(tmpDir)
@@ -2668,31 +2720,38 @@ func readVSCodeExtensionEmail(ctx context.Context, dbPath string) (string, bool,
 	remaining := maxVSCodeStateDBBytes
 	snapDB := filepath.Join(tmpDir, "state.vscdb")
 	if _, err := copyStepFile(dbCtx, dbPath, snapDB, &remaining, false); err != nil {
-		return "", false, err
+		return "", time.Time{}, false, err
 	}
 	if _, err := copyStepFile(dbCtx, dbPath+"-wal", snapDB+"-wal", &remaining, true); err != nil {
-		return "", false, err
+		return "", time.Time{}, false, err
 	}
 	snapDSN := url.URL{
 		Scheme:   "file",
 		Path:     "/" + strings.TrimPrefix(filepath.ToSlash(snapDB), "/"),
 		RawQuery: "mode=rw&_pragma=busy_timeout(2000)&_pragma=trusted_schema(0)&_pragma=query_only(1)",
 	}
-	return queryVSCodeExtensionEmail(dbCtx, snapDSN.String())
+	email, found, err := queryVSCodeExtensionEmail(dbCtx, snapDSN.String())
+	return email, latestMod, found, err
 }
 
 // vscodeProfileEmail reads the Antigravity extension's active account email
 // from VS Code's state.vscdb (Code / Code - Insiders). Fails closed on any
 // unreadable/corrupt/symlink state DB or disagreement across VS Code editions.
 func (dirs paths) vscodeProfileEmail(ctx context.Context) string {
+	email, _ := dirs.vscodeProfileInfo(ctx)
+	return email
+}
+
+func (dirs paths) vscodeProfileInfo(ctx context.Context) (string, time.Time) {
 	var matched string
+	var latestMod time.Time
 	for _, dbPath := range dirs.vscodeStateDBPaths() {
-		email, found, err := readVSCodeExtensionEmail(ctx, dbPath)
+		email, modTime, found, err := readVSCodeExtensionEmailWithMod(ctx, dbPath)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return ""
+			return "", time.Time{}
 		}
 		if !found || email == "" {
 			continue
@@ -2700,10 +2759,13 @@ func (dirs paths) vscodeProfileEmail(ctx context.Context) string {
 		if matched == "" {
 			matched = email
 		} else if matched != email {
-			return ""
+			return "", time.Time{}
+		}
+		if modTime.After(latestMod) {
+			latestMod = modTime
 		}
 	}
-	return matched
+	return matched, latestMod
 }
 
 type vscodeHubLogEntry struct {
@@ -2860,25 +2922,195 @@ func liveHubPIDs(appDir string) map[int]bool {
 }
 
 func extractHubLogPID(logPath string) int {
+	pid, _ := extractHubLogMeta(logPath, time.Now())
+	return pid
+}
+
+func extractHubLogMeta(logPath string, ref time.Time) (int, time.Time) {
 	file, err := openRegularLogFile(logPath)
 	if err != nil {
-		return 0
+		return 0, time.Time{}
 	}
 	defer file.Close()
 	buf := make([]byte, 8<<10)
 	n, _ := io.ReadFull(file, buf)
 	if n <= 0 {
-		return 0
+		return 0, time.Time{}
 	}
-	match := vscodeHubPIDPattern.FindSubmatch(buf[:n])
-	if match == nil {
-		return 0
+	if ref.IsZero() {
+		ref = time.Now()
 	}
-	pid, err := strconv.Atoi(string(match[1]))
-	if err != nil || pid <= 0 {
-		return 0
+	var pid int
+	var startTime time.Time
+	var firstTime time.Time
+	for line := range bytes.Lines(buf[:n]) {
+		trimmed := trimDesktopLogLine(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var lineTime time.Time
+		if stamp := desktopTime.FindSubmatch(trimmed); stamp != nil {
+			if parsed, ok := parseDesktopTime(stamp[1], ref); ok {
+				lineTime = parsed
+				if firstTime.IsZero() {
+					firstTime = parsed
+				}
+			}
+		}
+		if match := vscodeHubPIDPattern.FindSubmatch(trimmed); match != nil {
+			if parsedPID, convErr := strconv.Atoi(string(match[1])); convErr == nil && parsedPID > 0 {
+				pid = parsedPID
+				if !lineTime.IsZero() {
+					startTime = lineTime
+				}
+				break
+			}
+		}
 	}
-	return pid
+	if startTime.IsZero() {
+		startTime = firstTime
+	}
+	return pid, startTime
+}
+
+func uniqueLiveVSCodeHubLog(appDir string, now time.Time) (string, int, time.Time, bool) {
+	livePIDs := liveHubPIDs(appDir)
+	if len(livePIDs) != 1 {
+		return "", 0, time.Time{}, false
+	}
+	var singleLivePID int
+	for pid := range livePIDs {
+		singleLivePID = pid
+	}
+	logs := listVSCodeHubLogs(appDir, time.Time{})
+	if len(logs) == 0 {
+		return "", 0, time.Time{}, false
+	}
+	latest := logs[len(logs)-1]
+	pid, startTime := extractHubLogMeta(latest.path, now)
+	if pid != singleLivePID {
+		return "", 0, time.Time{}, false
+	}
+	return latest.path, pid, startTime, true
+}
+
+type vscodeAccountSwitchState struct {
+	ActiveBinding string `json:"active_binding,omitempty"`
+	SwitchedAt    int64  `json:"switched_at,omitempty"`
+	LastSeenAt    int64  `json:"last_seen_at,omitempty"`
+}
+
+func (dirs paths) loadVSCodeAccountSwitchState() (vscodeAccountSwitchState, error) {
+	if dirs.data == "" {
+		return vscodeAccountSwitchState{}, invalidStorage
+	}
+	target := filepath.Join(dirs.data, vscodeAccountSwitchFile)
+	info, err := lstatFile(target)
+	if err != nil {
+		return vscodeAccountSwitchState{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return vscodeAccountSwitchState{}, invalidStorage
+	}
+	raw, err := readFile(target, 4096)
+	if err != nil {
+		return vscodeAccountSwitchState{}, err
+	}
+	var state vscodeAccountSwitchState
+	if !strict(raw, &state) {
+		return vscodeAccountSwitchState{}, invalidStorage
+	}
+	return state, nil
+}
+
+func (dirs paths) saveVSCodeAccountSwitchState(state vscodeAccountSwitchState) error {
+	if dirs.data == "" {
+		return invalidStorage
+	}
+	if err := ensureDataDir(dirs.data); err != nil {
+		return invalidStorage
+	}
+	target := filepath.Join(dirs.data, vscodeAccountSwitchFile)
+	if info, err := lstatFile(target); err == nil {
+		if !info.Mode().IsRegular() {
+			return invalidStorage
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return invalidStorage
+	}
+	data, err := json.Marshal(state)
+	if err != nil {
+		return invalidStorage
+	}
+	return writeAtomicMode(target, data, 0600)
+}
+
+// observeVSCodeAccountWatermark tracks the active VS Code account binding and
+// records a switch watermark whenever the observed login changes. Returns
+// (watermark, true) on success (zero watermark when no account switch has been
+// observed yet) or (zero, false) on storage corruption/failure (fail-closed).
+func (dirs paths) observeVSCodeAccountWatermark(login string, stateDBMod, now time.Time) (time.Time, bool) {
+	login = normalize(login)
+	if login == "" || dirs.data == "" {
+		return time.Time{}, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	binding := anchorBinding(login)
+	state, err := dirs.loadVSCodeAccountSwitchState()
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return time.Time{}, false
+		}
+		initial := vscodeAccountSwitchState{
+			ActiveBinding: binding,
+			LastSeenAt:    now.UnixNano(),
+		}
+		if saveErr := dirs.saveVSCodeAccountSwitchState(initial); saveErr != nil {
+			return time.Time{}, false
+		}
+		return time.Time{}, true
+	}
+	if state.ActiveBinding == "" {
+		state.ActiveBinding = binding
+		state.SwitchedAt = 0
+		state.LastSeenAt = now.UnixNano()
+		if saveErr := dirs.saveVSCodeAccountSwitchState(state); saveErr != nil {
+			return time.Time{}, false
+		}
+		return time.Time{}, true
+	}
+	if state.ActiveBinding == binding {
+		if now.UnixNano() > state.LastSeenAt {
+			state.LastSeenAt = now.UnixNano()
+			_ = dirs.saveVSCodeAccountSwitchState(state)
+		}
+		if state.SwitchedAt > 0 {
+			return time.Unix(0, state.SwitchedAt), true
+		}
+		return time.Time{}, true
+	}
+	// Account switch detected: anchor watermark to state.vscdb modification time
+	// (bounded by now) and never earlier than the previous account's last seen time.
+	switchedAt := now
+	if !stateDBMod.IsZero() && !stateDBMod.After(now) {
+		switchedAt = stateDBMod
+	}
+	if state.LastSeenAt > 0 {
+		if lastSeen := time.Unix(0, state.LastSeenAt); lastSeen.After(switchedAt) {
+			switchedAt = lastSeen
+		}
+	}
+	updated := vscodeAccountSwitchState{
+		ActiveBinding: binding,
+		SwitchedAt:    switchedAt.UnixNano(),
+		LastSeenAt:    now.UnixNano(),
+	}
+	if saveErr := dirs.saveVSCodeAccountSwitchState(updated); saveErr != nil {
+		return time.Time{}, false
+	}
+	return switchedAt, true
 }
 
 // vscodeHubLogOwnership verifies direct ResponseIDs written by VS Code's
@@ -2886,28 +3118,55 @@ func extractHubLogPID(logPath string) int {
 // `<appDir>/log/cli-*.log`.
 //
 // Security invariants:
-//   - Older session logs without explicit `applyAuthResult:` are never
+//   - Older or exited session logs without explicit `applyAuthResult:` are never
 //     default-trusted; only explicit `applyAuthResult: email=<login>,
 //     authMethod=consumer, quotaProject=` segments are accepted from them.
 //   - Default-trust (for hub sessions started with an existing keyring token)
-//     is limited to the latest session log and currently live hub PIDs, gated
-//     by pre- and post-scan checks that both dirs.login() and VS Code's
-//     state.vscdb (`google.google-antigravity`) match login.
+//     is strictly limited to a single live hub PID in liveHubPIDs whose startup
+//     timestamp is at or after the active account's switch watermark, gated by
+//     pre- and post-scan checks that dirs.login(), VS Code's state.vscdb, and
+//     the unique live hub PID all still match, with no env sign-in override.
+//   - When multiple live hub PIDs are present, default-trust is disabled for
+//     all logs (fail-closed) and only explicit `applyAuthResult:` segments are
+//     accepted.
 //   - Any auth boundary, foreign applyAuthResult, or oversized/unreadable newer
 //     log clears earlier default-trusted entries.
 func (dirs paths) vscodeHubLogOwnership(ctx context.Context, appDir, login string, since, now time.Time) (desktopLogResult, map[string]bool) {
 	login = normalize(login)
-	if login == "" {
+	if login == "" || detectEnvSignInOverride(environSource()) != "" {
 		return desktopLogResult{}, nil
 	}
 	logs := listVSCodeHubLogs(appDir, since)
 	if len(logs) == 0 {
 		return desktopLogResult{}, nil
 	}
-	profileOK := dirs.login() == login && dirs.vscodeProfileEmail(ctx) == login
+	profileEmail, stateDBMod := dirs.vscodeProfileInfo(ctx)
+	profileOK := dirs.login() == login && profileEmail == login
+	var watermark time.Time
 	var livePIDs map[int]bool
-	if profileOK && len(logs) > 1 {
-		livePIDs = liveHubPIDs(appDir)
+	if profileOK {
+		var wmOK bool
+		watermark, wmOK = dirs.observeVSCodeAccountWatermark(login, stateDBMod, now)
+		if !wmOK {
+			profileOK = false
+		} else {
+			livePIDs = liveHubPIDs(appDir)
+		}
+	}
+	singleLivePID := 0
+	liveLogIdx := -1
+	var liveStartTime time.Time
+	if profileOK && len(livePIDs) == 1 {
+		for pid := range livePIDs {
+			singleLivePID = pid
+		}
+		for i, item := range logs {
+			pid, startTime := extractHubLogMeta(item.path, now)
+			if pid == singleLivePID {
+				liveLogIdx = i
+				liveStartTime = startTime
+			}
+		}
 	}
 
 	allDefault := map[string]time.Time{}
@@ -2918,15 +3177,22 @@ func (dirs paths) vscodeHubLogOwnership(ctx context.Context, appDir, login strin
 		if ctx != nil && ctx.Err() != nil {
 			return desktopLogResult{}, nil
 		}
-		isLatest := i == len(logs)-1
-		isLive := false
-		if profileOK && !isLatest && len(livePIDs) > 0 {
-			isLive = livePIDs[extractHubLogPID(item.path)]
+		allowDefault := false
+		if profileOK && singleLivePID > 0 && i == liveLogIdx {
+			if watermark.IsZero() || (!liveStartTime.IsZero() && !liveStartTime.Before(watermark)) {
+				allowDefault = true
+			}
 		}
-		allowDefault := profileOK && (isLatest || isLive)
 		scan := scanDesktopLogFile(item.path, login, since, now, allowDefault)
 		if scan.sawBoundary || scan.sawForeign || scan.aborted {
 			clear(allDefault)
+		}
+		if !watermark.IsZero() && len(scan.defaultTrusted) > 0 {
+			for id, ev := range scan.defaultTrusted {
+				if ev.Before(watermark) {
+					delete(scan.defaultTrusted, id)
+				}
+			}
 		}
 		mergeLogEventTimes(allDefault, scan.defaultTrusted)
 		mergeLogEventTimes(allConfirmed, scan.confirmedSelf)
@@ -2936,8 +3202,13 @@ func (dirs paths) vscodeHubLogOwnership(ctx context.Context, appDir, login strin
 	}
 
 	if len(allDefault) > 0 {
-		if dirs.login() != login || dirs.vscodeProfileEmail(ctx) != login {
+		if detectEnvSignInOverride(environSource()) != "" || dirs.login() != login || dirs.vscodeProfileEmail(ctx) != login {
 			clear(allDefault)
+		} else {
+			postLive := liveHubPIDs(appDir)
+			if len(postLive) != 1 || !postLive[singleLivePID] {
+				clear(allDefault)
+			}
 		}
 	}
 
@@ -3251,19 +3522,25 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 				res := desktopLogOwnership(src.root, login, since, now)
 				mergeLogEventTimes(combined.verified, res.verified)
 				if src.vscodeHub {
-					hubRes, hubRejected := dirs.vscodeHubLogOwnership(ctx, src.dir, login, since, now)
-					for id := range hubRejected {
-						rejectedIDs[id] = true
-					}
-					mergeLogEventTimes(combined.verified, hubRes.verified)
-					for id := range hubRes.vscodeIDs {
-						if !combined.verified[id].IsZero() && !rejectedIDs[id] {
-							combined.vscodeIDs[id] = true
+					if detectEnvSignInOverride(environSource()) != "" {
+						if skips[envSignInOverride.Error()] == 0 {
+							skips[envSignInOverride.Error()]++
 						}
-					}
-					for id := range hubRes.confirmedSelfIDs {
-						if !combined.verified[id].IsZero() && !rejectedIDs[id] {
-							combined.confirmedSelfIDs[id] = true
+					} else {
+						hubRes, hubRejected := dirs.vscodeHubLogOwnership(ctx, src.dir, login, since, now)
+						for id := range hubRejected {
+							rejectedIDs[id] = true
+						}
+						mergeLogEventTimes(combined.verified, hubRes.verified)
+						for id := range hubRes.vscodeIDs {
+							if !combined.verified[id].IsZero() && !rejectedIDs[id] {
+								combined.vscodeIDs[id] = true
+							}
+						}
+						for id := range hubRes.confirmedSelfIDs {
+							if !combined.verified[id].IsZero() && !rejectedIDs[id] {
+								combined.confirmedSelfIDs[id] = true
+							}
 						}
 					}
 				}

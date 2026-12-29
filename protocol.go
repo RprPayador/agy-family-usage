@@ -57,6 +57,7 @@ var (
 	quotaEmailMismatch = errors.New("quota:email_mismatch")
 	quotaNoReset       = errors.New("quota:no_reset")
 	noEvidence         = errors.New("evidence")
+	envSignInOverride  = errors.New("env-signin-override")
 	refreshFailed      = errors.New("refresh")
 	readOnly           = errors.New("view-only")
 	reportUnavailable  = errors.New("report-unavailable")
