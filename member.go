@@ -638,13 +638,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	saved.Audit = audit.diagnosticSummary()
 	st.Audit = saved.Audit
 	if audit.Blocked {
-		skips := map[string]int{proxyEnvBlocked.Error(): 1}
-		if len(audit.EndpointVars) > 0 {
-			skips["env-endpoint-override"] = len(audit.EndpointVars)
-		}
-		if len(audit.HostsHijacks) > 0 {
-			skips["hosts-hijack"] = len(audit.HostsHijacks)
-		}
+		skips := blockedAuditSkips(audit)
 		st.Skipped = skips
 		saved.Skipped = skips
 		shouldReportPolicy := force ||
@@ -743,9 +737,35 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		}
 		return dirs.failSlot(slotKey, login, &saved, st, readOnly, now)
 	}
+	reportBlockedAudit := func(curAudit envAuditResult) error {
+		prev := saved.Audit
+		saved.Audit = curAudit.diagnosticSummary()
+		st.Audit = saved.Audit
+		skips := blockedAuditSkips(curAudit)
+		st.Skipped = skips
+		saved.Skipped = skips
+		if saved.LastState != proxyEnvBlocked.Error() || policyAuditChanged(prev, saved.Audit) {
+			if err := dirs.guard(member, login, time.Now()); err != nil {
+				return err
+			}
+			pCtx, pCancel := context.WithTimeout(ctx, 15*time.Second)
+			defer pCancel()
+			plan, policyErr := member.policyWithAudit(pCtx, clientKind, version, proxyEnvBlocked.Error(), saved.Audit)
+			if errors.Is(policyErr, denied) {
+				return denied
+			}
+			if policyErr == nil {
+				saved.Interval = plan.IntervalSeconds
+				st.Interval = plan.IntervalSeconds
+				saved.ServerAutoUpgrade = normalizeServerAutoUpgrade(plan.AutoUpgrade)
+				st.ServerAutoUpgrade = boolPtr(plan.autoUpgradeAllowed())
+			}
+		}
+		return proxyEnvBlocked
+	}
 	verify := func() error {
-		if runEnvAudit().Blocked {
-			return proxyEnvBlocked
+		if curAudit := runEnvAudit(); curAudit.Blocked {
+			return reportBlockedAudit(curAudit)
 		}
 		if err := dirs.guard(member, login, time.Now()); err != nil {
 			return err
@@ -753,8 +773,8 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		if err := member.check(ctx); err != nil {
 			return err
 		}
-		if runEnvAudit().Blocked {
-			return proxyEnvBlocked
+		if curAudit := runEnvAudit(); curAudit.Blocked {
+			return reportBlockedAudit(curAudit)
 		}
 		return dirs.guard(member, login, time.Now())
 	}
@@ -782,6 +802,11 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	saved.Pending = nil
 	quota, quotaErr := dirs.quotaWithErr(ctx, member, login)
 	if quotaErr != nil && !isQuotaDiagnostic(quotaErr) {
+		if errors.Is(quotaErr, proxyEnvBlocked) {
+			if curAudit := runEnvAudit(); curAudit.Blocked {
+				quotaErr = reportBlockedAudit(curAudit)
+			}
+		}
 		return dirs.failSlot(slotKey, login, &saved, st, quotaErr, time.Now())
 	}
 	now = time.Now()
@@ -1321,9 +1346,15 @@ func (dirs paths) readCachedQuotaContext(ctx context.Context, member membership,
 }
 
 func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, login string, timeout time.Duration) (quotaCache, error) {
+	if runEnvAudit().Blocked {
+		return quotaCache{}, proxyEnvBlocked
+	}
 	if cached, ok := dirs.readCachedQuotaContext(ctx, member, login, quotaCacheTTL, min(timeout, stateLockTimeout)); ok &&
 		!cachedQuotaHasExpiredPool([]byte(cached.Raw), login, member.Permit, cached.At, time.Now().UnixMilli()) {
 		return cached, nil
+	}
+	if runEnvAudit().Blocked {
+		return quotaCache{}, proxyEnvBlocked
 	}
 	// Never hold quota.lock while invoking external agy.exe subprocess.
 	// Real `agy usage` output omits email, so verify keyring login consistency
@@ -1343,6 +1374,9 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 	if raw == nil {
 		return quotaCache{}, quotaExecErr
 	}
+	if runEnvAudit().Blocked {
+		return quotaCache{}, proxyEnvBlocked
+	}
 	if normalize(dirs.login()) != normalizedLogin {
 		return quotaCache{}, identityMissing
 	}
@@ -1350,6 +1384,9 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 	if unlock, lockErr := dirs.lockExclusive(ctx, quotaLockFile, stateLockTimeout); lockErr == nil {
 		defer unlock()
 		qDirs := dirs.withHeldLock(quotaLockFile)
+		if runEnvAudit().Blocked {
+			return quotaCache{}, proxyEnvBlocked
+		}
 		if guardErr := qDirs.guard(member, login, time.Now()); guardErr != nil {
 			return quotaCache{}, guardErr
 		}
@@ -1379,6 +1416,9 @@ func (dirs paths) quotaWithTimeoutErr(ctx context.Context, member membership, lo
 		_ = qDirs.saveQuotaStore(store)
 		return cached, nil
 	}
+	if runEnvAudit().Blocked {
+		return quotaCache{}, proxyEnvBlocked
+	}
 	if guardErr := dirs.guard(member, login, time.Now()); guardErr != nil {
 		return quotaCache{}, guardErr
 	}
@@ -1404,9 +1444,20 @@ func policyAuditChanged(prev, curr []string) bool {
 	return !slices.Equal(a, b)
 }
 
+func blockedAuditSkips(audit envAuditResult) map[string]int {
+	skips := map[string]int{proxyEnvBlocked.Error(): 1}
+	if len(audit.EndpointVars) > 0 {
+		skips["env-endpoint-override"] = len(audit.EndpointVars)
+	}
+	if len(audit.HostsHijacks) > 0 {
+		skips["hosts-hijack"] = len(audit.HostsHijacks)
+	}
+	return skips
+}
+
 func usageEnvDenylist() map[string]bool {
-	deniedVars := make(map[string]bool, len(agyEnvSignIns)+len(endpointOverrideEnvVars)+len(customCAEnvVars))
-	for _, list := range [][]string{agyEnvSignIns, endpointOverrideEnvVars, customCAEnvVars} {
+	deniedVars := make(map[string]bool, len(agyEnvSignIns)+len(endpointOverrideEnvVars)+len(customCAEnvVars)+len(tlsDisableEnvVars))
+	for _, list := range [][]string{agyEnvSignIns, endpointOverrideEnvVars, customCAEnvVars, tlsDisableEnvVars} {
 		for _, name := range list {
 			deniedVars[strings.ToUpper(name)] = true
 		}

@@ -35,6 +35,12 @@ var endpointOverrideEnvVars = []string{
 	"GEMINI_API_BASE_URL",
 }
 
+// TLS certificate verification disable environment variables (blocking when set to "0").
+// Reported using the server-accepted custom-ca:<VAR> prefix for /v1/policy compatibility.
+var tlsDisableEnvVars = []string{
+	"NODE_TLS_REJECT_UNAUTHORIZED",
+}
+
 // Custom CA trust environment variables recorded as non-blocking audit signals
 // so legitimate developer/enterprise CA bundles (Conda, Python, curl, corp CA)
 // are not blocked while remaining visible for diagnostics.
@@ -43,6 +49,8 @@ var customCAEnvVars = []string{
 	"SSL_CERT_DIR",
 	"NODE_EXTRA_CA_CERTS",
 	"REQUESTS_CA_BUNDLE",
+	"CURL_CA_BUNDLE",
+	"GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
 }
 
 // Low-risk proxy environment variables recorded as audit signals without
@@ -51,6 +59,7 @@ var proxyEnvVars = []string{
 	"HTTP_PROXY",
 	"HTTPS_PROXY",
 	"ALL_PROXY",
+	"GRPC_PROXY",
 }
 
 // officialGoogleHosts are the official Antigravity / Cloud Code API endpoints
@@ -66,8 +75,9 @@ var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 // winINetProxyConfig represents Windows WinINET per-user proxy settings
 // (HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings).
 type winINetProxyConfig struct {
-	ProxyEnable bool
-	ProxyServer string
+	ProxyEnable   bool
+	ProxyServer   string
+	AutoConfigURL string
 }
 
 // envAuditInput bundles all external inputs required for environment and
@@ -86,6 +96,7 @@ type envAuditResult struct {
 	Blocked          bool
 	EnvSignInVars    []string
 	EndpointVars     []string
+	TLSDisableVars   []string
 	CustomCAVars     []string
 	HostsHijacks     []string
 	ProxyVars        []string
@@ -186,6 +197,14 @@ func auditEnvironment(in envAuditInput) envAuditResult {
 		}
 	}
 
+	for _, name := range tlsDisableEnvVars {
+		if slices.Contains(env[name], "0") {
+			res.TLSDisableVars = append(res.TLSDisableVars, name)
+			res.Reasons = append(res.Reasons, "custom-ca:"+name)
+			res.Blocked = true
+		}
+	}
+
 	for _, name := range customCAEnvVars {
 		if len(env[name]) > 0 {
 			res.CustomCAVars = append(res.CustomCAVars, name)
@@ -208,9 +227,21 @@ func auditEnvironment(in envAuditInput) envAuditResult {
 		}
 	}
 
+	var winINetParts []string
 	if in.WinINet.ProxyEnable && strings.TrimSpace(in.WinINet.ProxyServer) != "" {
 		res.WinINetProxy = true
-		res.WinINetProxyHost = sanitizeProxySummary(in.WinINet.ProxyServer)
+		if host := sanitizeProxySummary(in.WinINet.ProxyServer); host != "" {
+			winINetParts = append(winINetParts, host)
+		}
+	}
+	if pac := strings.TrimSpace(in.WinINet.AutoConfigURL); pac != "" {
+		res.WinINetProxy = true
+		if pacHost := sanitizeSingleProxyTarget(pac); pacHost != "" {
+			winINetParts = append(winINetParts, "pac="+pacHost)
+		}
+	}
+	if res.WinINetProxy {
+		res.WinINetProxyHost = strings.Join(winINetParts, ";")
 		if res.WinINetProxyHost != "" {
 			res.Signals = append(res.Signals, "wininet-proxy:"+res.WinINetProxyHost)
 		} else {

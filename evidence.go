@@ -1954,6 +1954,9 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 			continue
 		}
 		if err := dirs.persistDesktopLogEntries(context.Background(), src.root, guard, login, binding, res.verified, now); err != nil {
+			if errors.Is(err, proxyEnvBlocked) {
+				return proxyEnvBlocked
+			}
 			continue
 		}
 		if seenLogs != nil {
@@ -1964,6 +1967,9 @@ func (dirs paths) persistDesktopLogProofs(now time.Time, seenLogs map[string]des
 }
 
 func (dirs paths) persistDesktopLogEntries(ctx context.Context, root string, guard func(paths) error, login, binding string, verified map[string]time.Time, now time.Time) error {
+	if runEnvAudit().Blocked {
+		return proxyEnvBlocked
+	}
 	if guard != nil && !dirs.hasHeldLock(desktopEvidenceLockFile) && !dirs.isStorageEncrypted() {
 		if err := guard(dirs); err != nil {
 			return err
@@ -1975,6 +1981,9 @@ func (dirs paths) persistDesktopLogEntries(ctx context.Context, root string, gua
 	}
 	defer unlock()
 	dirs = dirs.withHeldLock(desktopEvidenceLockFile)
+	if runEnvAudit().Blocked {
+		return proxyEnvBlocked
+	}
 	if dirs.login() != login || desktopProfileEmail(root) != login {
 		return identityMissing
 	}
@@ -2042,6 +2051,9 @@ func (dirs paths) persistDesktopLogEntries(ctx context.Context, root string, gua
 	book.Accounts[binding] = acct
 	if !dirty {
 		return nil
+	}
+	if runEnvAudit().Blocked {
+		return proxyEnvBlocked
 	}
 	if dirs.login() != login || desktopProfileEmail(root) != login {
 		return identityMissing
