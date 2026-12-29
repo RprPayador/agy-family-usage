@@ -63,7 +63,7 @@ const (
 	maxVerifiedCalls          = 100000
 	maxGenMetadataRow         = 33554432
 	stepsMaxAttempts          = 3
-	maxStepDBCacheEntries     = 512
+	maxStepDBCacheEntries     = 2048
 	stepTempDirPrefix         = "agy-steps-"
 	stepTempRemoveMaxAttempts = 5
 	stepTempDirMaxAge         = 30 * time.Minute
@@ -76,8 +76,8 @@ const (
 // SQLite conversation scanning budgets (variables so unit tests can exercise
 // limits with small fixtures).
 var (
-	maxCLISessionDirs        = 256
-	maxConversationDBFiles   = 512
+	maxCLISessionDirs        = 2048
+	maxConversationDBFiles   = 2048
 	maxConversationDBBytes   = int64(256 << 20)
 	maxConversationStepsRows = 50000
 	maxGenMetadataTotalBytes = int64(64 << 20)
@@ -306,15 +306,66 @@ func isRegularDir(path string) bool {
 	return err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0
 }
 
-func (dirs paths) cliDirs() []string {
-	gemini := filepath.Join(dirs.home, ".gemini")
-	all := []string{filepath.Join(gemini, "antigravity-cli"), filepath.Join(gemini, "antigravity-acp")}
-	addUnique := func(slot string) {
-		if len(all) >= maxCLISessionDirs {
-			return
+func normalizedPathKey(path string) string {
+	cleaned := filepath.Clean(path)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+func cliSlotActivityMod(slot string, dirMod time.Time) time.Time {
+	latest := dirMod
+	logDir := filepath.Join(slot, "log")
+	if isRegularDir(logDir) {
+		entries, _ := os.ReadDir(logDir)
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() || !processName.MatchString(entry.Name()) {
+				continue
+			}
+			info, err := os.Lstat(filepath.Join(logDir, entry.Name()))
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if info.ModTime().After(latest) {
+				latest = info.ModTime()
+			}
 		}
-		if !slices.ContainsFunc(all, func(other string) bool { return pathEqual(slot, other) }) {
-			all = append(all, slot)
+	}
+	convDir := filepath.Join(slot, "conversations")
+	if isRegularDir(convDir) {
+		entries, _ := os.ReadDir(convDir)
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasSuffix(name, ".db") && !strings.HasSuffix(name, "-wal") {
+				continue
+			}
+			info, err := os.Lstat(filepath.Join(convDir, name))
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if info.ModTime().After(latest) {
+				latest = info.ModTime()
+			}
+		}
+	}
+	return latest
+}
+
+func (dirs paths) cliDirs() []string {
+	found, _ := dirs.cliDirsWithDiag(time.Time{})
+	return found
+}
+
+func (dirs paths) cliDirsWithDiag(since time.Time) ([]string, int) {
+	gemini := filepath.Join(dirs.home, ".gemini")
+	fixed := []string{filepath.Join(gemini, "antigravity-cli"), filepath.Join(gemini, "antigravity-acp")}
+	addFixed := func(slot string) {
+		if !slices.ContainsFunc(fixed, func(other string) bool { return pathEqual(slot, other) }) {
+			fixed = append(fixed, slot)
 		}
 	}
 	roots := []string{filepath.Join(gemini, "sessions")}
@@ -357,7 +408,7 @@ func (dirs paths) cliDirs() []string {
 			if !isRegularDir(acpDir) {
 				continue
 			}
-			addUnique(acpDir)
+			addFixed(acpDir)
 		}
 		if profilesRoot := filepath.Join(base, "antigravity-profiles"); isRegularDir(profilesRoot) {
 			entries, _ := os.ReadDir(profilesRoot)
@@ -371,31 +422,12 @@ func (dirs paths) cliDirs() []string {
 					continue
 				}
 				if cliDir := filepath.Join(profileDir, "antigravity-cli"); isRegularDir(cliDir) {
-					addUnique(cliDir)
+					addFixed(cliDir)
 				}
 				if profileSessions := filepath.Join(profileDir, "sessions"); isRegularDir(profileSessions) {
 					addRoot(profileSessions)
 				}
 			}
-		}
-	}
-	for index, root := range roots {
-		entries, _ := os.ReadDir(root)
-		for _, entry := range entries {
-			if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
-				continue
-			}
-			slot := filepath.Join(root, entry.Name())
-			if !isRegularDir(slot) {
-				continue
-			}
-			if index == 0 &&
-				!isRegularDir(filepath.Join(slot, "brain")) &&
-				!isRegularDir(filepath.Join(slot, "conversations")) &&
-				!isRegularDir(filepath.Join(slot, "log")) {
-				continue
-			}
-			addUnique(slot)
 		}
 	}
 	for _, t3Base := range []string{os.Getenv("T3CODE_HOME"), filepath.Join(dirs.home, ".t3")} {
@@ -413,11 +445,80 @@ func (dirs paths) cliDirs() []string {
 				if !isRegularDir(slot) {
 					continue
 				}
-				addUnique(slot)
+				addFixed(slot)
 			}
 		}
 	}
-	return all
+
+	type cliSlotCandidate struct {
+		path        string
+		activityMod time.Time
+	}
+	var dynamic []cliSlotCandidate
+	for index, root := range roots {
+		entries, _ := os.ReadDir(root)
+		for _, entry := range entries {
+			if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			slot := filepath.Join(root, entry.Name())
+			info, err := os.Lstat(slot)
+			if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			if index == 0 &&
+				!isRegularDir(filepath.Join(slot, "brain")) &&
+				!isRegularDir(filepath.Join(slot, "conversations")) &&
+				!isRegularDir(filepath.Join(slot, "log")) {
+				continue
+			}
+			if slices.ContainsFunc(fixed, func(other string) bool { return pathEqual(slot, other) }) {
+				continue
+			}
+			if slices.ContainsFunc(dynamic, func(other cliSlotCandidate) bool { return pathEqual(slot, other.path) }) {
+				continue
+			}
+			dynamic = append(dynamic, cliSlotCandidate{
+				path:        slot,
+				activityMod: cliSlotActivityMod(slot, info.ModTime()),
+			})
+		}
+	}
+
+	slices.SortFunc(dynamic, func(a, b cliSlotCandidate) int {
+		if !since.IsZero() {
+			aRecent := !a.activityMod.Before(since)
+			bRecent := !b.activityMod.Before(since)
+			if aRecent != bRecent {
+				if aRecent {
+					return -1
+				}
+				return 1
+			}
+		}
+		if !a.activityMod.Equal(b.activityMod) {
+			if a.activityMod.After(b.activityMod) {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(normalizedPathKey(a.path), normalizedPathKey(b.path))
+	})
+
+	all := make([]string, 0, len(fixed)+len(dynamic))
+	all = append(all, fixed...)
+	for _, cand := range dynamic {
+		all = append(all, cand.path)
+	}
+	limit := maxCLISessionDirs
+	if limit < 0 {
+		limit = 0
+	}
+	if len(all) > limit {
+		truncated := len(all) - limit
+		return all[:limit], truncated
+	}
+	return all, 0
 }
 
 func walk(raw []byte, visit func(int, uint64, []byte)) bool {
@@ -2484,7 +2585,11 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 		if detectEnvSignInOverride(environSource()) != "" {
 			skips["env-signin-override"]++
 		} else {
-			sources = dirs.cliDirs()
+			var truncated int
+			sources, truncated = dirs.cliDirsWithDiag(since)
+			if truncated > 0 {
+				skips["cli-dir-limit"] += truncated
+			}
 		}
 	}
 	for _, dir := range sources {
@@ -2571,6 +2676,9 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 		dl := desktopLogs[dir]
 		isOwned := ownedDirs[dir] || (isDesktop && (len(anchorProofs) > 0 || len(dl.verified) > 0))
 		folder := filepath.Join(dir, "conversations")
+		if !isRegularDir(folder) {
+			continue
+		}
 		files, _ := os.ReadDir(folder)
 		for _, file := range files {
 			if ctx.Err() != nil {
@@ -2582,12 +2690,13 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 			}
 			fullPath := filepath.Join(folder, file.Name())
 			_, latestMod, statErr := statStepDBFn(fullPath)
-			if statErr == nil && latestMod.Before(since) {
-				// Safe prune: strictly outside the [since, now] scan window.
+			if statErr != nil {
+				skips["db-read-error"]++
 				continue
 			}
-			if statErr != nil {
-				latestMod = now
+			if latestMod.Before(since) {
+				// Safe prune: strictly outside the [since, now] scan window.
+				continue
 			}
 			candidates = append(candidates, stepDBCandidate{
 				dir:         dir,
@@ -2618,12 +2727,13 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 			}
 			return 1
 		}
-		return cmp.Compare(a.path, b.path)
+		return cmp.Compare(normalizedPathKey(a.path), normalizedPathKey(b.path))
 	})
 
-	if len(candidates) > maxConversationDBFiles {
-		skips["db-limit"] += len(candidates) - maxConversationDBFiles
-		candidates = candidates[:maxConversationDBFiles]
+	limit := max(0, maxConversationDBFiles)
+	if len(candidates) > limit {
+		skips["db-limit"] += len(candidates) - limit
+		candidates = candidates[:limit]
 	}
 
 	type stepScanResult struct {
@@ -2706,7 +2816,7 @@ func (dirs paths) evidenceWithConflicts(ctx context.Context, selected scope, log
 
 	// Merge worker results on the main goroutine in deterministic path order.
 	slices.SortFunc(results, func(a, b stepScanResult) int {
-		return cmp.Compare(a.path, b.path)
+		return cmp.Compare(normalizedPathKey(a.path), normalizedPathKey(b.path))
 	})
 
 	found := map[string]call{}
