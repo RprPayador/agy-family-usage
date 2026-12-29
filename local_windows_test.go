@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -1088,9 +1089,25 @@ func TestWindowsCustomDataDirValidationAndACLGuardrails(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetTokenUser failed: %v", err)
 		}
-		sddl := sd.String()
-		if !strings.Contains(sddl, user.User.Sid.String()) {
-			t.Fatalf("expected DACL SDDL %q to contain current user SID %s", sddl, user.User.Sid.String())
+		dacl, _, err := sd.DACL()
+		if err != nil || dacl == nil {
+			t.Fatalf("sd.DACL failed: dacl=%v err=%v", dacl, err)
+		}
+		if dacl.AceCount == 0 {
+			t.Fatalf("expected non-empty DACL on %q", dirs.data)
+		}
+		for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+			var ace *windows.ACCESS_ALLOWED_ACE
+			if err := windows.GetAce(dacl, i, &ace); err != nil {
+				t.Fatalf("GetAce(%d) failed: %v", i, err)
+			}
+			if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+				t.Fatalf("unexpected ACE[%d] type %d, want ACCESS_ALLOWED_ACE_TYPE", i, ace.Header.AceType)
+			}
+			aceSID := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+			if !windows.EqualSid(aceSID, user.User.Sid) {
+				t.Fatalf("expected ACE[%d] trustee SID %s to match current user SID %s", i, aceSID.String(), user.User.Sid.String())
+			}
 		}
 
 		// Non-existent nested directory under a valid private ancestor is also accepted.
@@ -1131,8 +1148,20 @@ func TestWindowsCustomDataDirValidationAndACLGuardrails(t *testing.T) {
 		junctionDirect := filepath.Join(privateBase, "junction-direct")
 		createWindowsJunction(t, junctionDirect, privateTarget)
 
+		syncExistingSubdir := filepath.Join(syncDefault, "existing-subdir")
+		if err := os.Mkdir(syncExistingSubdir, 0700); err != nil {
+			t.Fatal(err)
+		}
 		junctionToCloud := filepath.Join(privateBase, "junction-to-cloud")
 		createWindowsJunction(t, junctionToCloud, syncDefault)
+
+		tempTarget := t.TempDir()
+		tempExistingSubdir := filepath.Join(tempTarget, "existing-subdir")
+		if err := os.Mkdir(tempExistingSubdir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		junctionToTemp := filepath.Join(privateBase, "junction-to-temp")
+		createWindowsJunction(t, junctionToTemp, tempTarget)
 
 		driveRoot := filepath.VolumeName(privateBase) + `\`
 		rejectedPaths := []string{
@@ -1166,6 +1195,11 @@ func TestWindowsCustomDataDirValidationAndACLGuardrails(t *testing.T) {
 			filepath.Join(regularFile, "child"),
 			junctionDirect,
 			filepath.Join(junctionToCloud, "child"),
+			filepath.Join(junctionToCloud, "existing-subdir"),
+			filepath.Join(junctionToCloud, "existing-subdir", "new-child"),
+			filepath.Join(junctionToTemp, "child"),
+			filepath.Join(junctionToTemp, "existing-subdir"),
+			filepath.Join(junctionToTemp, "existing-subdir", "new-child"),
 		}
 		if pf86 := os.Getenv("ProgramFiles(x86)"); pf86 != "" {
 			rejectedPaths = append(rejectedPaths, pf86, filepath.Join(pf86, "agy-data"))
@@ -1253,6 +1287,15 @@ func TestWindowsCustomDataDirValidationAndACLGuardrails(t *testing.T) {
 		junctionDir := filepath.Join(privateBase, "direct-junction")
 		createWindowsJunction(t, junctionDir, targetDir)
 
+		cloudRoot := filepath.Join(privateBase, "DirectSyncRoot")
+		cloudExistingSubdir := filepath.Join(cloudRoot, "existing-subdir")
+		if err := os.MkdirAll(cloudExistingSubdir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OneDrive", cloudRoot)
+		directJunctionToCloud := filepath.Join(privateBase, "direct-junction-to-cloud")
+		createWindowsJunction(t, directJunctionToCloud, cloudRoot)
+
 		driveRoot := filepath.VolumeName(privateBase) + `\`
 		blockedDirect := []string{
 			`relative\dir`,
@@ -1269,6 +1312,8 @@ func TestWindowsCustomDataDirValidationAndACLGuardrails(t *testing.T) {
 			os.Getenv("TEMP"),
 			filepath.Join(privateBase, "OneDrive", "agy-sub"),
 			junctionDir,
+			filepath.Join(directJunctionToCloud, "existing-subdir"),
+			filepath.Join(directJunctionToCloud, "existing-subdir", "new-child"),
 		}
 
 		for _, bad := range blockedDirect {
@@ -1291,6 +1336,56 @@ func TestWindowsCustomDataDirValidationAndACLGuardrails(t *testing.T) {
 		}
 		if aclCalls != 0 {
 			t.Fatalf("dataDirACL was called %d times on blocked paths, want 0", aclCalls)
+		}
+	})
+
+	// 5. Reject paths whose final resolved path is UNC or cannot be resolved.
+	t.Run("rejects UNC or unresolvable final paths fail-closed", func(t *testing.T) {
+		existingDir := filepath.Join(privateBase, "unc-resolved-existing")
+		if err := os.Mkdir(existingDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		origResolve := resolveFinalPathFunc
+		origACL := dataDirACL
+		t.Cleanup(func() {
+			resolveFinalPathFunc = origResolve
+			dataDirACL = origACL
+		})
+
+		aclCalled := false
+		dataDirACL = func(string) error {
+			aclCalled = true
+			return nil
+		}
+
+		for _, tc := range []struct {
+			name string
+			fn   func(string) (string, error)
+		}{
+			{
+				name: "UNC final path",
+				fn:   func(string) (string, error) { return `\\server\share\agy-data`, nil },
+			},
+			{
+				name: "resolution error",
+				fn:   func(string) (string, error) { return "", invalidStorage },
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resolveFinalPathFunc = tc.fn
+				for _, target := range []string{existingDir, filepath.Join(existingDir, "new-child")} {
+					t.Setenv("AGY_FAMILY_USAGE_DATA", target)
+					if _, err := layout(); !errors.Is(err, invalidStorage) {
+						t.Fatalf("layout() on %q = %v, want invalidStorage", target, err)
+					}
+					if err := ensureDataDir(target); !errors.Is(err, invalidStorage) {
+						t.Fatalf("ensureDataDir(%q) = %v, want invalidStorage", target, err)
+					}
+				}
+			})
+		}
+		if aclCalled {
+			t.Fatal("dataDirACL must not be invoked when final path resolution fails or points to UNC")
 		}
 	})
 }

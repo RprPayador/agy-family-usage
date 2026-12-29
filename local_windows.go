@@ -23,6 +23,7 @@ var (
 	currentOwnerSIDsFunc = currentProcessOwnerSIDs
 	fileOwnerSIDFunc     = pathOwnerSID
 	fileAttributesFunc   = pathFileAttributes
+	resolveFinalPathFunc = resolveFinalPath
 )
 
 func isTransientIOConflict(err error) bool {
@@ -76,6 +77,49 @@ func stripExtendedPathPrefix(path string) string {
 	return path
 }
 
+// resolveFinalPath opens path with FILE_FLAG_BACKUP_SEMANTICS (without
+// FILE_FLAG_OPEN_REPARSE_POINT) so NTFS resolves all symlinks and junctions
+// along the path, then queries the normalized DOS final path via
+// GetFinalPathNameByHandle. UNC and non-local final paths are rejected.
+func resolveFinalPath(path string) (string, error) {
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return "", err
+	}
+	handle, err := windows.CreateFile(
+		ptr,
+		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS,
+		0,
+	)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(handle)
+
+	buf := make([]uint16, windows.MAX_PATH)
+	for {
+		n, err := windows.GetFinalPathNameByHandle(handle, &buf[0], uint32(len(buf)), 0)
+		if err != nil {
+			return "", err
+		}
+		if n < uint32(len(buf)) {
+			resolved := stripExtendedPathPrefix(windows.UTF16ToString(buf[:n]))
+			if !localPath(resolved) {
+				return "", fmt.Errorf("%w: final path is not a local drive path", invalidStorage)
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if n > windows.MAX_LONG_PATH {
+			return "", fmt.Errorf("%w: final path exceeds maximum length", invalidStorage)
+		}
+		buf = make([]uint16, n)
+	}
+}
+
 // canonicalDataDir normalizes dataDir by resolving symlinks, junctions, and 8.3
 // short names along the longest existing ancestor prefix.
 func canonicalDataDir(dataDir string) string {
@@ -89,8 +133,7 @@ func canonicalDataDir(dataDir string) string {
 	cur := cleaned
 	var suffix []string
 	for {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			resolved = stripExtendedPathPrefix(resolved)
+		if resolved, err := resolveFinalPathFunc(cur); err == nil {
 			for i := len(suffix) - 1; i >= 0; i-- {
 				resolved = filepath.Join(resolved, suffix[i])
 			}
@@ -278,19 +321,16 @@ func validateNearestExistingAncestor(cleaned string, blockTempSubdirs bool) erro
 			if isSystemOrPublicPath(cur) || isCloudSyncPath(cur) || (blockTempSubdirs && isTempPath(cur)) {
 				return fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA parent directory is in a restricted location", invalidStorage)
 			}
-			if pAttrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-				resolved, evalErr := filepath.EvalSymlinks(cur)
-				resolved = stripExtendedPathPrefix(resolved)
-				if evalErr != nil || !localPath(resolved) {
-					return fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA parent directory is a restricted reparse point", invalidStorage)
-				}
-				if isSystemOrPublicPath(resolved) || isCloudSyncPath(resolved) || (blockTempSubdirs && isTempPath(resolved)) {
-					return fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA parent directory points to a restricted location", invalidStorage)
-				}
-				rAttrs, rErr := fileAttributesFunc(resolved)
-				if rErr != nil || rAttrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-					return fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA parent directory is not a valid directory", invalidStorage)
-				}
+			resolved, evalErr := resolveFinalPathFunc(cur)
+			if evalErr != nil || !localPath(resolved) {
+				return fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA parent directory cannot be resolved to a local path", invalidStorage)
+			}
+			if isSystemOrPublicPath(resolved) || isCloudSyncPath(resolved) || (blockTempSubdirs && isTempPath(resolved)) {
+				return fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA parent directory points to a restricted location", invalidStorage)
+			}
+			rAttrs, rErr := fileAttributesFunc(resolved)
+			if rErr != nil || rAttrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+				return fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA parent directory is not a valid directory", invalidStorage)
 			}
 			return nil
 		}
@@ -331,6 +371,14 @@ func validateCustomDataDir(raw string) (string, error) {
 		}
 		if attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
 			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA must be a directory", invalidStorage)
+		}
+		resolved, evalErr := resolveFinalPathFunc(cleaned)
+		if evalErr != nil || !localPath(resolved) {
+			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA cannot be resolved to a local path", invalidStorage)
+		}
+		if isDriveRoot(resolved) || isProtectedUserRootDir(resolved) ||
+			isSystemOrPublicPath(resolved) || isTempPath(resolved) || isCloudSyncPath(resolved) {
+			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA resolves to a restricted location", invalidStorage)
 		}
 		if verifyDirOwner(cleaned) != nil {
 			return "", fmt.Errorf("%w: AGY_FAMILY_USAGE_DATA must be owned by current user", invalidStorage)
@@ -453,6 +501,14 @@ func ensureDataDir(dir string) error {
 		attrs, err = fileAttributesFunc(cleaned)
 	}
 	if err != nil || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return invalidStorage
+	}
+	resolved, evalErr := resolveFinalPathFunc(cleaned)
+	if evalErr != nil || !localPath(resolved) {
+		return invalidStorage
+	}
+	if isDriveRoot(resolved) || isProtectedUserRootDir(resolved) ||
+		isSystemOrPublicPath(resolved) || isDirectTempDir(resolved) || isCloudSyncPath(resolved) {
 		return invalidStorage
 	}
 	if verifyDirOwner(cleaned) != nil {
