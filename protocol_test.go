@@ -266,7 +266,7 @@ func TestDecodeResponsePreservesRetainedAndAutoUpgrade(t *testing.T) {
 		}
 	})
 
-	t.Run("autoUpgrade_tristate_decoding", func(t *testing.T) {
+	t.Run("policy_autoUpgrade_tristate_decoding", func(t *testing.T) {
 		cases := []struct {
 			name    string
 			payload string
@@ -275,23 +275,23 @@ func TestDecodeResponsePreservesRetainedAndAutoUpgrade(t *testing.T) {
 		}{
 			{
 				name:    "omitted",
-				payload: `{"group":"g","now":1766133480000,"uploadAllowed":true,"pools":[],"members":[]}`,
+				payload: `{"intervalSeconds":300,"uploadAllowed":true}`,
 				wantNil: true,
 			},
 			{
 				name:    "true",
-				payload: `{"group":"g","now":1766133480000,"uploadAllowed":true,"autoUpgrade":true,"pools":[],"members":[]}`,
+				payload: `{"intervalSeconds":300,"uploadAllowed":true,"autoUpgrade":true}`,
 				wantVal: true,
 			},
 			{
 				name:    "false",
-				payload: `{"group":"g","now":1766133480000,"uploadAllowed":true,"autoUpgrade":false,"pools":[],"members":[]}`,
+				payload: `{"intervalSeconds":300,"uploadAllowed":true,"autoUpgrade":false}`,
 				wantVal: false,
 			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				var got familyReport
+				var got clientPolicy
 				if !decodeResponse([]byte(tc.payload), &got) {
 					t.Fatalf("decodeResponse failed for %s", tc.name)
 				}
@@ -305,6 +305,18 @@ func TestDecodeResponsePreservesRetainedAndAutoUpgrade(t *testing.T) {
 					t.Fatalf("got AutoUpgrade = %v, want %v", got.AutoUpgrade, tc.wantVal)
 				}
 			})
+		}
+		// familyReport must remain tolerant if a server ever sends autoUpgrade, without binding or re-emitting it.
+		var rep familyReport
+		if !decodeResponse([]byte(`{"group":"g","now":1766133480000,"uploadAllowed":true,"autoUpgrade":false,"pools":[],"members":[]}`), &rep) {
+			t.Fatalf("familyReport decodeResponse should tolerate unknown autoUpgrade")
+		}
+		encoded, err := json.Marshal(rep)
+		if err != nil {
+			t.Fatalf("marshal familyReport: %v", err)
+		}
+		if strings.Contains(string(encoded), `"autoUpgrade"`) {
+			t.Fatalf("familyReport must not re-emit ghost field autoUpgrade: %s", encoded)
 		}
 	})
 }
@@ -392,6 +404,125 @@ func TestAmountRetainedAggregationInAddModelAndCompactModels(t *testing.T) {
 		}
 		if strings.Contains(string(raw), `"retained"`) {
 			t.Fatalf("expected false Retained to be omitted from upload JSON, got %s", string(raw))
+		}
+	})
+}
+
+func TestDecodeResponseMemberHeartbeatFields(t *testing.T) {
+	t.Run("decodes_and_roundtrips_online_lastSeen_clientState", func(t *testing.T) {
+		raw := []byte(`{
+			"group": "hb-family",
+			"now": 1766133480000,
+			"uploadAllowed": true,
+			"pools": [],
+			"members": [
+				{
+					"name": "evidence-member",
+					"online": true,
+					"lastSeen": 1766133360000,
+					"clientState": "evidence",
+					"usage": []
+				},
+				{
+					"name": "active-member",
+					"you": true,
+					"online": true,
+					"lastSeen": 1766133420000,
+					"clientState": "sent",
+					"usage": []
+				},
+				{
+					"name": "offline-member",
+					"online": false,
+					"lastSeen": 1766126280000,
+					"clientState": "offline",
+					"usage": []
+				}
+			]
+		}`)
+
+		var got familyReport
+		if !decodeResponse(raw, &got) {
+			t.Fatalf("decodeResponse returned false for familyReport with heartbeat fields")
+		}
+		if len(got.Members) != 3 {
+			t.Fatalf("len(got.Members) = %d, want 3", len(got.Members))
+		}
+
+		checkMember := func(idx int, wantName string, wantOnline bool, wantLastSeen int64, wantState string) {
+			t.Helper()
+			m := got.Members[idx]
+			if m.Name != wantName {
+				t.Fatalf("member[%d].Name = %q, want %q", idx, m.Name, wantName)
+			}
+			if m.Online == nil || *m.Online != wantOnline {
+				t.Fatalf("member[%d].Online = %v, want %v", idx, m.Online, wantOnline)
+			}
+			if m.LastSeen != wantLastSeen {
+				t.Fatalf("member[%d].LastSeen = %d, want %d", idx, m.LastSeen, wantLastSeen)
+			}
+			if m.ClientState != wantState {
+				t.Fatalf("member[%d].ClientState = %q, want %q", idx, m.ClientState, wantState)
+			}
+		}
+
+		checkMember(0, "evidence-member", true, 1766133360000, "evidence")
+		checkMember(1, "active-member", true, 1766133420000, "sent")
+		checkMember(2, "offline-member", false, 1766126280000, "offline")
+
+		encoded, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("json.Marshal(got) failed: %v", err)
+		}
+		var roundTrip familyReport
+		if !decodeResponse(encoded, &roundTrip) {
+			t.Fatalf("decodeResponse failed on round-trip JSON")
+		}
+		if roundTrip.Members[0].Online == nil || !*roundTrip.Members[0].Online || roundTrip.Members[0].ClientState != "evidence" || roundTrip.Members[0].LastSeen != 1766133360000 {
+			t.Fatalf("round-trip mismatch for evidence member: %+v", roundTrip.Members[0])
+		}
+		if roundTrip.Members[2].Online == nil || *roundTrip.Members[2].Online || roundTrip.Members[2].ClientState != "offline" || roundTrip.Members[2].LastSeen != 1766126280000 {
+			t.Fatalf("round-trip mismatch for offline member: %+v", roundTrip.Members[2])
+		}
+	})
+
+	t.Run("legacy_server_omitting_heartbeat_fields_decodes_to_nil_and_zero", func(t *testing.T) {
+		raw := []byte(`{
+			"group": "legacy-family",
+			"now": 1766133480000,
+			"uploadAllowed": true,
+			"pools": [],
+			"members": [
+				{"name": "legacy-member", "usage": []}
+			]
+		}`)
+
+		var got familyReport
+		if !decodeResponse(raw, &got) {
+			t.Fatalf("decodeResponse returned false for legacy familyReport")
+		}
+		if len(got.Members) != 1 {
+			t.Fatalf("len(got.Members) = %d, want 1", len(got.Members))
+		}
+		m := got.Members[0]
+		if m.Online != nil {
+			t.Fatalf("expected Online == nil when omitted, got %v", *m.Online)
+		}
+		if m.LastSeen != 0 {
+			t.Fatalf("expected LastSeen == 0 when omitted, got %d", m.LastSeen)
+		}
+		if m.ClientState != "" {
+			t.Fatalf("expected ClientState == \"\" when omitted, got %q", m.ClientState)
+		}
+
+		encoded, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("json.Marshal(got) failed: %v", err)
+		}
+		for _, key := range []string{`"online"`, `"lastSeen"`, `"clientState"`} {
+			if strings.Contains(string(encoded), key) {
+				t.Fatalf("expected omitted field %s to be absent in marshaled JSON, got %s", key, string(encoded))
+			}
 		}
 	})
 }
@@ -496,8 +627,8 @@ func TestEarlyResetHeaderAndTenFieldRoundTrip(t *testing.T) {
 	if err := member.request(t.Context(), "/v1/usage", member.Upload, snap, nil, false, false); err != nil {
 		t.Fatalf("/v1/usage request failed: %v", err)
 	}
-	if gotHeaders["/v1/usage"] != "1" {
-		t.Fatalf("/v1/usage %s = %q, want \"1\"", hdrEarlyReset, gotHeaders["/v1/usage"])
+	if gotHeaders["/v1/usage"] != "" {
+		t.Fatalf("/v1/usage %s = %q, want empty (report capability headers belong on /v1/check report requests)", hdrEarlyReset, gotHeaders["/v1/usage"])
 	}
 
 	var decoded familyReport

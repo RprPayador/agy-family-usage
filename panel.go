@@ -83,7 +83,10 @@ func (dirs paths) detectInstalledUpgrade() string {
 			consider(readRegularVersionFile(filepath.Join(root, "plugin.json"), maxDiskVersionFileBytes))
 		}
 	}
-	if trusted := dirs.trustedDataDir(); trusted != "" {
+	if dataDir := strings.TrimSpace(dirs.data); dataDir != "" {
+		consider(readRegularVersionFile(filepath.Join(dataDir, "plugin-updates", clientKind+".json"), 4096))
+	}
+	if trusted := strings.TrimSpace(dirs.trustedDataDir()); trusted != "" && trusted != strings.TrimSpace(dirs.data) {
 		consider(readRegularVersionFile(filepath.Join(trusted, "plugin-updates", clientKind+".json"), 4096))
 	}
 	return best
@@ -113,13 +116,7 @@ type panelResult struct {
 }
 
 func (member membership) panelReportOnce(ctx context.Context) (familyReport, error) {
-	headers := map[string]string{
-		"Accept":                  reportMediaType,
-		"X-Magpie-Family-Metrics": "1",
-		"X-Magpie-Family-Limits":  "1",
-		hdrEstimateMeta:           "1",
-		hdrEarlyReset:             "1",
-	}
+	headers := reportRequestHeaders()
 	response, err := member.raw(ctx, http.MethodPost, "/v1/check", member.Upload, nil, headers)
 	if err != nil {
 		return familyReport{}, err

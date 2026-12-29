@@ -225,6 +225,45 @@ func hasEnvelopeMagic(data []byte) bool {
 	return len(data) >= len(envelopeMagic) && bytes.Equal(data[:len(envelopeMagic)], envelopeMagic)
 }
 
+func fileHasEncryptedEnvelope(path string, buf []byte) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, invalidStorage
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%w: state file cannot be a symlink or non-regular file", invalidStorage)
+	}
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, invalidStorage
+	}
+	n, readErr := io.ReadFull(f, buf)
+	_ = f.Close()
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return false, invalidStorage
+	}
+	return n >= len(envelopeMagic) && hasEnvelopeMagic(buf[:n]), nil
+}
+
+// hasExistingEncryptedStateFiles performs a read-only scan of protectedStorageFiles
+// and storageSealFile without acquiring any business locks.
+func hasExistingEncryptedStateFiles(dataDir string) (bool, error) {
+	buf := make([]byte, len(envelopeMagic))
+	for _, name := range protectedStorageFiles {
+		hasEnc, err := fileHasEncryptedEnvelope(filepath.Join(dataDir, name), buf)
+		if err != nil || hasEnc {
+			return hasEnc, err
+		}
+	}
+	return fileHasEncryptedEnvelope(filepath.Join(dataDir, storageSealFile), buf)
+}
+
 func envelopeAAD(version byte, name string) []byte {
 	base := filepath.Base(name)
 	aad := make([]byte, 0, len(aadPrefix)+2+len(base))
@@ -498,6 +537,16 @@ func getOrCreateMasterKeyLocked(dataDir string) ([]byte, error) {
 	}
 	key, err := loadKeyFromStoreLocked(store, dataDir)
 	if errors.Is(err, errKeyNotFound) {
+		hasEnc, encErr := hasExistingEncryptedStateFiles(dataDir)
+		if encErr != nil {
+			return nil, encErr
+		}
+		if hasEnc {
+			return nil, fmt.Errorf(
+				"%w: master key missing for data directory with existing encrypted files (restore your system keystore or run `agy-usage stop --consent` and re-join)",
+				invalidStorage,
+			)
+		}
 		key, err = store.createKey(dataDir)
 		if errors.Is(err, errKeyExists) {
 			key, err = loadKeyFromStoreLocked(store, dataDir)

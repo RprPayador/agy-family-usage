@@ -2,7 +2,7 @@ param(
     [string]$Output = (Join-Path $PSScriptRoot 'dist'),
     [ValidatePattern('^$|^[a-f0-9]{64}$')][string]$UpdatePublicKey = '',
     [string]$SigningKey = '',
-    [ValidateSet('v1', 'v2', 'agy-family-usage/manifest/v1', 'agy-family-usage/manifest/v2')][string]$ManifestSchema = 'v2',
+    [ValidateSet('', 'v1', 'v2', 'agy-family-usage/manifest/v1', 'agy-family-usage/manifest/v2')][string]$ManifestSchema = '',
     [switch]$ServerManifestV2Ready,
     [string]$ServerRepo = $env:AGY_MAGPIE_SERVER_REPO,
     [string[]]$Platforms = @('windows-amd64', 'darwin-arm64', 'darwin-amd64'),
@@ -103,6 +103,27 @@ try {
     [IO.Directory]::CreateDirectory($destination) | Out-Null
     $manifest = Get-Content -LiteralPath 'plugin.json' -Raw -Encoding UTF8 | ConvertFrom-Json
     $ver = $manifest.version
+
+    if (-not $ManifestSchema -and $env:AGY_MANIFEST_SCHEMA) {
+        $ManifestSchema = $env:AGY_MANIFEST_SCHEMA.Trim()
+    }
+    if (-not $ManifestSchema) {
+        $isBelowV2 = $false
+        if ($ver -match '^(\d+)\.(\d+)\.(\d+)$') {
+            $parts = @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
+            $min = @(0, 4, 23)
+            for ($i = 0; $i -lt 3; $i++) {
+                if ($parts[$i] -ne $min[$i]) {
+                    $isBelowV2 = ($parts[$i] -lt $min[$i])
+                    break
+                }
+            }
+        }
+        $ManifestSchema = if ($isBelowV2) { 'v1' } else { 'v2' }
+    }
+    if ($ManifestSchema -notin @('v1', 'v2', 'agy-family-usage/manifest/v1', 'agy-family-usage/manifest/v2')) {
+        throw "Invalid -ManifestSchema: $ManifestSchema (expected v1 or v2)"
+    }
 
     if (-not $SigningKey -and -not $AllowUnsigned) {
         throw 'Release builds require -SigningKey to generate signed manifest.json artifacts (pass -AllowUnsigned only for local development builds).'

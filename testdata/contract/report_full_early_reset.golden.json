@@ -1,0 +1,370 @@
+{
+  "group": "Contract-Family",
+  "now": 1798163519000,
+  "uploadAllowed": true,
+  "pools": [
+    {
+      "name": "Gemini",
+      "start": 1798155000000,
+      "cycleStart": 1797759446000,
+      "used": 10,
+      "read": 1798163519000,
+      "reset": 1798364246000,
+      "capacityX": 20,
+      "estimate": 1000,
+      "estimateBasis": "live_total",
+      "estimateBias": "low",
+      "estimateNote": "可能偏低 · 有成员未上报/久未同步 · 本周期含提前重置 · 重置前归档 $600.00 + 重置后整窗 $1000 = 合计 $1600",
+      "earlyResetCount": 1,
+      "earlyResetAt": 1798155000000,
+      "earlyResets": [
+        1798155000000
+      ],
+      "quotaSource": "member",
+      "quotaReadAt": 1798163519,
+      "lastUsageAt": 1798163518,
+      "observations": [
+        {
+          "at": 1798156800000,
+          "used": 0,
+          "usd": 0
+        },
+        {
+          "at": 1798163519000,
+          "used": 10,
+          "usd": 100
+        }
+      ],
+      "cycleObservations": [
+        {
+          "at": 1798154100000,
+          "used": 40,
+          "usd": 400
+        },
+        {
+          "at": 1798156800000,
+          "used": 0,
+          "usd": 600
+        },
+        {
+          "at": 1798163519000,
+          "used": 10,
+          "usd": 700
+        }
+      ],
+      "usageTimeline": [
+        {
+          "at": 1798155000000,
+          "usd": 0,
+          "windowPct": 0
+        },
+        {
+          "at": 1798160400000,
+          "usd": 0,
+          "windowPct": 0
+        },
+        {
+          "at": 1798162200000,
+          "usd": 65,
+          "deltaUsd": 65,
+          "inputTokens": 70000,
+          "outputTokens": 35000,
+          "cacheTokens": 15000,
+          "totalTokens": 120000,
+          "windowPct": 6.5
+        },
+        {
+          "at": 1798163519000,
+          "usd": 100,
+          "deltaUsd": 35,
+          "inputTokens": 100000,
+          "outputTokens": 50000,
+          "cacheTokens": 25000,
+          "totalTokens": 175000,
+          "windowPct": 10
+        }
+      ],
+      "cycleUsageTimeline": [
+        {
+          "at": 1797759446000,
+          "usd": 0,
+          "windowPct": 0
+        },
+        {
+          "at": 1798147800000,
+          "usd": 0,
+          "windowPct": 0
+        },
+        {
+          "at": 1798149600000,
+          "usd": 200,
+          "deltaUsd": 200,
+          "inputTokens": 200000,
+          "outputTokens": 71429,
+          "cacheTokens": 35714,
+          "totalTokens": 307143,
+          "estimatedTokens": true,
+          "windowPct": 20
+        },
+        {
+          "at": 1798153200000,
+          "usd": 200,
+          "inputTokens": 200000,
+          "outputTokens": 71429,
+          "cacheTokens": 35714,
+          "totalTokens": 307143,
+          "estimatedTokens": true,
+          "windowPct": 20
+        },
+        {
+          "at": 1798155000000,
+          "usd": 600,
+          "deltaUsd": 400,
+          "inputTokens": 800000,
+          "outputTokens": 271429,
+          "cacheTokens": 135714,
+          "totalTokens": 1207143,
+          "estimatedTokens": true,
+          "windowPct": 60
+        },
+        {
+          "at": 1798160400000,
+          "usd": 600,
+          "inputTokens": 800000,
+          "outputTokens": 271429,
+          "cacheTokens": 135714,
+          "totalTokens": 1207143,
+          "estimatedTokens": true,
+          "windowPct": 60
+        },
+        {
+          "at": 1798162200000,
+          "usd": 665,
+          "deltaUsd": 65,
+          "inputTokens": 870000,
+          "outputTokens": 306429,
+          "cacheTokens": 150714,
+          "totalTokens": 1327143,
+          "estimatedTokens": true,
+          "windowPct": 66.5
+        },
+        {
+          "at": 1798163519000,
+          "usd": 700,
+          "deltaUsd": 35,
+          "inputTokens": 900000,
+          "outputTokens": 321429,
+          "cacheTokens": 160714,
+          "totalTokens": 1382143,
+          "estimatedTokens": true,
+          "windowPct": 70
+        }
+      ]
+    }
+  ],
+  "members": [
+    {
+      "name": "主号",
+      "you": true,
+      "quotaLimitX": 4,
+      "quotaLimitPct": 20,
+      "deviceCount": 2,
+      "usage": [
+        {
+          "pool": "Gemini",
+          "at": 1798163519000,
+          "totalTokens": 175000,
+          "windowPct": 10,
+          "windowPctBasis": "pool_share",
+          "sharePct": 100,
+          "timelineSource": "buckets",
+          "timeline": [
+            {
+              "at": 1798155000000,
+              "usd": 0,
+              "windowPct": 0
+            },
+            {
+              "at": 1798160400000,
+              "usd": 0,
+              "windowPct": 0
+            },
+            {
+              "at": 1798162200000,
+              "usd": 65,
+              "deltaUsd": 65,
+              "inputTokens": 70000,
+              "outputTokens": 35000,
+              "cacheTokens": 15000,
+              "totalTokens": 120000,
+              "windowPct": 6.5
+            },
+            {
+              "at": 1798163519000,
+              "usd": 100,
+              "deltaUsd": 35,
+              "inputTokens": 100000,
+              "outputTokens": 50000,
+              "cacheTokens": 25000,
+              "totalTokens": 175000,
+              "windowPct": 10
+            }
+          ],
+          "quotaLimitX": 4,
+          "quotaLimitPct": 20,
+          "quotaLimitUsedPct": 50,
+          "deviceCount": 2,
+          "preReset": {
+            "input": 300,
+            "output": 100,
+            "cache": 0,
+            "inputTokens": 600000,
+            "outputTokens": 200000,
+            "cacheTokens": 100000,
+            "unpriced": 0,
+            "models": [
+              {
+                "model": "gemini-2.5-pro",
+                "input": 300,
+                "output": 100,
+                "cache": 0,
+                "unpriced": 0
+              }
+            ]
+          },
+          "preResetTokens": 900000,
+          "cycleTimeline": [
+            {
+              "at": 1797759446000,
+              "usd": 0,
+              "windowPct": 0
+            },
+            {
+              "at": 1798153200000,
+              "usd": 0,
+              "windowPct": 0
+            },
+            {
+              "at": 1798155000000,
+              "usd": 400,
+              "deltaUsd": 400,
+              "inputTokens": 600000,
+              "outputTokens": 200000,
+              "cacheTokens": 100000,
+              "totalTokens": 900000,
+              "windowPct": 40
+            },
+            {
+              "at": 1798160400000,
+              "usd": 400,
+              "inputTokens": 600000,
+              "outputTokens": 200000,
+              "cacheTokens": 100000,
+              "totalTokens": 900000,
+              "windowPct": 40
+            },
+            {
+              "at": 1798162200000,
+              "usd": 465,
+              "deltaUsd": 65,
+              "inputTokens": 670000,
+              "outputTokens": 235000,
+              "cacheTokens": 115000,
+              "totalTokens": 1020000,
+              "windowPct": 46.5
+            },
+            {
+              "at": 1798163519000,
+              "usd": 500,
+              "deltaUsd": 35,
+              "inputTokens": 700000,
+              "outputTokens": 250000,
+              "cacheTokens": 125000,
+              "totalTokens": 1075000,
+              "windowPct": 50
+            }
+          ],
+          "input": 60,
+          "output": 40,
+          "cache": 0,
+          "inputTokens": 100000,
+          "outputTokens": 50000,
+          "cacheTokens": 25000,
+          "unpriced": 0
+        }
+      ]
+    },
+    {
+      "name": "仅重置前",
+      "deviceCount": 1,
+      "usage": [
+        {
+          "pool": "Gemini",
+          "at": 1798154687000,
+          "windowPct": 0,
+          "windowPctBasis": "pool_share",
+          "sharePct": 0,
+          "deviceCount": 1,
+          "preReset": {
+            "input": 120,
+            "output": 80,
+            "cache": 0,
+            "inputTokens": 40000000,
+            "outputTokens": 5333333,
+            "unpriced": 0
+          },
+          "preResetTokens": 45333333,
+          "preResetEstimatedTokens": true,
+          "cycleTimeline": [
+            {
+              "at": 1797759446000,
+              "usd": 0,
+              "windowPct": 0
+            },
+            {
+              "at": 1798147800000,
+              "usd": 0,
+              "windowPct": 0
+            },
+            {
+              "at": 1798149600000,
+              "usd": 200,
+              "deltaUsd": 200,
+              "inputTokens": 40000000,
+              "outputTokens": 5333333,
+              "totalTokens": 45333333,
+              "estimatedTokens": true,
+              "windowPct": 20
+            },
+            {
+              "at": 1798154687000,
+              "usd": 200,
+              "inputTokens": 40000000,
+              "outputTokens": 5333333,
+              "totalTokens": 45333333,
+              "estimatedTokens": true,
+              "windowPct": 20
+            }
+          ],
+          "input": 0,
+          "output": 0,
+          "cache": 0,
+          "unpriced": 0,
+          "incomplete": true
+        }
+      ]
+    },
+    {
+      "name": "仅查看",
+      "viewOnly": true,
+      "usage": []
+    }
+  ],
+  "limits": {
+    "Gemini": {
+      "reset": 1798364246000,
+      "capacityX": 20,
+      "estimate": 1000
+    }
+  }
+}

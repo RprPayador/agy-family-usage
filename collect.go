@@ -845,6 +845,9 @@ func (dirs paths) saveBookForSlot(slotKey string, book *bookFile) error {
 	if book == nil || !validBookFile(book) {
 		return invalidStorage
 	}
+	if err := dirs.guardWrite(historyFile); err != nil {
+		return err
+	}
 	if slotKey == "" {
 		slotKey = book.Binding
 	}

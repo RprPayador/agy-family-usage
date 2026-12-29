@@ -57,15 +57,29 @@ var (
 	quotaEmailMismatch = errors.New("quota:email_mismatch")
 	quotaNoReset       = errors.New("quota:no_reset")
 	noEvidence         = errors.New("evidence")
+	envSignInOverride  = errors.New("env-signin-override")
 	refreshFailed      = errors.New("refresh")
 	readOnly           = errors.New("view-only")
 	reportUnavailable  = errors.New("report-unavailable")
 	hostName           = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$`)
 )
 
-const reportMediaType = "application/vnd.magpie.family-report+json"
-const hdrEstimateMeta = "X-Magpie-Family-Estimate-Meta"
-const hdrEarlyReset = "X-Magpie-Family-Early-Reset"
+const (
+	reportMediaType = "application/vnd.magpie.family-report+json"
+	hdrEstimateMeta = "X-Magpie-Family-Estimate-Meta"
+	hdrEarlyReset   = "X-Magpie-Family-Early-Reset"
+)
+
+func reportRequestHeaders() map[string]string {
+	return map[string]string{
+		"Accept":                  reportMediaType,
+		"X-Magpie-Family-Metrics": "1",
+		"X-Magpie-Family-Limits":  "1",
+		"X-Magpie-Family-Devices": "1",
+		hdrEstimateMeta:           "1",
+		hdrEarlyReset:             "1",
+	}
+}
 
 type permit struct {
 	Salt        string `json:"salt"`
@@ -362,8 +376,6 @@ type memberPool struct {
 	EarlyResetAt       int64              `json:"earlyResetAt,omitempty"`
 	EarlyResets        []int64            `json:"earlyResets,omitempty"`
 	AtRead             float64            `json:"atRead,omitempty"`
-	Reason             string             `json:"reason,omitempty"`
-	Recovered          bool               `json:"recovered,omitempty"`
 	QuotaSource        string             `json:"quotaSource,omitempty"`
 	QuotaReadAt        int64              `json:"quotaReadAt,omitempty"`
 	LastUsageAt        int64              `json:"lastUsageAt,omitempty"`
@@ -440,28 +452,25 @@ type memberUse struct {
 }
 
 type memberRow struct {
-	Name                string      `json:"name"`
-	You                 bool        `json:"you,omitempty"`
-	ViewOnly            bool        `json:"viewOnly,omitempty"`
-	QuotaLimitX         float64     `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct       float64     `json:"quotaLimitPct,omitempty"`
-	DeviceCount         int         `json:"deviceCount,omitempty"`
-	EffectiveUsageSince int64       `json:"effectiveUsageSince,omitempty"`
-	Usage               []memberUse `json:"usage"`
+	Name          string      `json:"name"`
+	You           bool        `json:"you,omitempty"`
+	ViewOnly      bool        `json:"viewOnly,omitempty"`
+	Online        *bool       `json:"online,omitempty"`
+	LastSeen      int64       `json:"lastSeen,omitempty"`
+	ClientState   string      `json:"clientState,omitempty"`
+	QuotaLimitX   float64     `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct float64     `json:"quotaLimitPct,omitempty"`
+	DeviceCount   int         `json:"deviceCount,omitempty"`
+	Usage         []memberUse `json:"usage"`
 }
 
 type familyReport struct {
-	Group         string `json:"group"`
-	Now           int64  `json:"now"`
-	UploadAllowed bool   `json:"uploadAllowed"`
-	// AutoUpgrade is currently emitted only by the admin Report in magpie-plus
-	// and omitted from /v1/check (memberReport). When nil, the panel falls back
-	// to local.serverAutoUpgrade from /v1/policy; surfacing policy changes
-	// immediately on panel refresh requires a companion change in magpie-plus.
-	AutoUpgrade *bool                  `json:"autoUpgrade,omitempty"`
-	Pools       []memberPool           `json:"pools"`
-	Members     []memberRow            `json:"members"`
-	Limits      map[string]memberLimit `json:"limits,omitempty"`
+	Group         string                 `json:"group"`
+	Now           int64                  `json:"now"`
+	UploadAllowed bool                   `json:"uploadAllowed"`
+	Pools         []memberPool           `json:"pools"`
+	Members       []memberRow            `json:"members"`
+	Limits        map[string]memberLimit `json:"limits,omitempty"`
 }
 
 type clientPolicy struct {
@@ -770,17 +779,13 @@ func (member membership) request(ctx context.Context, path, token string, report
 		}
 	}
 	headers := map[string]string{}
-	if path == "/v1/usage" || path == "/v1/check" {
-		headers[hdrEstimateMeta] = "1"
-		headers[hdrEarlyReset] = "1"
-	}
 	if history {
 		headers["X-Magpie-Family-History"] = "allow"
 	}
 	if view {
-		headers["Accept"] = reportMediaType
-		headers["X-Magpie-Family-Metrics"] = "1"
-		headers[hdrEarlyReset] = "1"
+		for k, v := range reportRequestHeaders() {
+			headers[k] = v
+		}
 	}
 	if report != nil {
 		headers["Content-Type"] = "application/json"
@@ -939,11 +944,6 @@ func (member membership) rawWithIntegrity(ctx context.Context, method, path, tok
 		req.Header.Set("Authorization", "Bearer "+token)
 		for name, value := range headers {
 			req.Header.Set(name, value)
-		}
-		if path == "/v1/check" || path == "/v1/usage" {
-			if req.Header.Get(hdrEstimateMeta) == "" {
-				req.Header.Set(hdrEstimateMeta, "1")
-			}
 		}
 		if path == "/v1/policy" {
 			if req.Header.Get(hdrManualTarget) == "" {

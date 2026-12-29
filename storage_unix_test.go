@@ -1208,3 +1208,164 @@ func stubTransientKeyStoreOutage(t *testing.T) func(bool) {
 		resetMasterKeyCache()
 	}
 }
+
+func TestUnixCommonGetOrCreateMasterKeyLockedCiphertextGuard(t *testing.T) {
+	t.Run("blocks createKey when protected file ciphertext exists", func(t *testing.T) {
+		store := newMemoryKeyStore()
+		defer setUnixKeyStore(store)()
+
+		dirs := paths{data: filepath.Join(t.TempDir(), "common-guard-protected")}
+		if err := dirs.save(authorizationFile, sampleMembership("tok-common-guard-1")); err != nil {
+			t.Fatalf("initial save: %v", err)
+		}
+		_ = os.Remove(filepath.Join(dirs.data, storageSealFile))
+		if err := store.deleteKey(dirs.data); err != nil {
+			t.Fatalf("deleteKey: %v", err)
+		}
+		resetMasterKeyCache()
+
+		store.mu.Lock()
+		createsBefore := store.createCalls
+		store.mu.Unlock()
+
+		unlock, err := acquireStorageKeyLock(dirs.data)
+		if err != nil {
+			t.Fatalf("acquireStorageKeyLock: %v", err)
+		}
+		_, lockedErr := getOrCreateMasterKeyLocked(dirs.data)
+		unlock()
+		if !errors.Is(lockedErr, invalidStorage) {
+			t.Fatalf("getOrCreateMasterKeyLocked expected invalidStorage, got %v", lockedErr)
+		}
+		if !strings.Contains(lockedErr.Error(), "agy-usage stop --consent") {
+			t.Fatalf("getOrCreateMasterKeyLocked error %q missing recovery command", lockedErr.Error())
+		}
+
+		if err := dirs.save(stateFile, stateData{LastState: "sent"}); !errors.Is(err, invalidStorage) {
+			t.Fatalf("dirs.save expected invalidStorage, got %v", err)
+		}
+
+		store.mu.Lock()
+		createsAfter := store.createCalls
+		store.mu.Unlock()
+		if createsAfter != createsBefore {
+			t.Fatalf("common ciphertext guard allowed store.createKey: got %d new calls", createsAfter-createsBefore)
+		}
+		if _, statErr := os.Stat(filepath.Join(dirs.data, stateFile)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("must not write %s when common guard rejects creation, statErr=%v", stateFile, statErr)
+		}
+	})
+
+	t.Run("blocks createKey when only storage-sealed.dat exists", func(t *testing.T) {
+		store := newMemoryKeyStore()
+		defer setUnixKeyStore(store)()
+
+		dirs := paths{data: filepath.Join(t.TempDir(), "common-guard-seal-only")}
+		if err := dirs.save(authorizationFile, sampleMembership("tok-common-guard-seal")); err != nil {
+			t.Fatalf("initial save: %v", err)
+		}
+		if err := dirs.writeStorageSeal(); err != nil {
+			t.Fatalf("writeStorageSeal: %v", err)
+		}
+		for _, name := range protectedStorageFiles {
+			_ = os.Remove(filepath.Join(dirs.data, name))
+		}
+		if err := store.deleteKey(dirs.data); err != nil {
+			t.Fatalf("deleteKey: %v", err)
+		}
+		resetMasterKeyCache()
+
+		store.mu.Lock()
+		createsBefore := store.createCalls
+		store.mu.Unlock()
+
+		unlock, err := acquireStorageKeyLock(dirs.data)
+		if err != nil {
+			t.Fatalf("acquireStorageKeyLock: %v", err)
+		}
+		_, lockedErr := getOrCreateMasterKeyLocked(dirs.data)
+		unlock()
+		if !errors.Is(lockedErr, invalidStorage) {
+			t.Fatalf("getOrCreateMasterKeyLocked with seal only expected invalidStorage, got %v", lockedErr)
+		}
+
+		store.mu.Lock()
+		createsAfter := store.createCalls
+		store.mu.Unlock()
+		if createsAfter != createsBefore {
+			t.Fatalf("common ciphertext guard allowed store.createKey with %s present: got %d new calls", storageSealFile, createsAfter-createsBefore)
+		}
+	})
+
+	t.Run("blocks createKey when storage-sealed.dat is a symlink", func(t *testing.T) {
+		store := newMemoryKeyStore()
+		defer setUnixKeyStore(store)()
+
+		dirs := paths{data: filepath.Join(t.TempDir(), "common-guard-symlink-seal")}
+		if err := ensureDataDir(dirs.data); err != nil {
+			t.Fatalf("ensureDataDir: %v", err)
+		}
+		decoy := filepath.Join(t.TempDir(), "decoy-seal")
+		if err := os.WriteFile(decoy, []byte(`{"v":1,"sealed":true}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(decoy, filepath.Join(dirs.data, storageSealFile)); err != nil {
+			t.Fatal(err)
+		}
+
+		unlock, err := acquireStorageKeyLock(dirs.data)
+		if err != nil {
+			t.Fatalf("acquireStorageKeyLock: %v", err)
+		}
+		_, lockedErr := getOrCreateMasterKeyLocked(dirs.data)
+		unlock()
+		if !errors.Is(lockedErr, invalidStorage) || !strings.Contains(lockedErr.Error(), "symlink") {
+			t.Fatalf("getOrCreateMasterKeyLocked with symlink seal expected symlink invalidStorage, got %v", lockedErr)
+		}
+		store.mu.Lock()
+		creates := store.createCalls
+		store.mu.Unlock()
+		if creates != 0 {
+			t.Fatalf("expected 0 createKey calls for symlink seal, got %d", creates)
+		}
+	})
+
+	t.Run("allows empty and legacy plaintext dirs to create key", func(t *testing.T) {
+		store := newMemoryKeyStore()
+		defer setUnixKeyStore(store)()
+
+		emptyDir := filepath.Join(t.TempDir(), "common-guard-empty")
+		unlock, err := acquireStorageKeyLock(emptyDir)
+		if err != nil {
+			t.Fatalf("acquireStorageKeyLock(empty): %v", err)
+		}
+		key, err := getOrCreateMasterKeyLocked(emptyDir)
+		unlock()
+		if err != nil || len(key) != masterKeySize {
+			t.Fatalf("getOrCreateMasterKeyLocked(empty) failed: len=%d err=%v", len(key), err)
+		}
+		zeroBytes(key)
+
+		plainDirs := paths{data: filepath.Join(t.TempDir(), "common-guard-plain")}
+		if err := ensureDataDir(plainDirs.data); err != nil {
+			t.Fatalf("ensureDataDir(plain): %v", err)
+		}
+		plainJSON, err := json.Marshal(sampleMembership("tok-common-plain"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(plainDirs.data, authorizationFile), plainJSON, 0600); err != nil {
+			t.Fatal(err)
+		}
+		unlockPlain, err := acquireStorageKeyLock(plainDirs.data)
+		if err != nil {
+			t.Fatalf("acquireStorageKeyLock(plain): %v", err)
+		}
+		plainKey, err := getOrCreateMasterKeyLocked(plainDirs.data)
+		unlockPlain()
+		if err != nil || len(plainKey) != masterKeySize {
+			t.Fatalf("getOrCreateMasterKeyLocked(plain) failed: len=%d err=%v", len(plainKey), err)
+		}
+		zeroBytes(plainKey)
+	})
+}
