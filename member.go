@@ -22,6 +22,8 @@ const (
 	quotaCacheFile    = "quota.json"
 )
 
+var syncRunTimeout = 90 * time.Second
+
 type stateData struct {
 	Next              int64          `json:"next,omitempty"`
 	Retry             int64          `json:"retry,omitempty"`
@@ -679,7 +681,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		return st
 	}
 	saved.Version = version
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), syncRunTimeout)
 	defer cancel()
 	if err := dirs.guard(member, login, now); err != nil {
 		return dirs.failSlot(slotKey, login, &saved, st, err, now)
