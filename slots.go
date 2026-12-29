@@ -187,16 +187,75 @@ func (dirs paths) loadMemberships() (membershipStore, bool, error) {
 	if !ok {
 		return membershipStore{}, false, invalidStorage
 	}
-	return store, migrated, nil
+	if !migrated {
+		return store, false, nil
+	}
+	// Single-slot v1 membership.dat is kept v1-compatible on disk so a still-running
+	// pre-upgrade v0.4.21 MCP process can continue decoding it. Full v2 slot metadata
+	// (canonical slot key, anchor/verified/local bindings) lives alongside it in
+	// membership-slots.dat when migrated.
+	var sf membershipFile
+	err := dirs.load(membershipSlotsFile, &sf)
+	if errors.Is(err, os.ErrNotExist) {
+		return store, true, nil
+	}
+	if err != nil {
+		return membershipStore{}, false, err
+	}
+	slotsStore, slotsMigrated, ok := sf.toStore()
+	if !ok || slotsMigrated || len(slotsStore.Slots) != 1 {
+		return membershipStore{}, false, invalidStorage
+	}
+	var legacyMember membership
+	for _, s := range store.Slots {
+		legacyMember = s.Member
+		break
+	}
+	for k, slot := range slotsStore.Slots {
+		if !slot.Member.sameAuthorization(legacyMember) {
+			// membership.dat was legitimately replaced by a different authenticated
+			// v1 authorization (e.g., an older process re-joined); treat it as a fresh
+			// legacy migration so syncRun reconciles membership-slots.dat cleanly.
+			return store, true, nil
+		}
+		if legacyMember.SessionSalt != "" && slot.Member.SessionSalt != legacyMember.SessionSalt {
+			slot.Member.SessionSalt = legacyMember.SessionSalt
+			slotsStore.Slots[k] = slot
+		}
+	}
+	return slotsStore, false, nil
 }
 
 func (dirs paths) saveMemberships(store membershipStore) error {
 	if len(store.Slots) == 0 {
-		return removeFileWithRetry(filepath.Join(dirs.data, authorizationFile))
+		errAuth := removeFileWithRetry(filepath.Join(dirs.data, authorizationFile))
+		errSlots := removeFileWithRetry(filepath.Join(dirs.data, membershipSlotsFile))
+		if errAuth != nil {
+			return errAuth
+		}
+		return errSlots
 	}
 	mf := membershipFile{
 		Version: multiSlotVersion,
 		Slots:   store.Slots,
+	}
+	if len(store.Slots) == 1 {
+		var sole membership
+		for _, slot := range store.Slots {
+			sole = slot.Member
+			break
+		}
+		// Persist canonical v2 slot metadata to the sidecar file first, then keep
+		// membership.dat strictly v1-compatible (no unknown fields for v0.4.21).
+		if err := dirs.save(membershipSlotsFile, mf); err != nil {
+			return err
+		}
+		return dirs.save(authorizationFile, sole)
+	}
+	// Multi-account (>=2 slots): persist v2 to both files so older single-slot
+	// binaries fail closed instead of guessing an account.
+	if err := dirs.save(membershipSlotsFile, mf); err != nil {
+		return err
 	}
 	return dirs.save(authorizationFile, mf)
 }
@@ -654,6 +713,12 @@ func (dirs paths) deletePersonalSlot(file, slotKey string, localBindings ...stri
 // enforcing strict unknown-field rejection.
 func (dirs paths) decodeProtected(name string, plain []byte, value any) bool {
 	if strict(plain, value) {
+		if dst, ok := value.(*membership); ok && name == authorizationFile {
+			if login := dirs.login(); login != "" && dst.Permit.Salt != "" && dst.Permit.Code != "" && !dst.Permit.matchesIdentity(login) {
+				*dst = membership{}
+				return false
+			}
+		}
 		return true
 	}
 	switch dst := value.(type) {

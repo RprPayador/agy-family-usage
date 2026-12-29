@@ -1124,7 +1124,10 @@ const messages = {
   invite: "邀请无效。请核对完整地址和邀请码。",
   identity: "当前 AGY 登录账号与家庭授权不匹配。", denied: "家庭授权已撤销或失效，请向管理员索取新邀请。",
   integrity: "客户端完整性校验未通过（疑似修改或非官方构建）。请前往 https://github.com/RprPayador/agy-family-usage 重新安装官方签名版本，如需功能改进欢迎提交 Issue 或 PR。",
-  expired: "家庭授权已到期。", storage: "无法读取本机授权。", busy: "插件正在同步，请稍后刷新。",
+  expired: "家庭授权已到期。",
+  storage: "无法读取本机授权。如插件刚刚自动升级，请先重启 Antigravity 或重载 MCP 插件后再刷新，切勿重复输入邀请码。",
+  "restart-required": "插件已自动升级至新版本，请重启 Antigravity 或重载 MCP 插件后刷新查看，无需重新输入邀请码。",
+  busy: "插件正在同步，请稍后刷新。",
   "report-unavailable": "已连接的家庭服务还没有开启成员报表。"
 };
 const sourceLabels = {
@@ -2544,13 +2547,23 @@ function renderUpdateControls(local, family) {
       : "手动检查并安装已签名的插件更新";
 }
 
+const noJoinStates = ["storage", "restart-required"];
+function formatStateMessage(status, local) {
+  if (status === "restart-required" && typeof local?.installedVersion === "string" && local.installedVersion) {
+    const running = typeof local?.version === "string" && local.version ? `（当前面板进程仍运行 ${local.version}）` : "";
+    return `插件已自动升级至 ${local.installedVersion}${running}，请重启 Antigravity 或重载 MCP 插件后刷新查看，无需重新输入邀请码。`;
+  }
+  return messages[status] || (typeof status === "string" && status.startsWith("quota:") ? messages.quota : "");
+}
+
 function draw(result) {
   const local = result.local;
   const family = result.report;
   const enrolled = !!local.server;
   const localAllowed = !!(local.scope?.cli || local.scope?.desktop);
   const status = result.reportState || local.state;
-  const canJoin = !enrolled || ["denied", "expired", "identity"].includes(status);
+  const blockJoin = noJoinStates.includes(status);
+  const canJoin = !blockJoin && (!enrolled || ["denied", "expired", "identity"].includes(status));
   if (!family && !canJoin && result.reportState === "offline" && hasRenderedReport) {
     node("setup").hidden = true;
     node("membership").hidden = !enrolled;
@@ -2575,8 +2588,8 @@ function draw(result) {
   const interval = Math.max(1, Math.round((local.intervalSeconds || 300) / 60));
   node("subtitle").textContent = family ? `${members.length} 位成员 · ${sync ? `每 ${interval} 分钟自动同步` : "仅查看"}` : "";
   node("subtitle").classList.toggle("sync", !!sync && status === "sent");
-  node("state").className = "";
-  node("state").textContent = messages[status] || (typeof status === "string" && status.startsWith("quota:") ? messages.quota : "");
+  node("state").className = blockJoin ? "stale-warn" : "";
+  node("state").textContent = formatStateMessage(status, local);
   node("coverage").textContent = (validTime(local.historyFrom) ? `授权回填自 ${showDate(local.historyFrom)}。` : "") +
     "仅统计可核验记录，其他设备或缺失日志可能影响覆盖。金额按 API 价格折算。";
   renderUpdateControls(local, family);
@@ -3089,7 +3102,7 @@ async function act(op, extra = {}) {
     }
     const data = result?.structuredContent;
     if (!data?.local) throw Error("没有收到报表");
-    if (isLocalOnly && !["denied", "expired", "identity", "off"].includes(data.local.state)) {
+    if (isLocalOnly && !["denied", "expired", "identity", "off", "storage", "restart-required"].includes(data.local.state)) {
       renderUpdateControls(data.local, lastFamily);
       node("state").className = "";
       if (op === "set-auto-upgrade") {
