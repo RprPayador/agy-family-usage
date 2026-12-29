@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -428,4 +429,248 @@ func TestEvidenceCrossAccountSecurityChecksDeterministicUnderLatestModOrder(t *t
 			t.Fatalf("order %d: expected foreign and conflicting IDs rejected, got %+v", i, rejected)
 		}
 	}
+}
+
+func TestIsRegularDirPathAndSymlinkGuards(t *testing.T) {
+	t.Run("isRegularDirPath_segments", func(t *testing.T) {
+		root := t.TempDir()
+		nested := filepath.Join(root, "a", "b", "c")
+		if err := os.MkdirAll(nested, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if !isRegularDirPath(root, "a", "b", "c") {
+			t.Fatal("expected regular nested path to pass")
+		}
+		if isRegularDirPath(root, "a", "", "c") || isRegularDirPath(root, "a", ".", "c") || isRegularDirPath(root, "a", "..", "a") {
+			t.Fatal("expected empty/dot/dotdot segment to fail closed")
+		}
+		target := t.TempDir()
+		linkMid := filepath.Join(root, "mid-link")
+		if err := os.Symlink(target, linkMid); err != nil {
+			t.Skipf("os.Symlink unavailable: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(target, "leaf"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if isRegularDirPath(root, "mid-link", "leaf") {
+			t.Fatal("expected symlink intermediate segment to fail closed")
+		}
+		if isRegularDirPath(linkMid, "leaf") {
+			t.Fatal("expected symlink base to fail closed")
+		}
+	})
+
+	t.Run("cli_symlink_log_dir_and_symlink_log_file_rejected", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		since := now.Add(-time.Hour)
+		callAt := now.Add(-10 * time.Minute)
+
+		// 1. CLI log directory is a symlink pointing to external dir with a regular log file.
+		dirs := testPaths(t)
+		cliDir := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+		if err := os.MkdirAll(cliDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		extDir := t.TempDir()
+		writeLog(t, extDir, account, "resp-cli-symlink-dir-01")
+		if err := os.Symlink(filepath.Join(extDir, "log"), filepath.Join(cliDir, "log")); err != nil {
+			t.Skipf("os.Symlink unavailable: %v", err)
+		}
+		writeStep(t, cliDir, "conv-symlink-dir", "resp-cli-symlink-dir-01", "gemini-4-neon", callAt, tokens{Input: 1000, Output: 200})
+
+		calls, skips, rejected := dirs.evidenceWithConflicts(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+		if len(calls) != 0 {
+			t.Fatalf("expected symlink CLI log dir to be rejected, got %+v", calls)
+		}
+		if skips["unverified-conversation"] != 1 {
+			t.Fatalf("expected unverified-conversation=1 for symlink CLI log dir, got %+v", skips)
+		}
+		if len(rejected) != 0 {
+			t.Fatalf("expected no false rejectedIDs for symlink CLI log dir, got %+v", rejected)
+		}
+
+		// 2. CLI log file itself is a symlink; both scanCLILog and evidenceWithConflicts must reject it.
+		dirs2 := testPaths(t)
+		cliDir2 := filepath.Join(dirs2.home, ".gemini", "antigravity-cli")
+		logDir2 := filepath.Join(cliDir2, "log")
+		if err := os.MkdirAll(logDir2, 0700); err != nil {
+			t.Fatal(err)
+		}
+		extDir2 := t.TempDir()
+		extLog := filepath.Join(extDir2, "cli-server-20261229_080000-1.log")
+		logBody := fmt.Sprintf("applyAuthResult: email=%s, authMethod=consumer, quotaProject=\n ResponseID: resp-cli-symlink-file-02\n", account)
+		if err := os.WriteFile(extLog, []byte(logBody), 0600); err != nil {
+			t.Fatal(err)
+		}
+		linkLog := filepath.Join(logDir2, "cli-server-20261229_080000-1.log")
+		if err := os.Symlink(extLog, linkLog); err != nil {
+			t.Skipf("os.Symlink unavailable: %v", err)
+		}
+		if ids, valid, conflict := scanCLILog(linkLog, account); len(ids) != 0 || valid || conflict {
+			t.Fatalf("scanCLILog accepted symlink log file: ids=%v valid=%v conflict=%v", ids, valid, conflict)
+		}
+		writeStep(t, cliDir2, "conv-symlink-file", "resp-cli-symlink-file-02", "gemini-4-neon", callAt, tokens{Input: 1000, Output: 200})
+		calls2, skips2, rejected2 := dirs2.evidenceWithConflicts(t.Context(), scope{CLI: true}, account, anchorBook{}, since, now)
+		if len(calls2) != 0 {
+			t.Fatalf("expected symlink CLI log file to be rejected, got %+v", calls2)
+		}
+		if skips2["unverified-conversation"] != 1 || len(rejected2) != 0 {
+			t.Fatalf("unexpected skips/rejected for symlink CLI log file: skips=%+v rejected=%+v", skips2, rejected2)
+		}
+	})
+
+	t.Run("desktop_symlink_src_dir_and_gemini_dir_rejected", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		since := now.Add(-time.Hour)
+		callAt := now.Add(-10 * time.Minute)
+
+		// 1. Desktop src.dir (.gemini/antigravity) is a symlink.
+		dirs := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs, account)
+		writeDesktopLog(t, dirs, desktopResponseLine(callAt.Add(100*time.Millisecond), "resp-desk-symlink-src-01"))
+		geminiDir := filepath.Join(dirs.home, ".gemini")
+		if err := os.MkdirAll(geminiDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		extDesktop := t.TempDir()
+		writeStep(t, extDesktop, "conv-desk-sym-src", "resp-desk-symlink-src-01", "gemini-4-neon", callAt, tokens{Input: 1000, Output: 200})
+		if err := os.Symlink(extDesktop, filepath.Join(geminiDir, "antigravity")); err != nil {
+			t.Skipf("os.Symlink unavailable: %v", err)
+		}
+		calls, _, rejected := dirs.evidenceWithConflicts(t.Context(), scope{Desktop: true}, account, anchorBook{}, since, now)
+		if len(calls) != 0 || len(rejected) != 0 {
+			t.Fatalf("expected symlink desktop src.dir to be rejected, got calls=%+v rejected=%+v", calls, rejected)
+		}
+
+		// 2. Intermediate .gemini directory is a symlink.
+		dirs2 := testPaths(t)
+		stubIdentity(t, account)
+		writeDesktopProfile(t, dirs2, account)
+		writeDesktopLog(t, dirs2, desktopResponseLine(callAt.Add(100*time.Millisecond), "resp-desk-symlink-gem-02"))
+		extGemini := t.TempDir()
+		writeStep(t, filepath.Join(extGemini, "antigravity"), "conv-desk-sym-gem", "resp-desk-symlink-gem-02", "gemini-4-neon", callAt, tokens{Input: 1000, Output: 200})
+		if err := os.Symlink(extGemini, filepath.Join(dirs2.home, ".gemini")); err != nil {
+			t.Skipf("os.Symlink unavailable: %v", err)
+		}
+		calls2, _, rejected2 := dirs2.evidenceWithConflicts(t.Context(), scope{Desktop: true}, account, anchorBook{}, since, now)
+		if len(calls2) != 0 || len(rejected2) != 0 {
+			t.Fatalf("expected symlink .gemini dir to be rejected, got calls=%+v rejected=%+v", calls2, rejected2)
+		}
+	})
+
+	t.Run("t3_intermediate_symlink_dirs_rejected", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		since := now.Add(-time.Hour)
+
+		cases := []struct {
+			name  string
+			setup func(t *testing.T, t3Home string) (rejectedSlot string)
+		}{
+			{
+				name: "symlink_t3Base",
+				setup: func(t *testing.T, t3Home string) string {
+					realBase := t.TempDir()
+					if err := os.MkdirAll(filepath.Join(realBase, "userdata", "providers", "antigravity", "prof", "antigravity-acp"), 0700); err != nil {
+						t.Fatal(err)
+					}
+					linkBase := filepath.Join(t.TempDir(), "t3-link")
+					if err := os.Symlink(realBase, linkBase); err != nil {
+						t.Skipf("os.Symlink unavailable: %v", err)
+					}
+					t.Setenv("T3CODE_HOME", linkBase)
+					return filepath.Join(linkBase, "userdata", "providers", "antigravity", "prof", "antigravity-acp")
+				},
+			},
+			{
+				name: "symlink_userdata",
+				setup: func(t *testing.T, t3Home string) string {
+					realSub := t.TempDir()
+					if err := os.MkdirAll(filepath.Join(realSub, "providers", "antigravity", "prof", "antigravity-acp"), 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(realSub, filepath.Join(t3Home, "userdata")); err != nil {
+						t.Skipf("os.Symlink unavailable: %v", err)
+					}
+					return filepath.Join(t3Home, "userdata", "providers", "antigravity", "prof", "antigravity-acp")
+				},
+			},
+			{
+				name: "symlink_providers",
+				setup: func(t *testing.T, t3Home string) string {
+					if err := os.MkdirAll(filepath.Join(t3Home, "userdata"), 0700); err != nil {
+						t.Fatal(err)
+					}
+					realProv := t.TempDir()
+					if err := os.MkdirAll(filepath.Join(realProv, "antigravity", "prof", "antigravity-acp"), 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(realProv, filepath.Join(t3Home, "userdata", "providers")); err != nil {
+						t.Skipf("os.Symlink unavailable: %v", err)
+					}
+					return filepath.Join(t3Home, "userdata", "providers", "antigravity", "prof", "antigravity-acp")
+				},
+			},
+			{
+				name: "symlink_antigravity",
+				setup: func(t *testing.T, t3Home string) string {
+					if err := os.MkdirAll(filepath.Join(t3Home, "dev", "providers"), 0700); err != nil {
+						t.Fatal(err)
+					}
+					realAgy := t.TempDir()
+					if err := os.MkdirAll(filepath.Join(realAgy, "prof", "antigravity-acp"), 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(realAgy, filepath.Join(t3Home, "dev", "providers", "antigravity")); err != nil {
+						t.Skipf("os.Symlink unavailable: %v", err)
+					}
+					return filepath.Join(t3Home, "dev", "providers", "antigravity", "prof", "antigravity-acp")
+				},
+			},
+			{
+				name: "symlink_slot_dir",
+				setup: func(t *testing.T, t3Home string) string {
+					provRoot := filepath.Join(t3Home, "userdata", "providers", "antigravity")
+					if err := os.MkdirAll(provRoot, 0700); err != nil {
+						t.Fatal(err)
+					}
+					realSlot := t.TempDir()
+					if err := os.MkdirAll(filepath.Join(realSlot, "antigravity-acp"), 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(realSlot, filepath.Join(provRoot, "prof")); err != nil {
+						t.Skipf("os.Symlink unavailable: %v", err)
+					}
+					return filepath.Join(provRoot, "prof", "antigravity-acp")
+				},
+			},
+			{
+				name: "symlink_antigravity_acp",
+				setup: func(t *testing.T, t3Home string) string {
+					slotDir := filepath.Join(t3Home, "userdata", "providers", "antigravity", "prof")
+					if err := os.MkdirAll(slotDir, 0700); err != nil {
+						t.Fatal(err)
+					}
+					realACP := t.TempDir()
+					if err := os.Symlink(realACP, filepath.Join(slotDir, "antigravity-acp")); err != nil {
+						t.Skipf("os.Symlink unavailable: %v", err)
+					}
+					return filepath.Join(slotDir, "antigravity-acp")
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dirs := testPaths(t)
+				t3Home := t.TempDir()
+				t.Setenv("T3CODE_HOME", t3Home)
+				rejectedSlot := tc.setup(t, t3Home)
+				got, _ := dirs.cliDirsWithDiag(since)
+				if slices.ContainsFunc(got, func(p string) bool { return pathEqual(p, rejectedSlot) }) {
+					t.Fatalf("%s: symlinked T3 path %q was wrongly accepted in %v", tc.name, rejectedSlot, got)
+				}
+			})
+		}
+	})
 }
