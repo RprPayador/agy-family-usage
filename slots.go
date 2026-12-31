@@ -701,6 +701,9 @@ func (dirs paths) savePersonalSlot(file, slotKey string, cache personalCache) er
 }
 
 func (dirs paths) deletePersonalSlot(file, slotKey string, localBindings ...string) error {
+	if err := dirs.guardWrite(file); err != nil {
+		return err
+	}
 	store, legacy, err := dirs.loadPersonalStore(file)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -825,14 +828,21 @@ func (dirs paths) checkDiskSchemaEpoch(name string) error {
 	}
 	raw, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
 	if err != nil {
-		return nil
-	}
-	plain, unsealErr := dirs.unseal(name, raw)
-	if unsealErr != nil {
-		if dirs.isStorageEncrypted() {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		plain = raw
+		return invalidStorage
+	}
+	plain := raw
+	if slices.Contains(protectedStorageFiles, name) {
+		unsealed, unsealErr := dirs.unseal(name, raw)
+		if unsealErr != nil {
+			if dirs.isStorageEncrypted() {
+				return invalidStorage
+			}
+		} else {
+			plain = unsealed
+		}
 	}
 	if _, envErr := inspectProtectedEnvelope(name, plain); errors.Is(envErr, errNewerSchema) {
 		return errNewerSchema

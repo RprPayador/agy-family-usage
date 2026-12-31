@@ -96,6 +96,8 @@ func (dirs paths) watchWithSkipVersion(skipVersion string) {
 	dirs.watchLoop(skipVersion, 3*time.Second, spawnWatch, nil)
 }
 
+var watchDesktopStep = (*desktopProofWatcher).step
+
 func (dirs paths) watchLoop(skipVersion string, tickInterval time.Duration, spawn func(), stopCh <-chan struct{}) {
 	handle, err := dirs.lockNamed("watch.lock")
 	if err != nil {
@@ -121,15 +123,15 @@ func (dirs paths) watchLoop(skipVersion string, tickInterval time.Duration, spaw
 		if _, err := os.Stat(filepath.Join(dirs.data, authorizationFile)); err != nil || !dirs.enabled() {
 			return
 		}
-		active := agyRunning()
-		if active {
-			lastActive = now
-		}
-		desktopWatcher.step(dirs, active, now)
 		if dirs.watchNeedsRestartBeyond("", skipVersion) {
 			restart = true
 			return
 		}
+		active := agyRunning()
+		if active {
+			lastActive = now
+		}
+		watchDesktopStep(&desktopWatcher, dirs, active, now)
 		if dirs.due(now) {
 			status := dirs.syncRun(false)
 			if dirs.watchNeedsRestartBeyond(status.Update, skipVersion) {

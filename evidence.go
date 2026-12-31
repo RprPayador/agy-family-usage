@@ -1531,6 +1531,9 @@ func (dirs paths) saveAnchorsUnlocked(book anchorBook) error {
 }
 
 func (dirs paths) persistAnchorsUnlocked(book anchorBook, plaintextMigrated bool) error {
+	if err := dirs.guardWrite(anchorFile); err != nil {
+		return err
+	}
 	normalizeAnchorBook(&book)
 	for k, acct := range book.Accounts {
 		if k == "" || (len(acct.Pending) == 0 && len(acct.Proofs) == 0) {
@@ -3042,7 +3045,7 @@ func (dirs paths) loadVSCodeAccountSwitchState() (vscodeAccountSwitchState, erro
 		return vscodeAccountSwitchState{}, err
 	}
 	var state vscodeAccountSwitchState
-	if !strict(raw, &state) {
+	if !decodeLocalJSON(raw, &state) {
 		return vscodeAccountSwitchState{}, invalidStorage
 	}
 	return state, nil
@@ -3051,6 +3054,9 @@ func (dirs paths) loadVSCodeAccountSwitchState() (vscodeAccountSwitchState, erro
 func (dirs paths) saveVSCodeAccountSwitchState(state vscodeAccountSwitchState) error {
 	if dirs.data == "" {
 		return invalidStorage
+	}
+	if err := dirs.guardWrite(vscodeAccountSwitchFile); err != nil {
+		return err
 	}
 	if err := ensureDataDir(dirs.data); err != nil {
 		return invalidStorage
@@ -3890,6 +3896,9 @@ func (dirs paths) saveVerifiedCallsUnlocked(book verifiedCallBook) error {
 }
 
 func (dirs paths) persistVerifiedCallsUnlocked(book verifiedCallBook, plaintextMigrated bool) error {
+	if err := dirs.guardWrite(verifiedCallsFile); err != nil {
+		return err
+	}
 	normalizeVerifiedCallBook(&book)
 	for acctKey, calls := range book.Accounts {
 		if acctKey == "" || len(calls) == 0 {
@@ -3917,6 +3926,9 @@ func (dirs paths) deleteVerifiedCallsAccountUnlocked(binding string) {
 	}
 	delete(book.Accounts, binding)
 	if len(book.Accounts) == 0 {
+		if dirs.guardWrite(verifiedCallsFile) != nil {
+			return
+		}
 		_ = removeFileWithRetry(filepath.Join(dirs.data, verifiedCallsFile))
 		return
 	}
