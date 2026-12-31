@@ -73,7 +73,7 @@ func TestUsageEnvPreservesProxyVarsAndFiltersSecrets(t *testing.T) {
 
 func TestFindAgyExeFallbackOrder(t *testing.T) {
 	if runtime.GOOS != "windows" {
-		t.Skip("agy.exe fallback order assertions require windows")
+		t.Skip("agy.exe fallback order test is Windows-specific")
 	}
 	dirs := testPaths(t)
 	if got := dirs.findAgyExe(); got != "" {
