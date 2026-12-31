@@ -819,9 +819,11 @@ func inspectProtectedEnvelope(name string, plain []byte) (bool, error) {
 	}
 }
 
-// checkDiskSchemaEpoch inspects an existing on-disk protected file without
-// acquiring any new business locks and returns errNewerSchema if the file
-// already carries a schema/version higher than multiSlotVersion.
+// checkDiskSchemaEpoch inspects an existing on-disk file without acquiring any
+// new business locks. It returns errNewerSchema if the file carries a
+// schema/version higher than multiSlotVersion, and fails closed with
+// invalidStorage on non-ErrNotExist read errors or when a protected file fails
+// to unseal in an encrypted storage directory.
 func (dirs paths) checkDiskSchemaEpoch(name string) error {
 	if strings.TrimSpace(dirs.data) == "" || strings.TrimSpace(name) == "" {
 		return nil

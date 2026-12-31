@@ -566,11 +566,12 @@ describe('All install.sh Ed25519 Verifier Backends', () => {
   });
 
   test('accepts historical v1 (<0.4.23) and rejects high-version v1 (>=0.4.23) across cli.mjs and all install.sh backends', async () => {
-    const v1AllowedRel = await buildSignedTestRelease('0.4.22', 'darwin-arm64', null, 'v1');
+    const v1AllowedVersion = '0.4.5';
+    const v1AllowedRel = await buildSignedTestRelease(v1AllowedVersion, 'darwin-arm64', null, 'v1');
     const v1DeniedRel = await buildSignedTestRelease('0.4.23', 'darwin-arm64', null, 'v1');
 
     serverRoutes.clear();
-    serverRoutes.set('/v1-compat/agy-usage-0.4.22-darwin-arm64.zip', (_req, res) => {
+    serverRoutes.set(`/v1-compat/agy-usage-${v1AllowedVersion}-darwin-arm64.zip`, (_req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/zip' });
       res.end(v1AllowedRel.zipBytes);
     });
@@ -581,10 +582,10 @@ describe('All install.sh Ed25519 Verifier Backends', () => {
 
     const cliOk = await runAsync(
       'node',
-      [patchedCliPath, '--dry-run', '--platform', 'darwin-arm64', '--version', '0.4.22', '--source', 'mirror', '--mirror', `${httpsBaseUrl}/v1-compat`],
+      [patchedCliPath, '--dry-run', '--platform', 'darwin-arm64', '--version', v1AllowedVersion, '--source', 'mirror', '--mirror', `${httpsBaseUrl}/v1-compat`],
       { env: envWithTestCA() }
     );
-    assert.equal(cliOk.status, 0, `cli.mjs should accept v1 for 0.4.22: ${cliOk.stderr}`);
+    assert.equal(cliOk.status, 0, `cli.mjs should accept v1 for ${v1AllowedVersion}: ${cliOk.stderr}`);
 
     const cliDeny = await runAsync(
       'node',
@@ -622,10 +623,10 @@ describe('All install.sh Ed25519 Verifier Backends', () => {
       const binDir = await makeRestrictedBin(c.tools);
       const okRes = await runAsync(
         'bash',
-        [patchedShPath, '--dry-run', '--version', '0.4.22', '--source', 'mirror', '--mirror', `${httpsBaseUrl}/v1-compat`],
+        [patchedShPath, '--dry-run', '--version', v1AllowedVersion, '--source', 'mirror', '--mirror', `${httpsBaseUrl}/v1-compat`],
         { env: envWithTestCA({ PATH: binDir, AGY_USAGE_PLATFORM: 'darwin-arm64' }) }
       );
-      assert.equal(okRes.status, 0, `install.sh backend ${c.name} should accept v1 for 0.4.22: ${okRes.stderr}`);
+      assert.equal(okRes.status, 0, `install.sh backend ${c.name} should accept v1 for ${v1AllowedVersion}: ${okRes.stderr}`);
 
       const denyRes = await runAsync(
         'bash',

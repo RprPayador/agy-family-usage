@@ -350,7 +350,7 @@ func (dirs paths) stopSlot(slotKey, login, reason string) reportStatus {
 	}
 	store, _, err := dirs.loadMemberships()
 	if errors.Is(err, os.ErrNotExist) || (err == nil && len(store.Slots) == 0) {
-		if dirs.guardWrite(authorizationFile) != nil {
+		if err := dirs.guardWrite(authorizationFile); err != nil {
 			return reportStatus{State: invalidStorage.Error()}
 		}
 		var firstErr error
@@ -386,7 +386,7 @@ func (dirs paths) stopSlot(slotKey, login, reason string) reportStatus {
 	}
 	delete(store.Slots, slotKey)
 	if len(store.Slots) == 0 {
-		if dirs.guardWrite(authorizationFile) != nil {
+		if err := dirs.guardWrite(authorizationFile); err != nil {
 			return reportStatus{State: invalidStorage.Error()}
 		}
 		var firstErr error

@@ -3926,7 +3926,7 @@ func (dirs paths) deleteVerifiedCallsAccountUnlocked(binding string) {
 	}
 	delete(book.Accounts, binding)
 	if len(book.Accounts) == 0 {
-		if dirs.guardWrite(verifiedCallsFile) != nil {
+		if err := dirs.guardWrite(verifiedCallsFile); err != nil {
 			return
 		}
 		_ = removeFileWithRetry(filepath.Join(dirs.data, verifiedCallsFile))
