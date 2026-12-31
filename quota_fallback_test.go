@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -71,6 +72,9 @@ func TestUsageEnvPreservesProxyVarsAndFiltersSecrets(t *testing.T) {
 }
 
 func TestFindAgyExeFallbackOrder(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("agy.exe fallback order assertions require windows")
+	}
 	dirs := testPaths(t)
 	if got := dirs.findAgyExe(); got != "" {
 		t.Fatalf("expected empty when no agy.exe exists, got %q", got)

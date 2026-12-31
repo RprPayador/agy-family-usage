@@ -555,7 +555,14 @@ test("silent refresh communication error and missing data.local preserve rendere
   await h.flushMicrotasks();
 });
 
-test("static security & read-only guardrails: no innerHTML and protocol v0.4.21 preserved", () => {
+test("static security & read-only guardrails: no innerHTML and appInfo.version matches main.go", () => {
   assert.equal(PANEL_HTML.includes("innerHTML"), false, "panel.html must never use innerHTML");
-  assert.ok(PANEL_HTML.includes('version: "0.4.21"'), "panel.html must preserve v0.4.21 protocol version");
+  const mainGo = fs.readFileSync(path.join(__dirname, "main.go"), "utf8");
+  const versionMatch = mainGo.match(/^var\s+version\s*=\s*"([^"]+)"/m);
+  assert.ok(versionMatch, 'main.go must declare `var version = "..."`');
+  const expectedVersion = versionMatch[1];
+  assert.ok(
+    PANEL_HTML.includes(`version: "${expectedVersion}"`),
+    `panel.html ui/initialize appInfo.version must match main.go version "${expectedVersion}"`
+  );
 });
