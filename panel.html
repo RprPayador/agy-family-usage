@@ -2003,51 +2003,42 @@ function renderFamilyTrendChart(host, family, pool, colorMap, onScopeChange) {
   const earlyResetMarkersAll = poolEarlyResetMarkers(pool);
   let cycleScope = resolvePoolCycleScope(pool);
 
-  const initFull = hasEarly ? buildFamilyStackedData(family, pool, colorMap, "full") : null;
-  const initPost = buildFamilyStackedData(family, pool, colorMap, "post");
-  const hasAnyDrawable = (initFull && (initFull.hasUsed || initFull.hasUsd)) ||
-    (initPost && (initPost.hasUsed || initPost.hasUsd));
-  const resolveFallbackHeartbeatRange = sc => {
+  const scopeMinAt = sc => {
     const useFull = hasEarly && sc !== "post";
-    const poolStart = useFull && validTime(pool?.cycleStart) ? pool.cycleStart : (validTime(pool?.start) ? pool.start : 0);
-    const hbMembers = list(family?.members).filter(m => !m.viewOnly);
-    const seenTimes = [];
-    for (const m of hbMembers) {
-      if (!validTime(m.lastSeen)) continue;
-      if (poolStart > 0) {
-        if (m.lastSeen < poolStart) continue;
-      } else if (m.online !== true && m.clientState !== "evidence") {
+    const postMinAt = validTime(pool?.start) ? pool.start : (hasEarly && earlyResetMarkersAll.length ? earlyResetMarkersAll.at(-1) : 0);
+    return useFull ? (validTime(pool?.cycleStart) ? pool.cycleStart : 0) : postMinAt;
+  };
+  const resolveHeartbeatOnlyRange = sc => {
+    const minAt = scopeMinAt(sc);
+    const validTimes = [];
+    for (const m of list(family?.members)) {
+      if (m.viewOnly || !validTime(m.lastSeen)) continue;
+      if (minAt > 0) {
+        if (m.lastSeen < minAt) continue;
+      } else if (!(m.online === true || m.clientState === "evidence")) {
         continue;
       }
-      seenTimes.push(m.lastSeen);
+      validTimes.push(m.lastSeen);
     }
-    if (!seenTimes.length) return null;
-    const first = poolStart > 0 ? poolStart : Math.min(...seenTimes);
-    const maxSeen = Math.max(...seenTimes);
-    const nowTs = validTime(family?.now) ? family.now : 0;
-    const last = Math.max(first, maxSeen, nowTs >= first ? nowTs : 0);
-    return { useFull, first, last };
+    if (!validTimes.length) return null;
+    const minHb = Math.min(...validTimes);
+    const maxHb = Math.max(...validTimes);
+    const first = minAt > 0 ? minAt : minHb;
+    const nowAt = validTime(family?.now) ? family.now : 0;
+    const last = Math.max(first, maxHb, nowAt);
+    return { first, last };
   };
-  const hasAnyHeartbeat = !!(
-    (hasEarly && resolveFallbackHeartbeatRange("full")) ||
-    resolveFallbackHeartbeatRange("post")
-  );
-  if (!hasAnyDrawable && !hasAnyHeartbeat) return;
 
-  const card = make("div", "", "trend-card");
-  const head = make("div", "", "trend-head");
-  const title = make("span", "", "trend-title");
-  const controls = make("div", "", "trend-controls");
-  head.append(title, controls);
-  card.append(head);
+  const initFull = hasEarly ? buildFamilyStackedData(family, pool, colorMap, "full") : null;
+  const initPost = buildFamilyStackedData(family, pool, colorMap, "post");
+  const initFullHb = hasEarly ? resolveHeartbeatOnlyRange("full") : null;
+  const initPostHb = resolveHeartbeatOnlyRange("post");
+  const hasAnyDrawable = (initFull && (initFull.hasUsed || initFull.hasUsd)) ||
+    (initPost && (initPost.hasUsed || initPost.hasUsd)) ||
+    !!initFullHb || !!initPostHb;
+  if (!hasAnyDrawable) return;
 
-  const body = make("div");
-  card.append(body);
-  host.append(card);
-
-  // Colored Member Heartbeat Strip (adaptive multi-lane, aligned 1:1 with chart padL/padR; sleep gaps stay blank)
-  // Decoupled from buildFamilyStackedData so non-viewOnly zero-spend / evidence members remain visible.
-  const renderHeartbeatStrip = (targetBody, { useFull, first, last, obs, getPads, onSyncGrid, onHideTip }) => {
+  const renderHeartbeatStrip = ({ container, useFull, first, last, obs, grid, getPad, setOnPadChange, isMainTipVisible, syncMainChart }) => {
     const span = Math.max(1, last - first);
     const poolStart = useFull && validTime(pool?.cycleStart) ? pool.cycleStart : (validTime(pool?.start) ? pool.start : 0);
     const hbMembers = list(family?.members).filter(m => !m.viewOnly);
@@ -2077,10 +2068,10 @@ function renderFamilyTrendChart(host, family, pool, colorMap, onScopeChange) {
             ? p.deltaUsd
             : (i > 0 ? Math.max(0, p.usd - rawPts[i - 1].usd) : (totalUsd > 0 ? p.usd : 0));
           if (!(delta > 1e-4)) continue;
-          events.push({ memberIdx, name: m.name || "", at: p.at, color: mColor, deltaUsd: Math.max(0, delta), strong: delta > 0.5, evidence: false, source: "usage" });
+          events.push({ memberIdx, name: m.name || "", at: p.at, color: mColor, deltaUsd: Math.max(0, delta), strong: delta > 0.5, evidence: false });
         }
       } else if (validTime(use?.at)) {
-        events.push({ memberIdx, name: m.name || "", at: use.at, color: mColor, deltaUsd: Math.max(0, totalUsd), strong: totalUsd > 0.5, evidence: false, source: "usage" });
+        events.push({ memberIdx, name: m.name || "", at: use.at, color: mColor, deltaUsd: Math.max(0, totalUsd), strong: totalUsd > 0.5, evidence: false });
       }
       if (validTime(m.lastSeen) && m.lastSeen >= first) {
         events.push({
@@ -2090,20 +2081,19 @@ function renderFamilyTrendChart(host, family, pool, colorMap, onScopeChange) {
           color: mColor,
           deltaUsd: 0,
           strong: false,
-          evidence: m.clientState === "evidence" || totalUsd <= 0,
-          source: "heartbeat"
+          source: "heartbeat",
+          evidence: m.clientState === "evidence" || totalUsd <= 0
         });
       }
     }
-    if (!events.length && !obs.length) return null;
+    if (!events.length && !obs.length) return;
 
+    const hasGrid = Array.isArray(grid) && grid.length > 0 && typeof syncMainChart === "function";
     const hbLayout = computeHeartbeatLayout(hbMembers.length);
     const hb = make("div", "", "heartbeat-strip");
     const hbH = make("div", "", "heartbeat-head");
-    hbH.append(
-      make("span", hbMembers.length > 1 ? "成员采样心跳（留白 = 休眠无新采样）" : "采样心跳（留白 = 休眠无新采样）"),
-      make("span", first === last ? showDate(first) : `${showDate(first)} → ${showDate(last)}`)
-    );
+    const rangeHeadText = first === last ? showDate(first) : `${showDate(first)} → ${showDate(last)}`;
+    hbH.append(make("span", hbMembers.length > 1 ? "成员采样心跳（留白 = 休眠无新采样）" : "采样心跳（留白 = 休眠无新采样）"), make("span", rangeHeadText));
     hb.append(hbH);
     const hbStage = make("div", "", "heartbeat-stage");
     hbStage.style.height = hbLayout.stageH + "px";
@@ -2115,21 +2105,28 @@ function renderFamilyTrendChart(host, family, pool, colorMap, onScopeChange) {
     hbTip.hidden = true;
     hbStage.append(hbTip);
     hb.append(hbStage);
-    targetBody.append(hb);
+    container.append(hb);
 
     let hbState = null;
     let activeBin = -1;
     let hbTipVisible = false;
 
     const formatHbRange = (sMs, eMs) => {
+      if (first === last) return showDate(first, false);
       const s = showDate(sMs, false);
       const sameRangeDay = s.slice(0, 5) === showDate(eMs, false).slice(0, 5);
       return `${s} – ${showDate(eMs, sameRangeDay)}`;
     };
+    const findNearestGridIdx = at => {
+      let idx = grid.findIndex(r => r.at >= at);
+      if (idx < 0) return grid.length - 1;
+      if (idx > 0 && at - grid[idx - 1].at < grid[idx].at - at) idx--;
+      return idx;
+    };
 
     const drawHb = (BW, BH) => {
       hbStage.querySelector("svg")?.remove();
-      const { padL: plotL, padR: plotR } = getPads();
+      const { plotL, plotR } = getPad();
       const plotW = Math.max(40, BW - plotL - plotR);
       const BINS = Math.max(40, Math.min(260, Math.floor(plotW / 4.5)));
       const hbSvg = svgEl(null, "svg", { viewBox: `0 0 ${BW} ${BH}`, width: BW, height: BH, class: "heartbeat-svg" });
@@ -2165,7 +2162,7 @@ function renderFamilyTrendChart(host, family, pool, colorMap, onScopeChange) {
       for (const r of obs) if (r.at >= first && r.at <= last) bins[binOf(r.at)].hasObs = true;
       for (const ev of events) {
         if (ev.at < first || (ev.source !== "heartbeat" && ev.at > last)) continue;
-        const b = bins[binOf(Math.min(ev.at, last))];
+        const b = bins[binOf(ev.source === "heartbeat" ? Math.min(ev.at, last) : ev.at)];
         const prev = b.members.get(ev.memberIdx);
         if (!prev) {
           b.members.set(ev.memberIdx, { ...ev });
@@ -2173,7 +2170,6 @@ function renderFamilyTrendChart(host, family, pool, colorMap, onScopeChange) {
           prev.deltaUsd += ev.deltaUsd;
           if (ev.strong) prev.strong = true;
           if (!ev.evidence) prev.evidence = false;
-          if (prev.source === "heartbeat" && ev.source !== "heartbeat") prev.source = ev.source;
         }
       }
 
@@ -2242,13 +2238,18 @@ function renderFamilyTrendChart(host, family, pool, colorMap, onScopeChange) {
       }
     };
 
+    if (typeof setOnPadChange === "function") {
+      setOnPadChange(() => {
+        if (hbStage.isConnected && hbState) drawHb(hbState.BW, hbState.BH);
+      });
+    }
     watchChartBox(hbStage, drawHb, 300, hbLayout.stageH, 160, hbLayout.stageH);
 
     const hideHbTip = () => {
       hbTipVisible = false;
       hbTip.hidden = true;
       if (hbState) hbState.cursorLine.setAttribute("opacity", "0");
-      onHideTip?.();
+      if (hasGrid && !isMainTipVisible()) syncMainChart(grid.length - 1, false);
     };
 
     const binIdxFromClientX = clientX => {
@@ -2319,7 +2320,7 @@ function renderFamilyTrendChart(host, family, pool, colorMap, onScopeChange) {
       const preferLeft = anchorPx + 10 + tipW <= stageW - 4 ? anchorPx + 10 : anchorPx - tipW - 10;
       hbTip.style.left = Math.max(4, Math.min(Math.max(4, stageW - tipW - 4), preferLeft)).toFixed(1) + "px";
 
-      onSyncGrid?.(binMid);
+      if (hasGrid) syncMainChart(findNearestGridIdx(binMid), false);
     };
 
     hbStage.onpointermove = hbStage.onpointerdown = ev => {
@@ -2349,11 +2350,18 @@ function renderFamilyTrendChart(host, family, pool, colorMap, onScopeChange) {
     hbStage.onblur = () => {
       if (hbTipVisible) hideHbTip();
     };
-
-    return () => {
-      if (hbStage.isConnected && hbState) drawHb(hbState.BW, hbState.BH);
-    };
   };
+
+  const card = make("div", "", "trend-card");
+  const head = make("div", "", "trend-head");
+  const title = make("span", "", "trend-title");
+  const controls = make("div", "", "trend-controls");
+  head.append(title, controls);
+  card.append(head);
+
+  const body = make("div");
+  card.append(body);
+  host.append(card);
 
   const renderScope = sc => {
     cycleScope = sc;
@@ -2388,16 +2396,19 @@ function renderFamilyTrendChart(host, family, pool, colorMap, onScopeChange) {
 
     if (!hasData) {
       body.append(make("p", hasEarly && sc === "post" ? "重置后暂无新采样点，可切换「全周期」查看重置前记录。" : "暂无可绘制的采样点。", "empty-note"));
-      const fallbackHb = resolveFallbackHeartbeatRange(sc);
-      if (fallbackHb) {
-        renderHeartbeatStrip(body, {
-          useFull: fallbackHb.useFull,
-          first: fallbackHb.first,
-          last: fallbackHb.last,
+      const hbRange = resolveHeartbeatOnlyRange(sc);
+      if (hbRange) {
+        renderHeartbeatStrip({
+          container: body,
+          useFull: hasEarly && sc !== "post",
+          first: hbRange.first,
+          last: hbRange.last,
           obs: [],
-          getPads: () => ({ padL: 8, padR: 8 }),
-          onSyncGrid: null,
-          onHideTip: null
+          grid: [],
+          getPad: () => ({ plotL: 8, plotR: 8 }),
+          setOnPadChange: null,
+          isMainTipVisible: () => false,
+          syncMainChart: null
         });
       }
       return;
@@ -2675,20 +2686,19 @@ function renderFamilyTrendChart(host, family, pool, colorMap, onScopeChange) {
       }
       body.append(xAxis);
 
-      const findNearestGridIdx = at => {
-        let idx = grid.findIndex(r => r.at >= at);
-        if (idx < 0) return grid.length - 1;
-        if (idx > 0 && at - grid[idx - 1].at < grid[idx].at - at) idx--;
-        return idx;
-      };
-      onPadChange = renderHeartbeatStrip(body, {
+      // Colored Member Heartbeat Strip (adaptive multi-lane, aligned 1:1 with chart padL/padR; sleep gaps stay blank)
+      // Decoupled from buildFamilyStackedData so non-viewOnly zero-spend / evidence members remain visible.
+      renderHeartbeatStrip({
+        container: body,
         useFull,
         first,
         last,
         obs,
-        getPads: () => ({ padL: curPadL, padR: curPadR }),
-        onSyncGrid: binMid => show(findNearestGridIdx(binMid), false),
-        onHideTip: () => { if (!tipVisible) show(grid.length - 1, false); }
+        grid,
+        getPad: () => ({ plotL: curPadL, plotR: curPadR }),
+        setOnPadChange: fn => { onPadChange = fn; },
+        isMainTipVisible: () => tipVisible,
+        syncMainChart: show
       });
     };
 

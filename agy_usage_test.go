@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -166,20 +167,45 @@ func cacheQuotaDocument(t *testing.T, dirs paths, now time.Time, document []byte
 }
 
 func TestAppDataDir(t *testing.T) {
-	home := `C:\Users\tester`
-	valid := `C:\Users\tester\.gemini\antigravity-cli\brain\conv-1\.system_generated\logs\transcript.jsonl`
-	if got := appDataDir(valid, home); got != `C:\Users\tester\.gemini\antigravity-cli` {
-		t.Fatalf("unexpected app data dir %q", got)
+	home := t.TempDir()
+	valid := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "conv-1", ".system_generated", "logs", "transcript.jsonl")
+	want := filepath.Join(home, ".gemini", "antigravity-cli")
+	if got := appDataDir(valid, home); got != want {
+		t.Fatalf("unexpected app data dir %q (want %q)", got, want)
 	}
 	tilded := `~/.gemini/antigravity/brain/conv-1/.system_generated/logs/transcript.jsonl`
 	if got := appDataDir(tilded, home); got == "" || !strings.HasSuffix(strings.ToLower(got), "antigravity") {
 		t.Fatalf("tilde transcript path rejected: %q", got)
 	}
-	for _, bad := range []string{"", `C:\Windows\brain\conv\\.system_generated\logs\transcript.jsonl`, `C:\Users\tester\elsewhere\brain\conv\.system_generated\logs\transcript.jsonl`, `C:\Users\tester\.gemini\antigravity\brain\conv\logs\transcript.jsonl`} {
+	for _, bad := range []string{
+		"",
+		filepath.Join(filepath.Dir(home), "elsewhere", "brain", "conv", ".system_generated", "logs", "transcript.jsonl"),
+		filepath.Join(home, "elsewhere", "brain", "conv", ".system_generated", "logs", "transcript.jsonl"),
+		filepath.Join(home, ".gemini", "antigravity", "brain", "conv", "logs", "transcript.jsonl"),
+	} {
 		if got := appDataDir(bad, home); got != "" {
 			t.Fatalf("accepted %q as %q", bad, got)
 		}
 	}
+
+	t.Run("windows_drive_paths", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("Windows drive-letter backslash path assertions require runtime.GOOS == windows")
+		}
+		winHome := `C:\Users\tester`
+		winValid := `C:\Users\tester\.gemini\antigravity-cli\brain\conv-1\.system_generated\logs\transcript.jsonl`
+		if got := appDataDir(winValid, winHome); got != `C:\Users\tester\.gemini\antigravity-cli` {
+			t.Fatalf("unexpected app data dir %q", got)
+		}
+		if got := appDataDir(tilded, winHome); got == "" || !strings.HasSuffix(strings.ToLower(got), "antigravity") {
+			t.Fatalf("tilde transcript path rejected: %q", got)
+		}
+		for _, bad := range []string{"", `C:\Windows\brain\conv\\.system_generated\logs\transcript.jsonl`, `C:\Users\tester\elsewhere\brain\conv\.system_generated\logs\transcript.jsonl`, `C:\Users\tester\.gemini\antigravity\brain\conv\logs\transcript.jsonl`} {
+			if got := appDataDir(bad, winHome); got != "" {
+				t.Fatalf("accepted %q as %q", bad, got)
+			}
+		}
+	})
 }
 
 func TestResponseEvidenceAndDedupe(t *testing.T) {
@@ -925,8 +951,7 @@ func TestEstimateMetaHeaderAndReportRoundTrip(t *testing.T) {
 			seenPresence["/v1/check:report"][i] != "1" {
 			t.Fatalf("report request %d missing unified capability headers: estimateMeta=%q earlyReset=%q devices=%q limits=%q presence=%q",
 				i, seenEstimateMeta["/v1/check:report"][i], seenEarlyReset["/v1/check:report"][i],
-				seenDevices["/v1/check:report"][i], seenLimits["/v1/check:report"][i],
-				seenPresence["/v1/check:report"][i])
+				seenDevices["/v1/check:report"][i], seenLimits["/v1/check:report"][i], seenPresence["/v1/check:report"][i])
 		}
 	}
 }
