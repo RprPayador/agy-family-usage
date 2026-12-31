@@ -701,6 +701,9 @@ func (dirs paths) savePersonalSlot(file, slotKey string, cache personalCache) er
 }
 
 func (dirs paths) deletePersonalSlot(file, slotKey string, localBindings ...string) error {
+	if err := dirs.guardWrite(file); err != nil {
+		return err
+	}
 	store, legacy, err := dirs.loadPersonalStore(file)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -816,23 +819,32 @@ func inspectProtectedEnvelope(name string, plain []byte) (bool, error) {
 	}
 }
 
-// checkDiskSchemaEpoch inspects an existing on-disk protected file without
-// acquiring any new business locks and returns errNewerSchema if the file
-// already carries a schema/version higher than multiSlotVersion.
+// checkDiskSchemaEpoch inspects an existing on-disk file without acquiring any
+// new business locks. It returns errNewerSchema if the file carries a
+// schema/version higher than multiSlotVersion, and fails closed with
+// invalidStorage on non-ErrNotExist read errors or when a protected file fails
+// to unseal in an encrypted storage directory.
 func (dirs paths) checkDiskSchemaEpoch(name string) error {
 	if strings.TrimSpace(dirs.data) == "" || strings.TrimSpace(name) == "" {
 		return nil
 	}
 	raw, err := readFile(filepath.Join(dirs.data, name), maxProtectedFileBytes)
 	if err != nil {
-		return nil
-	}
-	plain, unsealErr := dirs.unseal(name, raw)
-	if unsealErr != nil {
-		if dirs.isStorageEncrypted() {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		plain = raw
+		return invalidStorage
+	}
+	plain := raw
+	if slices.Contains(protectedStorageFiles, name) {
+		unsealed, unsealErr := dirs.unseal(name, raw)
+		if unsealErr != nil {
+			if dirs.isStorageEncrypted() {
+				return invalidStorage
+			}
+		} else {
+			plain = unsealed
+		}
 	}
 	if _, envErr := inspectProtectedEnvelope(name, plain); errors.Is(envErr, errNewerSchema) {
 		return errNewerSchema
