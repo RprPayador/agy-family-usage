@@ -44,6 +44,13 @@ func (dirs paths) startWatch() {
 
 const desktopProofWatchInterval = 30 * time.Second
 
+var (
+	watchAgyRunning       = agyRunning
+	watchPersistDesktopFn = func(dirs paths, now time.Time, seenLogs map[string]desktopLogStamp) error {
+		return dirs.persistDesktopLogProofs(now, seenLogs)
+	}
+)
+
 type desktopProofWatcher struct {
 	wasActive   bool
 	lastPersist time.Time
@@ -69,7 +76,7 @@ func (w *desktopProofWatcher) step(dirs paths, active bool, now time.Time) bool 
 	if !shouldPersist {
 		return false
 	}
-	_ = dirs.persistDesktopLogProofs(now, w.seenLogs)
+	_ = watchPersistDesktopFn(dirs, now, w.seenLogs)
 	w.lastPersist = now
 	return true
 }
@@ -121,15 +128,15 @@ func (dirs paths) watchLoop(skipVersion string, tickInterval time.Duration, spaw
 		if _, err := os.Stat(filepath.Join(dirs.data, authorizationFile)); err != nil || !dirs.enabled() {
 			return
 		}
-		active := agyRunning()
-		if active {
-			lastActive = now
-		}
-		desktopWatcher.step(dirs, active, now)
 		if dirs.watchNeedsRestartBeyond("", skipVersion) {
 			restart = true
 			return
 		}
+		active := watchAgyRunning()
+		if active {
+			lastActive = now
+		}
+		desktopWatcher.step(dirs, active, now)
 		if dirs.due(now) {
 			status := dirs.syncRun(false)
 			if dirs.watchNeedsRestartBeyond(status.Update, skipVersion) {
