@@ -109,17 +109,19 @@ func TestAgyContractGoldenMatrixAndBidirectionalDecode(t *testing.T) {
 		})
 	}
 
-	// 3. Report fixtures: ALL 9 report matrix fixtures MUST pass both strict decode
+	// 3. Report fixtures: ALL 11 report matrix fixtures MUST pass both strict decode
 	//    (proving agy-family-usage structs cover every server-emitted field with zero drift)
 	//    and permissive decode with injected future unknown fields.
 	reportFixtures := []string{
 		"report_legacy_base.golden.json",
 		"report_limits_only.golden.json",
 		"report_devices_without_metrics.golden.json",
+		"report_presence_without_metrics.golden.json",
 		"report_metrics1_only.golden.json",
 		"report_metrics1_limits1.golden.json",
 		"report_metrics1_devices1.golden.json",
 		"report_metrics2.golden.json",
+		"report_metrics1_presence1.golden.json",
 		"report_metrics1_estimate_meta.golden.json",
 		"report_full_early_reset.golden.json",
 	}
@@ -140,6 +142,42 @@ func TestAgyContractGoldenMatrixAndBidirectionalDecode(t *testing.T) {
 			if name == "report_devices_without_metrics.golden.json" {
 				if strictGot.Members[0].DeviceCount != 0 {
 					t.Fatalf("expected deviceCount=0 when Metrics is absent, got %d", strictGot.Members[0].DeviceCount)
+				}
+			}
+			if name == "report_presence_without_metrics.golden.json" {
+				for i, m := range strictGot.Members {
+					if m.Online != nil || m.LastSeen != 0 || m.ClientState != "" {
+						t.Fatalf("expected empty presence fields on member[%d] when Metrics is absent, got %+v", i, m)
+					}
+				}
+			}
+			if name == "report_metrics1_presence1.golden.json" {
+				if len(strictGot.Members) < 3 {
+					t.Fatalf("expected at least 3 members in %s, got %d", name, len(strictGot.Members))
+				}
+				if strictGot.Members[0].Online == nil || !*strictGot.Members[0].Online || strictGot.Members[0].LastSeen == 0 || strictGot.Members[0].ClientState != "online" {
+					t.Fatalf("expected online presence fields on member[0], got %+v", strictGot.Members[0])
+				}
+				if strictGot.Members[1].Online == nil || *strictGot.Members[1].Online || strictGot.Members[1].ClientState != "offline" {
+					t.Fatalf("expected offline presence fields on member[1], got %+v", strictGot.Members[1])
+				}
+				if strictGot.Members[2].Online == nil || *strictGot.Members[2].Online || strictGot.Members[2].ClientState != "uninstalled" {
+					t.Fatalf("expected uninstalled presence fields on member[2], got %+v", strictGot.Members[2])
+				}
+				for i, m := range strictGot.Members {
+					pm := permissiveGot.Members[i]
+					if pm.Online == nil || *pm.Online != *m.Online || pm.LastSeen != m.LastSeen || pm.ClientState != m.ClientState {
+						t.Fatalf("permissive decode lost presence fields on member[%d]: got %+v want %+v", i, pm, m)
+					}
+				}
+				reEncoded, err := json.Marshal(strictGot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, key := range []string{`"online"`, `"lastSeen"`, `"clientState"`} {
+					if !bytes.Contains(reEncoded, []byte(key)) {
+						t.Fatalf("re-encoded presence report lost key %s", key)
+					}
 				}
 			}
 			if name == "report_full_early_reset.golden.json" {
@@ -241,6 +279,7 @@ func TestReportOnceAndPanelReportOnceSendIdenticalHeadersAndDecodeEarlyReset(t *
 		"X-Magpie-Family-Devices",
 		hdrEstimateMeta,
 		hdrEarlyReset,
+		hdrPresence,
 	} {
 		v1, v2 := captured[0].Get(hdr), captured[1].Get(hdr)
 		if v1 == "" || v1 != v2 {
