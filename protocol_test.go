@@ -597,8 +597,10 @@ func TestEarlyResetHeaderAndTenFieldRoundTrip(t *testing.T) {
 	}
 
 	gotHeaders := map[string]string{}
+	gotPresence := map[string]string{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotHeaders[r.URL.Path] = r.Header.Get(hdrEarlyReset)
+		gotPresence[r.URL.Path] = r.Header.Get(hdrPresence)
 		if r.URL.Path == "/v1/check" {
 			w.Header().Set("Content-Type", reportMediaType)
 			w.WriteHeader(http.StatusOK)
@@ -630,6 +632,9 @@ func TestEarlyResetHeaderAndTenFieldRoundTrip(t *testing.T) {
 	if gotHeaders["/v1/usage"] != "" {
 		t.Fatalf("/v1/usage %s = %q, want empty (report capability headers belong on /v1/check report requests)", hdrEarlyReset, gotHeaders["/v1/usage"])
 	}
+	if gotPresence["/v1/usage"] != "" {
+		t.Fatalf("/v1/usage %s = %q, want empty (report capability headers belong on /v1/check report requests)", hdrPresence, gotPresence["/v1/usage"])
+	}
 
 	var decoded familyReport
 	if err := member.request(t.Context(), "/v1/check", member.Upload, nil, &decoded, false, true); err != nil {
@@ -637,6 +642,9 @@ func TestEarlyResetHeaderAndTenFieldRoundTrip(t *testing.T) {
 	}
 	if gotHeaders["/v1/check"] != "1" {
 		t.Fatalf("/v1/check %s = %q, want \"1\"", hdrEarlyReset, gotHeaders["/v1/check"])
+	}
+	if gotPresence["/v1/check"] != "1" {
+		t.Fatalf("/v1/check %s = %q, want \"1\"", hdrPresence, gotPresence["/v1/check"])
 	}
 
 	if len(decoded.Pools) != 1 || len(decoded.Members) != 1 || len(decoded.Members[0].Usage) != 1 {

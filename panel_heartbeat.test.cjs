@@ -445,14 +445,21 @@ test("$0 online member with in-range lastSeen is excluded from stacked area char
       usage: [{ pool: "Gemini", at: NOW - 2 * HOUR, input: 0, output: 0, cache: 0 }]
     },
     {
-      name: "越界成员丁",
+      name: "实时心跳丁",
       online: true,
-      lastSeen: NOW + 10 * MIN, // outside [first, last]
+      lastSeen: NOW + 10 * MIN, // > last: live heartbeat must clamp to rightmost bin without overflowing canvas
       clientState: "evidence",
       usage: []
     },
     {
-      name: "仅查看戊",
+      name: "左越界成员戊",
+      online: true,
+      lastSeen: NOW - 48 * HOUR, // < first: historical expired heartbeat must stay filtered out
+      clientState: "evidence",
+      usage: []
+    },
+    {
+      name: "仅查看己",
       viewOnly: true,
       online: true,
       lastSeen: NOW - 1 * HOUR,
@@ -467,23 +474,34 @@ test("$0 online member with in-range lastSeen is excluded from stacked area char
   const trendRoot = getEl("familyTrend");
   const trendText = collectText(trendRoot);
   assert.match(trendText, /2 人堆叠/);
-  assert.doesNotMatch(trendText, /零消费在线丙|越界成员丁|仅查看戊/);
+  assert.doesNotMatch(trendText, /零消费在线丙|实时心跳丁|左越界成员戊|仅查看己/);
 
-  // Color rank: 消费甲 -> --member-0, 消费乙 -> --member-1, 零消费在线丙 -> --member-2, 越界成员丁 -> --member-3, 仅查看戊 -> --member-4
+  // Color rank: 消费甲 -> --member-0, 消费乙 -> --member-1, 零消费在线丙 -> --member-2, 实时心跳丁 -> --member-3, 左越界成员戊 -> --member-4, 仅查看己 -> --member-5
   const hbSvgs = findNodes(trendRoot, n => n.tagName === "SVG" && n.classList.contains("heartbeat-svg"));
   assert.equal(hbSvgs.length, 1, "expected exactly one heartbeat-svg");
+  const svgW = Number(hbSvgs[0].getAttribute("width"));
   const rects = findNodes(hbSvgs[0], n => n.tagName === "RECT");
   assert.ok(rects.length > 0, "expected heartbeat rect ticks");
 
+  let maxRectX = -1;
   for (const r of rects) {
+    const x = Number(r.getAttribute("x"));
     const w = Number(r.getAttribute("width"));
     assert.ok(w > 0 && w <= 4, `heartbeat rect width ${w} must satisfy 0 < w <= 4`);
+    assert.ok(x >= 0 && x + w <= svgW + 0.1, `heartbeat rect [${x}, ${x + w}] must stay inside SVG width ${svgW}`);
+    if (x > maxRectX) maxRectX = x;
   }
 
   const fills = new Set(rects.map(r => r.getAttribute("fill")));
   assert.ok(fills.has("var(--member-2)"), "zero-spend online member with in-range lastSeen must appear in heartbeat-svg with its palette color");
-  assert.ok(!fills.has("var(--member-3)"), "member with out-of-range lastSeen must not be drawn out of bounds in heartbeat-svg");
-  assert.ok(!fills.has("var(--member-4)"), "viewOnly member must not appear in heartbeat-svg");
+  assert.ok(fills.has("var(--member-3)"), "live heartbeat with lastSeen > last must clamp to rightmost bin and render in heartbeat-svg");
+  assert.ok(!fills.has("var(--member-4)"), "member with historical lastSeen < first must not be drawn in heartbeat-svg");
+  assert.ok(!fills.has("var(--member-5)"), "viewOnly member must not appear in heartbeat-svg");
+
+  const clampedRects = rects.filter(r => r.getAttribute("fill") === "var(--member-3)");
+  assert.equal(clampedRects.length, 1, "right-clamped live heartbeat should render a single tick");
+  const clampedX = Number(clampedRects[0].getAttribute("x"));
+  assert.ok(Math.abs(clampedX - maxRectX) <= 1.5, `right-clamped heartbeat x=${clampedX} should be in rightmost bin (maxRectX=${maxRectX})`);
 });
 
 test("legacy server omitting online, lastSeen, clientState degrades gracefully to 本周暂无上报 without presence dots", async () => {
@@ -1086,6 +1104,130 @@ test("pointer and keyboard interactions update heartbeat tooltip, ARIA slider, c
   assert.equal(cursor.getAttribute("opacity"), "0", "Escape must hide vertical cursor line");
   assert.equal(collectText(readout), initialReadout, "Escape must restore main trend readout to latest point");
   assert.ok(prevented >= 4, "keyboard navigation keys should call preventDefault");
+});
+
+test("all-zero-spend group with no observations still renders heartbeat-svg for online evidence members and handles empty grid safely", () => {
+  const ctx = loadPanelContext(520);
+  const now = Date.parse("2026-12-19T16:38:00+08:00");
+  const min = 60_000;
+  const hour = 60 * min;
+  const start = now - 4 * hour;
+  const pool = {
+    name: "Gemini",
+    start,
+    reset: start + 168 * hour,
+    observations: [],
+    usageTimeline: []
+  };
+  const family = {
+    group: "零消费新组",
+    now,
+    pools: [pool],
+    members: [
+      {
+        name: "在线核验甲",
+        you: true,
+        online: true,
+        lastSeen: now - 2 * min,
+        clientState: "evidence",
+        usage: []
+      },
+      {
+        name: "过期历史乙",
+        online: false,
+        lastSeen: start - 2 * hour,
+        clientState: "evidence",
+        usage: []
+      },
+      {
+        name: "仅查看丙",
+        viewOnly: true,
+        online: true,
+        lastSeen: now - 1 * min,
+        clientState: "evidence",
+        usage: []
+      }
+    ]
+  };
+  const host = ctx.document.createElement("div");
+  const colorMap = ctx.resolveMemberColors(family, new Set([pool.name]));
+
+  ctx.renderFamilyTrendChart(host, family, pool, colorMap);
+
+  const card = host.querySelector(".trend-card");
+  assert.ok(card, "expected .trend-card to render for zero-spend group with active evidence heartbeat");
+  const hbStrip = host.querySelector(".heartbeat-strip");
+  const hbStage = host.querySelector(".heartbeat-stage");
+  const hbSvg = host.querySelector("svg.heartbeat-svg");
+  assert.ok(hbStrip && hbStage && hbSvg, "expected heartbeat-strip, heartbeat-stage, and heartbeat-svg");
+
+  const rects = hbSvg.querySelectorAll("rect");
+  assert.equal(rects.length, 1, "only the in-cycle non-viewOnly online evidence member should render a heartbeat tick");
+  const w = Number(rects[0].getAttribute("width"));
+  assert.ok(w > 0 && w <= 4, `rect width ${w} must satisfy 0 < w <= 4`);
+  assert.equal(rects[0].getAttribute("data-member-idx"), "0", "expired and viewOnly members must not draw ticks");
+
+  // Pointer & keyboard interactions must work cleanly when main chart grid is empty
+  const tickX = parseFloat(rects[0].getAttribute("x")) + w / 2;
+  hbStage.onpointermove({ clientX: tickX });
+  const hbTip = hbStage.querySelector(".heartbeat-tip");
+  assert.equal(hbTip.hidden, false, "hovering heartbeat tick should show tooltip without main grid");
+  assert.match(collectText(hbTip), /在线核验甲/);
+  assert.match(collectText(hbTip), /待核验心跳/);
+
+  hbStage.onkeydown({ key: "End", preventDefault() {} });
+  hbStage.onkeydown({ key: "Escape", preventDefault() {} });
+  assert.equal(hbTip.hidden, true, "Escape should hide tooltip safely without main grid");
+  hbStage.onpointerleave();
+});
+
+test("single-timestamp zero-spend heartbeat (first === last) maps to centered bin Math.floor(BINS / 2)", () => {
+  const ctx = loadPanelContext(520);
+  const now = Date.parse("2026-12-19T16:38:00+08:00");
+  const hour = 60 * 60_000;
+  const pool = {
+    name: "Gemini",
+    reset: now + 168 * hour,
+    observations: [],
+    usageTimeline: []
+  };
+  const family = {
+    group: "单点心跳组",
+    now,
+    pools: [pool],
+    members: [
+      {
+        name: "单点成员",
+        you: true,
+        online: true,
+        lastSeen: now,
+        clientState: "evidence",
+        usage: []
+      }
+    ]
+  };
+  const host = ctx.document.createElement("div");
+  const colorMap = ctx.resolveMemberColors(family, new Set([pool.name]));
+
+  ctx.renderFamilyTrendChart(host, family, pool, colorMap);
+
+  const hbSvg = host.querySelector("svg.heartbeat-svg");
+  const hbStage = host.querySelector(".heartbeat-stage");
+  assert.ok(hbSvg && hbStage, "expected heartbeat-svg for single-timestamp zero-spend member");
+
+  const rects = hbSvg.querySelectorAll("rect");
+  assert.equal(rects.length, 1);
+  const svgW = parseFloat(hbSvg.getAttribute("width"));
+  const rectCenter = parseFloat(rects[0].getAttribute("x")) + parseFloat(rects[0].getAttribute("width")) / 2;
+  assert.ok(Math.abs(rectCenter - svgW / 2) <= 10, `single-timestamp tick center ${rectCenter} should be near SVG midpoint ${svgW / 2}`);
+
+  // Hovering and pressing Home/Escape must not throw
+  hbStage.onpointermove({ clientX: rectCenter });
+  const hbTip = hbStage.querySelector(".heartbeat-tip");
+  assert.equal(hbTip.hidden, false);
+  assert.match(collectText(hbTip), /单点成员/);
+  hbStage.onkeydown({ key: "Escape", preventDefault() {} });
+  assert.equal(hbTip.hidden, true);
 });
 
 })();
