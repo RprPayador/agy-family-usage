@@ -121,8 +121,8 @@ func TestAgyContractGoldenMatrixAndBidirectionalDecode(t *testing.T) {
 		"report_metrics1_limits1.golden.json",
 		"report_metrics1_devices1.golden.json",
 		"report_metrics2.golden.json",
-		"report_metrics1_presence1.golden.json",
 		"report_metrics1_estimate_meta.golden.json",
+		"report_metrics1_presence1.golden.json",
 		"report_full_early_reset.golden.json",
 	}
 	for _, name := range reportFixtures {
@@ -165,6 +165,9 @@ func TestAgyContractGoldenMatrixAndBidirectionalDecode(t *testing.T) {
 					t.Fatalf("expected uninstalled presence fields on member[2], got %+v", strictGot.Members[2])
 				}
 				for i, m := range strictGot.Members {
+					if m.Online == nil || m.ClientState == "" {
+						t.Fatalf("expected populated online/clientState on member[%d], got %+v", i, m)
+					}
 					pm := permissiveGot.Members[i]
 					if pm.Online == nil || *pm.Online != *m.Online || pm.LastSeen != m.LastSeen || pm.ClientState != m.ClientState {
 						t.Fatalf("permissive decode lost presence fields on member[%d]: got %+v want %+v", i, pm, m)
@@ -284,6 +287,9 @@ func TestReportOnceAndPanelReportOnceSendIdenticalHeadersAndDecodeEarlyReset(t *
 		v1, v2 := captured[0].Get(hdr), captured[1].Get(hdr)
 		if v1 == "" || v1 != v2 {
 			t.Fatalf("header %s mismatch between reportOnce (%q) and panelReportOnce (%q)", hdr, v1, v2)
+		}
+		if hdr == hdrPresence && v1 != "1" {
+			t.Fatalf("expected %s=1, got %q", hdrPresence, v1)
 		}
 	}
 	if rep1.Pools[0].EarlyResetCount == 0 || rep2.Pools[0].EarlyResetCount != rep1.Pools[0].EarlyResetCount {
