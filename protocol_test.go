@@ -597,12 +597,24 @@ func TestEarlyResetHeaderAndTenFieldRoundTrip(t *testing.T) {
 	}
 
 	gotHeaders := map[string]string{}
+	gotPresence := map[string]string{}
+	grant := permit{Salt: "salt", Code: "code", From: cycleStart, Until: resetAt}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotHeaders[r.URL.Path] = r.Header.Get(hdrEarlyReset)
+		key := r.URL.Path
+		if r.URL.Path == "/v1/check" && r.Header.Get("Accept") == reportMediaType {
+			key = "/v1/check:report"
+		}
+		gotHeaders[key] = r.Header.Get(hdrEarlyReset)
+		gotPresence[key] = r.Header.Get(hdrPresence)
 		if r.URL.Path == "/v1/check" {
-			w.Header().Set("Content-Type", reportMediaType)
+			if r.Header.Get("Accept") == reportMediaType {
+				w.Header().Set("Content-Type", reportMediaType)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payloadBytes)
+				return
+			}
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(payloadBytes)
+			_ = json.NewEncoder(w).Encode(grant)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -612,6 +624,7 @@ func TestEarlyResetHeaderAndTenFieldRoundTrip(t *testing.T) {
 	member := membership{
 		Server: server.URL,
 		redemption: redemption{
+			Permit: grant,
 			Upload: strings.Repeat("a", 64),
 		},
 	}
@@ -627,16 +640,26 @@ func TestEarlyResetHeaderAndTenFieldRoundTrip(t *testing.T) {
 	if err := member.request(t.Context(), "/v1/usage", member.Upload, snap, nil, false, false); err != nil {
 		t.Fatalf("/v1/usage request failed: %v", err)
 	}
-	if gotHeaders["/v1/usage"] != "" {
-		t.Fatalf("/v1/usage %s = %q, want empty (report capability headers belong on /v1/check report requests)", hdrEarlyReset, gotHeaders["/v1/usage"])
+	if gotHeaders["/v1/usage"] != "" || gotPresence["/v1/usage"] != "" {
+		t.Fatalf("/v1/usage capability headers = (earlyReset=%q, presence=%q), want empty", gotHeaders["/v1/usage"], gotPresence["/v1/usage"])
+	}
+
+	if err := member.check(t.Context()); err != nil {
+		t.Fatalf("permit /v1/check failed: %v", err)
+	}
+	if gotHeaders["/v1/check"] != "" || gotPresence["/v1/check"] != "" {
+		t.Fatalf("permit /v1/check capability headers = (earlyReset=%q, presence=%q), want empty", gotHeaders["/v1/check"], gotPresence["/v1/check"])
 	}
 
 	var decoded familyReport
 	if err := member.request(t.Context(), "/v1/check", member.Upload, nil, &decoded, false, true); err != nil {
 		t.Fatalf("/v1/check request failed: %v", err)
 	}
-	if gotHeaders["/v1/check"] != "1" {
-		t.Fatalf("/v1/check %s = %q, want \"1\"", hdrEarlyReset, gotHeaders["/v1/check"])
+	if gotHeaders["/v1/check:report"] != "1" {
+		t.Fatalf("/v1/check:report %s = %q, want \"1\"", hdrEarlyReset, gotHeaders["/v1/check:report"])
+	}
+	if gotPresence["/v1/check:report"] != "1" {
+		t.Fatalf("/v1/check:report %s = %q, want \"1\"", hdrPresence, gotPresence["/v1/check:report"])
 	}
 
 	if len(decoded.Pools) != 1 || len(decoded.Members) != 1 || len(decoded.Members[0].Usage) != 1 {

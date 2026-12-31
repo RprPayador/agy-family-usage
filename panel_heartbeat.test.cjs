@@ -445,14 +445,21 @@ test("$0 online member with in-range lastSeen is excluded from stacked area char
       usage: [{ pool: "Gemini", at: NOW - 2 * HOUR, input: 0, output: 0, cache: 0 }]
     },
     {
-      name: "越界成员丁",
-      online: true,
-      lastSeen: NOW + 10 * MIN, // outside [first, last]
+      name: "左侧越界成员丁",
+      online: false,
+      lastSeen: NOW - 8 * HOUR, // strictly < first (NOW - 6*HOUR), must remain excluded
       clientState: "evidence",
       usage: []
     },
     {
-      name: "仅查看戊",
+      name: "右侧实时心跳戊",
+      online: true,
+      lastSeen: NOW + 10 * MIN, // > last (NOW - 5*MIN), must clamp to rightmost bin without overflowing canvas
+      clientState: "evidence",
+      usage: []
+    },
+    {
+      name: "仅查看己",
       viewOnly: true,
       online: true,
       lastSeen: NOW - 1 * HOUR,
@@ -467,23 +474,150 @@ test("$0 online member with in-range lastSeen is excluded from stacked area char
   const trendRoot = getEl("familyTrend");
   const trendText = collectText(trendRoot);
   assert.match(trendText, /2 人堆叠/);
-  assert.doesNotMatch(trendText, /零消费在线丙|越界成员丁|仅查看戊/);
+  assert.doesNotMatch(trendText, /零消费在线丙|左侧越界成员丁|右侧实时心跳戊|仅查看己/);
 
-  // Color rank: 消费甲 -> --member-0, 消费乙 -> --member-1, 零消费在线丙 -> --member-2, 越界成员丁 -> --member-3, 仅查看戊 -> --member-4
+  // Color rank: 消费甲 -> --member-0, 消费乙 -> --member-1, 零消费在线丙 -> --member-2, 左侧越界成员丁 -> --member-3, 右侧实时心跳戊 -> --member-4, 仅查看己 -> --member-5
   const hbSvgs = findNodes(trendRoot, n => n.tagName === "SVG" && n.classList.contains("heartbeat-svg"));
   assert.equal(hbSvgs.length, 1, "expected exactly one heartbeat-svg");
+  const svgW = Number(hbSvgs[0].getAttribute("width"));
   const rects = findNodes(hbSvgs[0], n => n.tagName === "RECT");
   assert.ok(rects.length > 0, "expected heartbeat rect ticks");
 
   for (const r of rects) {
+    const x = Number(r.getAttribute("x"));
     const w = Number(r.getAttribute("width"));
     assert.ok(w > 0 && w <= 4, `heartbeat rect width ${w} must satisfy 0 < w <= 4`);
+    assert.ok(x >= 0 && x + w <= svgW + 0.5, `heartbeat rect [${x}, ${x + w}] must stay within SVG width ${svgW}`);
   }
 
   const fills = new Set(rects.map(r => r.getAttribute("fill")));
   assert.ok(fills.has("var(--member-2)"), "zero-spend online member with in-range lastSeen must appear in heartbeat-svg with its palette color");
-  assert.ok(!fills.has("var(--member-3)"), "member with out-of-range lastSeen must not be drawn out of bounds in heartbeat-svg");
-  assert.ok(!fills.has("var(--member-4)"), "viewOnly member must not appear in heartbeat-svg");
+  assert.ok(!fills.has("var(--member-3)"), "member with lastSeen < first must not be drawn in heartbeat-svg");
+  assert.ok(fills.has("var(--member-4)"), "online member with real-time lastSeen > last must clamp to rightmost bin and be drawn");
+  assert.ok(!fills.has("var(--member-5)"), "viewOnly member must not appear in heartbeat-svg");
+
+  // Verify 右侧实时心跳戊 is placed at the rightmost bin (largest x among all member rects)
+  const memberRects = rects.filter(r => r.getAttribute("data-member-idx") !== null);
+  const maxX = Math.max(...memberRects.map(r => Number(r.getAttribute("x"))));
+  const rightClampedRects = rects.filter(r => r.getAttribute("fill") === "var(--member-4)");
+  assert.equal(rightClampedRects.length, 1, "expected one right-clamped heartbeat tick for 右侧实时心跳戊");
+  assert.equal(Number(rightClampedRects[0].getAttribute("x")), maxX, "right-clamped heartbeat tick must sit in the rightmost bin");
+});
+
+test("zero-spend group with no observations still renders heartbeat-svg for online evidence members and handles empty-grid interactions safely", async () => {
+  const payload = {
+    local: { server: "https://family.test", state: "sent", scope: { cli: true }, sent: NOW - 60_000, intervalSeconds: 300, version: "0.4.20" },
+    report: {
+      group: "零消费测试组",
+      now: NOW,
+      uploadAllowed: true,
+      pools: [
+        {
+          name: "Gemini",
+          start: NOW - 6 * HOUR,
+          reset: NOW + 162 * HOUR,
+          observations: [],
+          usageTimeline: []
+        }
+      ],
+      members: [
+        {
+          name: "在线核验甲",
+          you: true,
+          online: true,
+          lastSeen: NOW - 2 * MIN,
+          clientState: "evidence",
+          usage: []
+        },
+        {
+          name: "历史过期乙",
+          online: false,
+          lastSeen: NOW - 12 * HOUR, // < pool.start, must be excluded
+          clientState: "offline",
+          usage: []
+        },
+        {
+          name: "仅查看丙",
+          viewOnly: true,
+          online: true,
+          lastSeen: NOW - 1 * MIN,
+          clientState: "evidence",
+          usage: []
+        }
+      ]
+    },
+    personal: []
+  };
+
+  const { getEl } = createPanelSandbox(payload, NOW);
+  await flushMicrotasks();
+
+  const trendRoot = getEl("familyTrend");
+  const cards = findNodes(trendRoot, n => n.classList.contains("trend-card"));
+  assert.equal(cards.length, 1, "zero-spend group with online evidence member must render .trend-card");
+  const hbSvgs = findNodes(trendRoot, n => n.tagName === "SVG" && n.classList.contains("heartbeat-svg"));
+  assert.equal(hbSvgs.length, 1, "zero-spend group with online evidence member must render .heartbeat-svg");
+
+  const rects = findNodes(hbSvgs[0], n => n.tagName === "RECT");
+  assert.equal(rects.length, 1, "only online in-cycle evidence member should render a heartbeat tick");
+  assert.equal(rects[0].getAttribute("fill"), "var(--member-0)");
+  const w = Number(rects[0].getAttribute("width"));
+  assert.ok(w > 0 && w <= 4, `heartbeat rect width ${w} must satisfy 0 < w <= 4`);
+
+  // Hover & keyboard interactions must not throw when main chart grid is absent
+  const hbStage = findNodes(trendRoot, n => n.classList.contains("heartbeat-stage"))[0];
+  assert.ok(hbStage, "expected .heartbeat-stage");
+  assert.doesNotThrow(() => {
+    hbStage.onpointermove({ clientX: Number(rects[0].getAttribute("x")) + 1 });
+    hbStage.onkeydown({ key: "Home", preventDefault() {} });
+    hbStage.onkeydown({ key: "End", preventDefault() {} });
+    hbStage.onkeydown({ key: "Escape", preventDefault() {} });
+    hbStage.onpointerleave();
+  });
+});
+
+test("zero-spend group with single heartbeat timestamp (first === last) maps to center bin without error", async () => {
+  const onlyTs = NOW - 3 * MIN;
+  const payload = {
+    local: { server: "https://family.test", state: "sent", scope: { cli: true }, sent: NOW - 60_000, intervalSeconds: 300, version: "0.4.20" },
+    report: {
+      group: "单点心跳组",
+      now: 0,
+      uploadAllowed: true,
+      pools: [
+        {
+          name: "Gemini",
+          observations: [],
+          usageTimeline: []
+        }
+      ],
+      members: [
+        {
+          name: "单点在线甲",
+          you: true,
+          online: true,
+          lastSeen: onlyTs,
+          clientState: "evidence",
+          usage: []
+        }
+      ]
+    },
+    personal: []
+  };
+
+  const { getEl } = createPanelSandbox(payload, NOW);
+  await flushMicrotasks();
+
+  const trendRoot = getEl("familyTrend");
+  const hbSvgs = findNodes(trendRoot, n => n.tagName === "SVG" && n.classList.contains("heartbeat-svg"));
+  assert.equal(hbSvgs.length, 1, "single-timestamp heartbeat must render .heartbeat-svg");
+  const rects = findNodes(hbSvgs[0], n => n.tagName === "RECT");
+  assert.equal(rects.length, 1, "expected exactly one centered heartbeat tick");
+  const svgW = Number(hbSvgs[0].getAttribute("width"));
+  const x = Number(rects[0].getAttribute("x"));
+  const w = Number(rects[0].getAttribute("width"));
+  assert.ok(w > 0 && w <= 4, `heartbeat rect width ${w} must satisfy 0 < w <= 4`);
+  assert.ok(Math.abs((x + w / 2) - svgW / 2) < svgW * 0.15, `single-timestamp tick x=${x} should sit near center of width=${svgW}`);
 });
 
 test("legacy server omitting online, lastSeen, clientState degrades gracefully to 本周暂无上报 without presence dots", async () => {

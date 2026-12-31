@@ -68,6 +68,7 @@ const (
 	reportMediaType = "application/vnd.magpie.family-report+json"
 	hdrEstimateMeta = "X-Magpie-Family-Estimate-Meta"
 	hdrEarlyReset   = "X-Magpie-Family-Early-Reset"
+	hdrPresence     = "X-Magpie-Family-Presence"
 )
 
 func reportRequestHeaders() map[string]string {
@@ -78,6 +79,7 @@ func reportRequestHeaders() map[string]string {
 		"X-Magpie-Family-Devices": "1",
 		hdrEstimateMeta:           "1",
 		hdrEarlyReset:             "1",
+		hdrPresence:               "1",
 	}
 }
 

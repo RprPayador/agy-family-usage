@@ -241,6 +241,7 @@ func TestReportOnceAndPanelReportOnceSendIdenticalHeadersAndDecodeEarlyReset(t *
 		"X-Magpie-Family-Devices",
 		hdrEstimateMeta,
 		hdrEarlyReset,
+		hdrPresence,
 	} {
 		v1, v2 := captured[0].Get(hdr), captured[1].Get(hdr)
 		if v1 == "" || v1 != v2 {

@@ -377,7 +377,7 @@ func TestPanelReportOnceSendsEarlyResetHeaderAndDecodesFields(t *testing.T) {
 	earlyAt := now - int64(8*time.Hour/time.Millisecond)
 	resetAt := cycleStart + int64(168*time.Hour/time.Millisecond)
 
-	var gotEarlyReset, gotEstimateMeta, gotMetrics, gotLimits string
+	var gotEarlyReset, gotEstimateMeta, gotMetrics, gotLimits, gotPresence string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/check" {
 			w.WriteHeader(http.StatusNotFound)
@@ -387,6 +387,7 @@ func TestPanelReportOnceSendsEarlyResetHeaderAndDecodesFields(t *testing.T) {
 		gotEstimateMeta = r.Header.Get(hdrEstimateMeta)
 		gotMetrics = r.Header.Get("X-Magpie-Family-Metrics")
 		gotLimits = r.Header.Get("X-Magpie-Family-Limits")
+		gotPresence = r.Header.Get(hdrPresence)
 		w.Header().Set("Content-Type", reportMediaType)
 		_ = json.NewEncoder(w).Encode(familyReport{
 			Group:         "PanelEarlyReset",
@@ -429,9 +430,9 @@ func TestPanelReportOnceSendsEarlyResetHeaderAndDecodesFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("panelReportOnce failed: %v", err)
 	}
-	if gotEarlyReset != "1" || gotEstimateMeta != "1" || gotMetrics != "1" || gotLimits != "1" {
-		t.Fatalf("unexpected headers: earlyReset=%q estimateMeta=%q metrics=%q limits=%q",
-			gotEarlyReset, gotEstimateMeta, gotMetrics, gotLimits)
+	if gotEarlyReset != "1" || gotEstimateMeta != "1" || gotMetrics != "1" || gotLimits != "1" || gotPresence != "1" {
+		t.Fatalf("unexpected headers: earlyReset=%q estimateMeta=%q metrics=%q limits=%q presence=%q",
+			gotEarlyReset, gotEstimateMeta, gotMetrics, gotLimits, gotPresence)
 	}
 	if report.Pools[0].CycleStart != cycleStart || report.Pools[0].EarlyResetCount != 1 || report.Pools[0].EarlyResetAt != earlyAt {
 		t.Fatalf("unexpected pool early-reset fields: %+v", report.Pools[0])
