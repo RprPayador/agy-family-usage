@@ -766,6 +766,7 @@ func TestEstimateMetaHeaderAndReportRoundTrip(t *testing.T) {
 	seenEarlyReset := map[string][]string{}
 	seenDevices := map[string][]string{}
 	seenLimits := map[string][]string{}
+	seenPresence := map[string][]string{}
 	includeMeta := true
 
 	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
@@ -778,6 +779,7 @@ func TestEstimateMetaHeaderAndReportRoundTrip(t *testing.T) {
 		seenEarlyReset[key] = append(seenEarlyReset[key], req.Header.Get(hdrEarlyReset))
 		seenDevices[key] = append(seenDevices[key], req.Header.Get("X-Magpie-Family-Devices"))
 		seenLimits[key] = append(seenLimits[key], req.Header.Get("X-Magpie-Family-Limits"))
+		seenPresence[key] = append(seenPresence[key], req.Header.Get(hdrPresence))
 		withMeta := includeMeta
 		mu.Unlock()
 
@@ -933,6 +935,11 @@ func TestEstimateMetaHeaderAndReportRoundTrip(t *testing.T) {
 				t.Fatalf("non-report path %s sent %s=%q, want empty", nonReportPath, hdrEstimateMeta, v)
 			}
 		}
+		for _, v := range seenPresence[nonReportPath] {
+			if v != "" {
+				t.Fatalf("non-report path %s sent %s=%q, want empty", nonReportPath, hdrPresence, v)
+			}
+		}
 	}
 	reportVals := seenEstimateMeta["/v1/check:report"]
 	if len(reportVals) < 3 {
@@ -942,10 +949,11 @@ func TestEstimateMetaHeaderAndReportRoundTrip(t *testing.T) {
 		if seenEstimateMeta["/v1/check:report"][i] != "1" ||
 			seenEarlyReset["/v1/check:report"][i] != "1" ||
 			seenDevices["/v1/check:report"][i] != "1" ||
-			seenLimits["/v1/check:report"][i] != "1" {
-			t.Fatalf("report request %d missing unified capability headers: estimateMeta=%q earlyReset=%q devices=%q limits=%q",
+			seenLimits["/v1/check:report"][i] != "1" ||
+			seenPresence["/v1/check:report"][i] != "1" {
+			t.Fatalf("report request %d missing unified capability headers: estimateMeta=%q earlyReset=%q devices=%q limits=%q presence=%q",
 				i, seenEstimateMeta["/v1/check:report"][i], seenEarlyReset["/v1/check:report"][i],
-				seenDevices["/v1/check:report"][i], seenLimits["/v1/check:report"][i])
+				seenDevices["/v1/check:report"][i], seenLimits["/v1/check:report"][i], seenPresence["/v1/check:report"][i])
 		}
 	}
 }
